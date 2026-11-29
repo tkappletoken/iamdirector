@@ -316,76 +316,7 @@ MCP_FILE = "mcp.json"
 JOB_ID_OK = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _LATER = "本機模式還沒有這一項（之後的版本會補上）"
 DIRCTL_OFF = "導演控制的預覽送出句已關閉（STUDIO_LOCAL_DIRCTL=off）"
-DC_KEYS = ("move", "speed", "direction", "end", "allow_cuts", "lens", "style", "color", "light", "location", "sound",
-           "blocking", "perf", "by")
-DC_BY = ("agent", "human")
-DC_BLOCK_KEYS = ("name", "x", "depth", "facing", "tox", "todepth", "action")
-
-def dc_clean(dc):
-    if not isinstance(dc, dict):
-        raise ValueError("dc 要是物件")
-    extra = set(dc) - set(DC_KEYS)
-    if extra:
-        raise ValueError("不認得的欄位 %s" % "、".join(sorted(extra)))
-    out = {}
-    for k, v in dc.items():
-        if k == "blocking":
-            if not isinstance(v, list):
-                raise ValueError("blocking 要是清單")
-            rows = []
-            for i, b in enumerate(v):
-                if not isinstance(b, dict) or set(b) - set(DC_BLOCK_KEYS):
-                    raise ValueError("blocking[%d] 只收 %s" % (i, "、".join(DC_BLOCK_KEYS)))
-                rows.append({kk: vv for kk, vv in b.items() if vv not in (None, "")})
-            v = rows
-        elif k == "perf":
-            if not isinstance(v, list) or not all(isinstance(p, dict) and set(p) <= {"name", "notes"} for p in v):
-                raise ValueError("perf 要是 [{name, notes}]")
-            v = [{"name": p.get("name"), "notes": "\n".join(p["notes"]) if isinstance(p.get("notes"), list) else p.get("notes")}
-                 for p in v]
-        elif k == "by":
-            if v not in DC_BY:
-                raise ValueError("by 只能是 %s" % "／".join(DC_BY))
-        elif k == "allow_cuts":
-            if not isinstance(v, bool):
-                raise ValueError("allow_cuts 要是 true／false")
-        elif v is not None and not isinstance(v, str):
-            raise ValueError("%s 要是字串" % k)
-        if v in (None, "", [], False):
-            continue
-        out[k] = v
-    if not set(out) - {"by"}:
-        raise ValueError("dc 是空的（要清掉請給 null）")
-    return out
-
-def dc_controls(dc):
-    c = {"camera_move": dc.get("move"), "speed": dc.get("speed"), "direction": dc.get("direction"), "end": dc.get("end")}
-    if dc.get("allow_cuts"):
-        c["allow_cuts"] = True
-    for k in ("lens", "style", "color", "light", "location", "sound"):
-        c[k] = dc.get(k)
-    return {k: v for k, v in c.items() if v not in (None, "")}
-
-def dc_desc(dc):
-    cam = {k: dc[k] for k in ("move", "speed", "direction", "end") if dc.get(k)}
-    if dc.get("allow_cuts"):
-        cam["allow_cuts"] = True
-    blocking = []
-    for b in dc.get("blocking") or []:
-        one = {"name": b.get("name"), "at": {k: v for k, v in (("x", b.get("x")), ("depth", b.get("depth"))) if v}}
-        if b.get("facing"):
-            one["facing"] = b["facing"]
-        to = {k: v for k, v in (("x", b.get("tox")), ("depth", b.get("todepth"))) if v}
-        if to:
-            one["to"] = to
-        if b.get("action"):
-            one["action"] = b["action"]
-        blocking.append(one)
-    perf = [{"name": p.get("name"), "notes": [n for n in str(p.get("notes") or "").split("\n") if n.strip()]}
-            for p in dc.get("perf") or []]
-    d = {"version": 1, "prompt": "x", "camera": cam, "blocking": blocking, "performance": perf}
-    d.update({k: dc[k] for k in ("lens", "style", "color", "light", "location", "sound") if dc.get(k)})
-    return d
+from shot_controls import DC_BLOCK_KEYS, DC_BY, DC_KEYS, dc_clean, dc_controls, dc_desc
 
 def _shot_index(board, shot):
     if isinstance(shot, int) and not isinstance(shot, bool):
@@ -1273,6 +1204,10 @@ class Handler(BaseHTTPRequestHandler):
             manifest["approval_cards"] = True
         if chat_thread.on():
             manifest["ui_v2_chat"] = True
+        if os.environ.get("KEY_AUTOSAVE", "off").strip().lower() == "on":
+            manifest["key_autosave"] = True
+        if os.environ.get("SPINE_AUTO_QUOTE", "off").strip().lower() == "on":
+            manifest["spine_auto_quote"] = True
         web = os.environ.get("STUDIO_PUBLIC_ORIGIN", "").strip().rstrip("/")
         if re.match(r"^https?://[A-Za-z0-9.:-]+$", web):
             manifest["web_origin"] = web
@@ -2348,13 +2283,8 @@ class Handler(BaseHTTPRequestHandler):
     def _dirctl_preview(self, body):
         if os.environ.get("STUDIO_LOCAL_DIRCTL", "on") == "off":
             return self._json(501, {"error": DIRCTL_OFF})
-        from filming import dir_controls
         import shot_controls
-        try:
-            out = dir_controls.compose(body if isinstance(body, dict) else {}, apply_controls=shot_controls.apply)
-        except (dir_controls.DirControlsError, shot_controls.ControlsError) as e:
-            return self._json(400, {"error": str(e)})
-        return self._json(200, {"prompt": out["prompt"], "warnings": out["warnings"]})
+        return self._json(*shot_controls.dirctl_preview(body))
 
     def _dirctl_catalog_full(self, base):
         from filming import dir_controls as D
@@ -2465,21 +2395,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, out)
 
     def _previs_from_dc(self, body):
-        from filming import dir_controls as D
-        body = body if isinstance(body, dict) else {}
-        dur, aspect = body.get("dur", 5), body.get("aspect") or "16:9"
-        if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not 1 <= dur <= 30:
-            return self._json(400, {"error": "dur 是秒數（1–30）"})
-        if not isinstance(aspect, str) or not re.match(r"^\d{1,2}:\d{1,2}$", aspect):
-            return self._json(400, {"error": "aspect 要像 16:9"})
-        try:
-            dc = dc_clean(body.get("dc"))
-            if not dc.get("blocking"):
-                return self._json(400, {"error": "這一鏡的導演控制沒有站位（blocking）"})
-            scene = D.to_scene(dc_desc(dc), dur=dur, aspect=aspect)
-        except (ValueError, KeyError, TypeError) as e:
-            return self._json(400, {"error": str(e) or type(e).__name__})
-        return self._json(200, {"scene": scene})
+        import shot_controls
+        return self._json(*shot_controls.previs_from_dc(body))
 
     def _board_merge(self, key, value, meta):
         st = self.state
@@ -2506,15 +2423,8 @@ class Handler(BaseHTTPRequestHandler):
     def _previs_rig(self, body):
         if os.environ.get("STUDIO_LOCAL_PREVIS_RIG", "on") == "off":
             return self._json(501, {"error": PREVIS_RIG_OFF})
-        from filming import camera_rigs
-        body = body if isinstance(body, dict) else {}
-        scene, spec = body.get("scene"), body.get("spec")
-        if not isinstance(scene, dict) or not isinstance(scene.get("objs"), list):
-            return self._json(400, {"error": "scene 要是 3D 預演的場景"})
-        try:
-            return self._json(200, camera_rigs.rig(scene, spec))
-        except (ValueError, KeyError, TypeError, IndexError) as e:
-            return self._json(400, {"error": str(e) or type(e).__name__})
+        import shot_controls
+        return self._json(*shot_controls.previs_rig(body))
 
     def _uiprofiles(self, method, body, query):
         st = self.state
@@ -3026,27 +2936,9 @@ class Handler(BaseHTTPRequestHandler):
         tp = self._work_template(body.get("project_id"))
         if not isinstance(tp, dict):
             return tp
-        jid = body.get("job_id")
-        if not isinstance(jid, str) or not JOB_ID_OK.match(jid):
-            return self._json(400, {"error": "job_id 不合法"})
-        post = dict(tp["post"])
-        ov = body.get("overrides") or {}
-        if not isinstance(ov, dict) or any(k not in ("captions", "effects", "twist") for k in ov):
-            return self._json(400, {"error": "overrides 只收 captions／effects／twist"})
-        if ov.get("captions") == "none":
-            ov = {k: v for k, v in ov.items() if k != "captions"}
-            body = dict(body, captions="none")
-        post.update(ov)
-        if "captions" in body:
-            if body["captions"] != "none":
-                return self._json(400, {"error": "captions 只能是 \"none\"（不燒字卡）；要改字卡內容請用 overrides.captions"})
-            post["captions"] = []
-        req = {"project_id": body.get("project_id"), "format": post["format"],
-               "video": [{"job": jid, "in": 0, "out": float(tp["seconds"])}], "audio": [{"lane": "A1", "job": jid, "at": 0, "in": 0,
-               "dur": float(tp["seconds"])}], "cues": [], "subtitles": "none", "disclosure": {"on": False},
-               "captions": post["captions"], "effects": post["effects"], "twist": post["twist"]}
-        if "pipeline" in body:
-            req["pipeline"] = body["pipeline"]
+        err, req = templates.work_export_request(tp, body)
+        if err:
+            return self._json(err, req)
         if body.get("dry_run") is True:
             req.pop("project_id", None)
             return self._pipeline_preview(req)
@@ -3535,26 +3427,7 @@ class Handler(BaseHTTPRequestHandler):
                             "-of", "json", paths[0]], capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
         v0 = (json.loads(r.stdout or b"{}").get("streams") or [{}])[0]
         w, h = int(v0.get("width") or 1080), int(v0.get("height") or 1920)
-        ratio = lambda a: int(a.split(":")[0]) / int(a.split(":")[1])
-        aspect = min(export_spec.ASPECTS, key=lambda a: abs(ratio(a) - w / h))
-        short = min(w, h)
-        res = min(export_spec.RESOLUTIONS, key=lambda x: abs(int(x[:-1]) - short))
-        video, audio, at = [], [], 0.0
-        for k, (j, info) in enumerate(zip(ids, infos)):
-            dur = info["duration"]
-            cut = round(dur / info["frames"], 3) if k in drop and info["frames"] else 0
-            video.append({"job": j, "in": cut, "out": dur})
-            if info["audio"] and not mute:
-                a = {"lane": "A1", "job": j, "at": round(at, 3), "in": cut, "dur": round(dur - cut, 3), "gain": 1.0}
-                if afade is not None:
-                    a["fade"] = afade
-                audio.append(a)
-            at += dur - cut
-        body = {"format": {"aspect": aspect, "resolution": res, "fps": 24, "fit": "pad"}, "video": video, "audio": audio,
-                "subtitles": "none", "disclosure": {"on": False}}
-        if xfade is not None:
-            body["pipeline"] = [{"use": "transition", "params": {"duration": xfade, "style": "fade"}}]
-        return body
+        return export_spec.concat_body(ids, infos, (w, h), mute=mute, drop=drop, xfade=xfade, afade=afade)
 
     def _concat_blocks_render(self, ids, mute=False, drop=(), xfade=None, afade=None):
         st = self.state

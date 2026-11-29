@@ -34,6 +34,9 @@ function memKeystore() {
   };
 }
 
+// 0.2.31 新手兩個預設開；只想看其他開關時先把它們存成 false
+const NEWBIE_OFF = { KEY_AUTOSAVE: false, SPINE_AUTO_QUOTE: false };
+
 test('needsToken：只有本機伺服器自己的 origin', () => {
   assert.ok(ls.needsToken('http://127.0.0.1:5000/api/x', 5000));
   assert.ok(!ls.needsToken('http://127.0.0.1:5001/api/x', 5000));
@@ -74,24 +77,42 @@ test('serverEnv：IMAGE_RECOVER 沒設預設 shadow；有設以環境變數為�
   assert.equal(ls.serverEnv({ PATH: '/bin' }).IMAGE_RECOVER, 'shadow');
   assert.equal(ls.serverEnv({ PATH: '/bin', IMAGE_RECOVER: 'on' }).IMAGE_RECOVER, 'on');
   assert.equal(ls.serverEnv({ PATH: '/bin', IMAGE_RECOVER: 'off' }).IMAGE_RECOVER, 'off');
-  assert.deepEqual(Object.keys(ls.serverEnv({ PATH: '/bin', SECRET_X: 'x' })).sort(),
+  assert.deepEqual(Object.keys(ls.serverEnv({ PATH: '/bin', SECRET_X: 'x' }, NEWBIE_OFF)).sort(),
     ['IMAGE_RECOVER', 'LANG', 'PATH', 'PYTHONIOENCODING']);
 });
 
-test('serverFlags：預設全關＝環境變數跟以前一模一樣（沒帶、空的、全 false 都一樣）', () => {
-  const base = ls.serverEnv({ PATH: '/bin' });
-  const allOff = Object.fromEntries(ls.SERVER_FLAGS.map(k => [k, false]));
-  for (const flags of [undefined, null, {}, { STUDIO_TTS_FIRST: false, STUDIO_VOICE_LINE: false, STUDIO_LIPSYNC_SHOT: false }, allOff]) {
-    assert.deepEqual(ls.serverEnv({ PATH: '/bin' }, flags), base, JSON.stringify(flags));
+test('serverFlags：預設只開新手那兩個（0.2.31 DEFAULT_ON）；全部存成 false＝環境變數跟以前一模一樣', () => {
+  const plain = ['IMAGE_RECOVER', 'LANG', 'PATH', 'PYTHONIOENCODING'];
+  for (const flags of [undefined, null, {}, { STUDIO_TTS_FIRST: false, STUDIO_VOICE_LINE: false, STUDIO_LIPSYNC_SHOT: false }]) {
+    const env = ls.serverEnv({ PATH: '/bin' }, flags);
+    assert.deepEqual(Object.keys(env).sort(), [...plain, 'KEY_AUTOSAVE', 'SPINE_AUTO_QUOTE'].sort(), JSON.stringify(flags));
+    assert.equal(env.KEY_AUTOSAVE, 'on');
+    assert.equal(env.SPINE_AUTO_QUOTE, 'on');
   }
-  assert.deepEqual(Object.keys(base).sort(), ['IMAGE_RECOVER', 'LANG', 'PATH', 'PYTHONIOENCODING']);
+  const allOff = Object.fromEntries(ls.SERVER_FLAGS.map(k => [k, false]));
+  assert.deepEqual(Object.keys(ls.serverEnv({ PATH: '/bin' }, allOff)).sort(), plain);
 });
 
-test('serverFlags：白名單只有這七個，打開的才帶 on；其他鍵、非 true 的值一律不帶', () => {
+test('serverFlags：0.2.31 新手兩個（S5 SPINE_AUTO_QUOTE、S6 KEY_AUTOSAVE）預設開，使用者存了 false 才關、各關各的', () => {
+  assert.deepEqual([...ls.DEFAULT_ON].sort(), ['KEY_AUTOSAVE', 'SPINE_AUTO_QUOTE']);
+  for (const k of ls.DEFAULT_ON) assert.ok(ls.SERVER_FLAGS.includes(k), k);
+  const offQ = ls.serverEnv({ PATH: '/bin' }, { SPINE_AUTO_QUOTE: false });
+  assert.equal(offQ.SPINE_AUTO_QUOTE, undefined);
+  assert.equal(offQ.KEY_AUTOSAVE, 'on');
+  const offK = ls.serverEnv({ PATH: '/bin' }, { KEY_AUTOSAVE: false });
+  assert.equal(offK.KEY_AUTOSAVE, undefined);
+  assert.equal(offK.SPINE_AUTO_QUOTE, 'on');
+  for (const v of ['off', 0, null, 'false']) {
+    assert.equal(ls.serverEnv({ PATH: '/bin' }, { KEY_AUTOSAVE: v }).KEY_AUTOSAVE, 'on', '不是布林＝當成沒存過：' + String(v));
+  }
+});
+
+test('serverFlags：白名單只有這九個，打開的才帶 on；其他鍵、非 true 的值一律不帶', () => {
   // 0.2.24 三個（配音與對嘴）＋ 0.2.26 三個（場面調度站位換算、每鏡首尾幀、合併時原聲靜音）＋ 0.2.27 一個（對話即介面）
-  assert.deepEqual([...ls.SERVER_FLAGS].sort(), ['STUDIO_LIPSYNC_SHOT', 'STUDIO_LOCAL_BLOCKING_SYNC', 'STUDIO_MUTE_MODEL_AUDIO',
-    'STUDIO_TTS_FIRST', 'STUDIO_UI_V2_CHAT', 'STUDIO_VOICE_LINE', 'STUDIO_WORK_FRAMES']);
-  const env = ls.serverEnv({ PATH: '/bin' }, { STUDIO_TTS_FIRST: true, STUDIO_VOICE_LINE: 'on', STUDIO_LIPSYNC_SHOT: 1,
+  // ＋ 0.2.31 兩個（新手步數 S5／S6，預設開；這一項把它們存成 false，只看其他的）
+  assert.deepEqual([...ls.SERVER_FLAGS].sort(), ['KEY_AUTOSAVE', 'SPINE_AUTO_QUOTE', 'STUDIO_LIPSYNC_SHOT', 'STUDIO_LOCAL_BLOCKING_SYNC',
+    'STUDIO_MUTE_MODEL_AUDIO', 'STUDIO_TTS_FIRST', 'STUDIO_UI_V2_CHAT', 'STUDIO_VOICE_LINE', 'STUDIO_WORK_FRAMES']);
+  const env = ls.serverEnv({ PATH: '/bin' }, { KEY_AUTOSAVE: false, SPINE_AUTO_QUOTE: false, STUDIO_TTS_FIRST: true, STUDIO_VOICE_LINE: 'on', STUDIO_LIPSYNC_SHOT: 1,
     STUDIO_LOCAL_MCP_DIRECT: true, SECRET_X: true, __proto__: { STUDIO_TTS_FIRST: true } });
   assert.equal(env.STUDIO_TTS_FIRST, 'on');
   assert.equal(env.STUDIO_VOICE_LINE, undefined, '只認 true，字串 on 不算');
@@ -103,17 +124,17 @@ test('serverFlags：白名單只有這七個，打開的才帶 on；其他鍵、
 
 test('serverFlags：0.2.26 的三個各自只帶自己那一個；開關以外的本機開關（主迴圈、首幀接力…走 App 設定檔）照舊不帶', () => {
   for (const k of ['STUDIO_LOCAL_BLOCKING_SYNC', 'STUDIO_WORK_FRAMES', 'STUDIO_MUTE_MODEL_AUDIO']) {
-    const env = ls.serverEnv({ PATH: '/bin' }, { [k]: true });
+    const env = ls.serverEnv({ PATH: '/bin' }, { ...NEWBIE_OFF, [k]: true });
     assert.deepEqual(Object.keys(env).sort(), ['IMAGE_RECOVER', 'LANG', 'PATH', 'PYTHONIOENCODING', k].sort(), k);
     assert.equal(env[k], 'on', k);
   }
   const env = ls.serverEnv({ PATH: '/bin' }, { STUDIO_LOCAL_AGENT_LOOP: true, STUDIO_LOCAL_FRAME_RELAY: true, STUDIO_CAST_REFS: true,
-    STUDIO_BLOCKOUT_FRAMES: true, STUDIO_AUTO_TAKES: true, STUDIO_DIALOGUE_TEMPLATE: true });
+    STUDIO_BLOCKOUT_FRAMES: true, STUDIO_AUTO_TAKES: true, STUDIO_DIALOGUE_TEMPLATE: true, ...NEWBIE_OFF });
   assert.deepEqual(Object.keys(env).sort(), ['IMAGE_RECOVER', 'LANG', 'PATH', 'PYTHONIOENCODING']);
 });
 
 test('serverFlags：0.2.27 的對話即介面（STUDIO_UI_V2_CHAT）只帶自己那一個、只認 true', () => {
-  const env = ls.serverEnv({ PATH: '/bin' }, { STUDIO_UI_V2_CHAT: true });
+  const env = ls.serverEnv({ PATH: '/bin' }, { ...NEWBIE_OFF, STUDIO_UI_V2_CHAT: true });
   assert.deepEqual(Object.keys(env).sort(), ['IMAGE_RECOVER', 'LANG', 'PATH', 'PYTHONIOENCODING', 'STUDIO_UI_V2_CHAT']);
   assert.equal(env.STUDIO_UI_V2_CHAT, 'on');
   for (const v of ['on', 1, 'true', null]) {
@@ -123,18 +144,22 @@ test('serverFlags：0.2.27 的對話即介面（STUDIO_UI_V2_CHAT）只帶自己
 
 test('serverFlags：值只從設定來，不讀父程序的環境變數（launchctl setenv 不算）', () => {
   const parent = { PATH: '/bin', STUDIO_TTS_FIRST: 'on', STUDIO_VOICE_LINE: 'on', STUDIO_LIPSYNC_SHOT: 'on',
-    STUDIO_LOCAL_BLOCKING_SYNC: 'on', STUDIO_WORK_FRAMES: 'on', STUDIO_MUTE_MODEL_AUDIO: 'on', STUDIO_UI_V2_CHAT: 'on' };
+    STUDIO_LOCAL_BLOCKING_SYNC: 'on', STUDIO_WORK_FRAMES: 'on', STUDIO_MUTE_MODEL_AUDIO: 'on', STUDIO_UI_V2_CHAT: 'on',
+    KEY_AUTOSAVE: 'off', SPINE_AUTO_QUOTE: 'off' };
   assert.deepEqual(ls.serverEnv(parent), ls.serverEnv({ PATH: '/bin' }));
+  assert.deepEqual(ls.serverEnv({ ...parent, KEY_AUTOSAVE: 'on' }, NEWBIE_OFF), ls.serverEnv({ PATH: '/bin' }, NEWBIE_OFF));
   assert.deepEqual(ls.serverEnv(parent, { STUDIO_VOICE_LINE: true }).STUDIO_TTS_FIRST, undefined);
 });
 
-test('pickFlags：設定檔讀回來只留白名單的布林值，缺的補 false', () => {
+test('pickFlags：設定檔讀回來只留白名單的布林值，缺的補預設（新手兩個 true，其他 false）', () => {
   const none = { STUDIO_TTS_FIRST: false, STUDIO_VOICE_LINE: false, STUDIO_LIPSYNC_SHOT: false,
-    STUDIO_LOCAL_BLOCKING_SYNC: false, STUDIO_WORK_FRAMES: false, STUDIO_MUTE_MODEL_AUDIO: false, STUDIO_UI_V2_CHAT: false };
+    STUDIO_LOCAL_BLOCKING_SYNC: false, STUDIO_WORK_FRAMES: false, STUDIO_MUTE_MODEL_AUDIO: false, STUDIO_UI_V2_CHAT: false,
+    KEY_AUTOSAVE: true, SPINE_AUTO_QUOTE: true };
   assert.deepEqual(ls.pickFlags(undefined), none);
   assert.deepEqual(ls.pickFlags({ STUDIO_VOICE_LINE: true, STUDIO_TTS_FIRST: 'yes', STUDIO_WORK_FRAMES: 1, OTHER: true }),
     { ...none, STUDIO_VOICE_LINE: true });
   assert.deepEqual(ls.pickFlags('x'), ls.pickFlags(null));
+  assert.deepEqual(ls.pickFlags({ KEY_AUTOSAVE: false, SPINE_AUTO_QUOTE: 'no' }), { ...none, KEY_AUTOSAVE: false });
 });
 
 test('整條管道：權杖、金鑰交給 keystore、stdin 關掉就結束', { skip: !DIR && '沒設 IAMDIRECTOR_LOCAL_SERVER_DIR' }, async () => {

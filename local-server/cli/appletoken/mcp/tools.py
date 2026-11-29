@@ -159,6 +159,16 @@ class Registry:
         if not self.local:
             for name in _LOCAL_DIRCTL_TOOLS + _LOCAL_DIRCTL_GATED:
                 self._tools.pop(name, None)
+            if _web_concat_on():
+                wb = self.wb
+                self._tools["video_concat"] = Tool(
+                    "video_concat",
+                    "把幾支拍好的片（job id，照順序，2–30 支）接成一部 mp4：伺服器把每一支搬進雲端、讀出長度，交給匯出服務接起來，"
+                    "**不花錢**（跟匯出一樣）。直接執行，回 {id: exp_…, state}；用 export_status 查到 done 之後，"
+                    "export_download 拿下載網址。只能接自己的片（別人的回 404）。mute_model_audio＝true 時不放影片原聲。",
+                    _obj({"jobs": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 30},
+                          "name": {"type": "string"}, "mute_model_audio": {"type": "boolean"}}, ["jobs"]),
+                    lambda a: wb.concat(a["jobs"], a.get("name"), a.get("mute_model_audio")))
         else:
             for name in _LOCAL_UNREACHABLE:
                 self._tools.pop(name, None)
@@ -1151,6 +1161,8 @@ class Registry:
             out["ffmpeg_note"] = ("伺服器上有 ffmpeg，但**合併影片這件事仍然做不到**："
                                   "/api/concat 回 501，合併邏輯不在這個部署裡。"
                                   "這一欄現在唯一的意思是「那支執行檔存在」。")
+        if out.get("ffmpeg_on_server") is not None and _web_concat_on() and not self.local:
+            out["ffmpeg_note"] = "合併影片不看這一欄：網頁版的合併成一部用 video_concat（在雲端接，不用伺服器的 ffmpeg）。"
         return out
 
     def _h_asset_upload(self, a):
@@ -2128,6 +2140,9 @@ def _audio_seconds(raw):
         i += samples // 8 * br // rate + pad
     return round(total, 3) if total else None
 
+def _web_concat_on():
+    return os.environ.get("STUDIO_WEB_CONCAT", "").strip().lower() in ("1", "on", "true")
+
 def cards_mode():
     return os.environ.get("STUDIO_APPROVAL_CARDS", "").strip().lower() in ("1", "on", "true")
 
@@ -2159,6 +2174,9 @@ _DIRECT_TEXT = (
     ("work_run", "next（下一步怎麼做，例如要人核准哪張卡：approve_url）", "next（下一步怎麼做）"),
     ("work_run", "錢照既有規則（核准卡、預先授權、Agent 直送和上限），Agent 改不了上限。",
      "錢：直接送出，只有使用者設的單支／每日上限會擋（超過就停下來說明），Agent 改不了上限。"),
+    ("take_retake_plan", "要重抽就照舊報價→核准卡（上限照算）→送件，再 take_add。",
+     "要重抽就報價→直接送件（只有使用者設的上限會擋，超過直接回錯誤），再 take_add。"),
+    ("status", "查一張核准卡或一支影片的進度。", "查一筆報價／任務或一支影片的進度。"),
     ("agent_pending_status", "人在工作台按核准之前一直是 pending。", "預設不會再產生待確認件（伺服器開著舊的核准卡模式才有）。"),
     ("voice_line", "桌面本機要人核准時回核准卡（quote_id、approval，不是失敗、不要重送），核准後用 submit_approved(approval_id=approval.id) 送出。",
      "桌面本機回卡片（quote_id、approval，不是失敗、不要重送），approval.status 是 approved 就直接用 "

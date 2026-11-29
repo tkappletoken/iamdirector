@@ -223,3 +223,28 @@ def build(template, fields):
         raise TemplateError(400, "沒有這個範本：%s（有 %s）" % (template, "、".join(TEMPLATES)))
     return meme(fields)
 
+JOB_ID_OK = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+def work_export_request(tp, body):
+    jid = body.get("job_id")
+    if not isinstance(jid, str) or not JOB_ID_OK.match(jid):
+        return 400, {"error": "job_id 不合法"}
+    post = dict(tp["post"])
+    ov = body.get("overrides") or {}
+    if not isinstance(ov, dict) or any(k not in ("captions", "effects", "twist") for k in ov):
+        return 400, {"error": "overrides 只收 captions／effects／twist"}
+    if ov.get("captions") == "none":
+        ov = {k: v for k, v in ov.items() if k != "captions"}
+        body = dict(body, captions="none")
+    post.update(ov)
+    if "captions" in body:
+        if body["captions"] != "none":
+            return 400, {"error": "captions 只能是 \"none\"（不燒字卡）；要改字卡內容請用 overrides.captions"}
+        post["captions"] = []
+    req = {"project_id": body.get("project_id"), "format": post["format"],
+           "video": [{"job": jid, "in": 0, "out": float(tp["seconds"])}], "audio": [{"lane": "A1", "job": jid, "at": 0, "in": 0,
+           "dur": float(tp["seconds"])}], "cues": [], "subtitles": "none", "disclosure": {"on": False},
+           "captions": post["captions"], "effects": post["effects"], "twist": post["twist"]}
+    if "pipeline" in body:
+        req["pipeline"] = body["pipeline"]
+    return None, req
