@@ -175,6 +175,29 @@ def normalize(body):
             raise ExportError(400, str(e)) from None
     return out
 
+def concat_body(ids, infos, size, mute=False, drop=(), xfade=None, afade=None):
+    w, h = size or (1080, 1920)
+    ratio = lambda a: int(a.split(":")[0]) / int(a.split(":")[1])
+    aspect = min(ASPECTS, key=lambda a: abs(ratio(a) - w / h))
+    short = min(w, h)
+    res = min(RESOLUTIONS, key=lambda x: abs(int(x[:-1]) - short))
+    video, audio, at = [], [], 0.0
+    for k, (j, info) in enumerate(zip(ids, infos)):
+        dur = info["duration"]
+        cut = round(dur / info["frames"], 3) if k in drop and info["frames"] else 0
+        video.append({"job": j, "in": cut, "out": dur})
+        if info["audio"] and not mute:
+            a = {"lane": "A1", "job": j, "at": round(at, 3), "in": cut, "dur": round(dur - cut, 3), "gain": 1.0}
+            if afade is not None:
+                a["fade"] = afade
+            audio.append(a)
+        at += dur - cut
+    body = {"format": {"aspect": aspect, "resolution": res, "fps": 24, "fit": "pad"}, "video": video, "audio": audio,
+            "subtitles": "none", "disclosure": {"on": False}}
+    if xfade is not None:
+        body["pipeline"] = [{"use": "transition", "params": {"duration": xfade, "style": "fade"}}]
+    return body
+
 def build_spec(uid, eid, req, video_keys, video_models, audio_keys, src_bucket, out_bucket):
     models = []
     for v in req["video"]:

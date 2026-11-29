@@ -966,6 +966,15 @@ pre.err { color:var(--ng); }
         </div>
         
         
+        <div id="srvFlags4Wrap" hidden style="margin-top:14px">
+          <div class="printed" style="font-weight:600">新手快速上手</div>
+          <div class="chk" id="sfAutoQuoteRow" hidden style="margin-top:6px"><input type="checkbox" id="sfAutoQuote"><label for="sfAutoQuote">第 4 步自動報價<span class="note"> · 主線走到第 4 步就先報好價、直接跳出確認單，少按一次「AI 幫我做」；只報價，不送件、不扣點，送出仍要你按「確認全部」</span></label></div>
+          <div class="chk" id="sfKeyAutosaveRow" hidden style="margin-top:6px"><input type="checkbox" id="sfKeyAutosave"><label for="sfKeyAutosave">金鑰貼上就存<span class="note"> · 金鑰欄貼上就驗證並儲存，不用再按「驗證並儲存」；驗不過不存，金鑰只存在這台電腦（系統加密），不上雲</span></label></div>
+          <div class="hint" id="srvFlags4Note">預設開。改了要重新開啟 App 才生效。</div>
+          <button type="button" id="srvFlags4Relaunch" class="ghost" hidden style="margin-top:6px">重新開啟 App 套用</button>
+        </div>
+        
+        
         <div id="srvFlagsWrap" hidden style="margin-top:14px">
           <div class="printed" style="font-weight:600">配音與對嘴（測試中）</div>
           <div class="chk" style="margin-top:6px"><input type="checkbox" id="sfVoiceLine"><label for="sfVoiceLine">一句台詞配音<span class="note"> · Agent 可以替一句台詞配音（voice_line）；會產生費用</span></label></div>
@@ -4321,13 +4330,17 @@ async function loadFfmpeg() {
   renderMerge();
 }
 
+function webConcat() { return !!(window.__STUDIO__ && window.__STUDIO__.web_concat && !window.__STUDIO__.local); }
+
 function renderMerge() {
   const list = capTakes();
-  const ok = FFMPEG && FFMPEG.available;
+  const web = webConcat();
+  const ok = web || (FFMPEG && FFMPEG.available);
   $('mergeGo').disabled = !ok || list.length < 2;
   $('mergeNote').textContent = !ok
     ? (FFMPEG && FFMPEG.hint) || '這台機器沒有 ffmpeg，沒辦法合併。macOS 可用 brew install ffmpeg 裝。'
     : list.length < 2 ? '至少要有兩支拍好的影片才需要合併。'
+    : web ? '勾選要接起來的段落，會依上下順序在雲端接成一部 mp4，好了會打開下載。'
     : '勾選要接起來的段落，會依上下順序合成一部 mp4。先試無損串流複製，參數不一致才重新編碼。';
   $('mergeList').innerHTML = list.map((j, i) =>
     '<div class="mergerow"><input type="checkbox" class="mg" data-uid="' + esc(j.uid) + '"' +
@@ -4361,6 +4374,26 @@ function showMerged(d) {
   }
 }
 
+async function mergeWaitWeb(id) {
+  say('合併已送出：每一支搬進雲端之後就開始接', true);
+  const q = encodeURIComponent(id);
+  for (let i = 0; i < 400; i++) {
+    await new Promise(r => setTimeout(r, 3000));
+    let r, st;
+    try { r = await fetch('/api/export/status?id=' + q); st = await r.json().catch(() => ({})); } catch (e) { continue; }
+    if (!r.ok) { say('合併失敗：' + (errMsg(st) || ('HTTP ' + r.status)).slice(0, 220)); return; }
+    if (st.state === 'failed') { say('合併失敗：' + (errMsg(st) || '未知錯誤').slice(0, 220)); return; }
+    if (st.state !== 'done') continue;
+    const dr = await fetch('/api/export/download?id=' + q);
+    const dl = await dr.json().catch(() => ({}));
+    if (!dr.ok || !dl.url) { say('合併好了，但拿不到下載連結：' + (errMsg(dl) || ('HTTP ' + dr.status)).slice(0, 220)); return; }
+    say('合併好了' + (st.duration ? '（' + Number(st.duration).toFixed(1) + ' 秒）' : ''), true);
+    window.open(dl.url, '_blank');
+    return;
+  }
+  say('等了 20 分鐘還沒接好，先不等了（工作 ' + id + ' 還在雲端跑）');
+}
+
 $('mergeGo').onclick = async () => {
   const picked = [...document.querySelectorAll('#mergeList .mg:checked')]
     .map(el => jobByUid(el.dataset.uid)).filter(j => j && (j.file || j.src));
@@ -4372,6 +4405,7 @@ $('mergeGo').onclick = async () => {
       body: JSON.stringify({ files: picked.map(j => window.__STUDIO__ && j.src ? String(j.src) : String(j.file || j.src).split('/').pop()),
                              name: $('mergeName').value.trim() || undefined }) }).then(r => r.json());
     if (d.error) { say('合併失敗：' + (errMsg(d) || '未知錯誤').slice(0, 220)); return; }
+    if (d.id && !d.src && webConcat()) { await mergeWaitWeb(d.id); return; }
     say('合併好了：' + (d.file || d.src || '').split('/').pop() +
         (d.lossless === false ? '（重新編碼過）' : '（無損接合）'), true);
     if (d.src && window.__STUDIO__ && window.__STUDIO__.local) showMerged(d);
@@ -25506,6 +25540,10 @@ document.addEventListener('keydown', e => {
   const isLocal = () => !!S.local && !window.__MEME_FORCE_WEB__;
   const webOn = () => !isLocal() && !!S.meme_captions_web;
   const editable = () => isLocal() || webOn();
+  const extrasOn = () => webOn() && S.director_extras_web === true;
+  const deskLike = () => isLocal() || extrasOn();
+  const EXTRAS_WHY = '網頁版：反轉點照提示詞寫的秒數（伺服器不量畫面），請拖時間軸上的 ▼ 對準真正暴走的那一刻；' +
+    '字卡設好之後可以按「一鍵匯出迷因」，或用上面的匯出按鈕送出。';
   const WEB_ON_WHY = '網頁版：反轉點照提示詞寫的秒數（伺服器不量畫面），請拖時間軸上的 ▼ 對準真正暴走的那一刻；' +
     '字卡設好之後用上面的匯出按鈕報價再送出。';
   const WEB_WHY = '迷因字卡現在只有桌面版可用：網頁版的匯出服務還沒換上字卡字型，按了會失敗。請用桌面版（本機）匯出。';
@@ -25620,7 +25658,7 @@ document.addEventListener('keydown', e => {
     hd.append(sw); s.append(hd);
     const web = !isLocal();
     if (web && !webOn()) { const n = el('div', 'r7-hint r7-meme-web', WEB_WHY); n.id = 'r7MemeWeb'; s.append(n); }
-    if (webOn()) { const n = el('div', 'r7-hint r7-meme-webon', WEB_ON_WHY); n.id = 'r7MemeWebOn'; s.append(n); }
+    if (webOn()) { const n = el('div', 'r7-hint r7-meme-webon', extrasOn() ? EXTRAS_WHY : WEB_ON_WHY); n.id = 'r7MemeWebOn'; s.append(n); }
     const dis = (web && !webOn()) || !st.on;
     const list = el('div', 'r7-meme-rows');
     st.captions.forEach((c, i) => {
@@ -25658,7 +25696,7 @@ document.addEventListener('keydown', e => {
     const redo = el('button', 'r7-dl ghost', L.twist.redo); redo.type = 'button'; redo.disabled = web || !firstJob(b);
     redo.onclick = () => { st.twist.manual = false; st.twist.job = null; detect(pid, firstJob(b), repaint); };
     const one = el('button', 'r7-go r7-meme-go', L.one); one.type = 'button'; one.id = 'r7MemeGo';
-    const oneWhy = web ? ONE_WHY : !st.on ? '先打開「燒進畫面」' : !firstJob(b) ? 'V1 上要有一支拍好的片' : '';
+    const oneWhy = !deskLike() ? ONE_WHY : !st.on ? '先打開「燒進畫面」' : !firstJob(b) ? 'V1 上要有一支拍好的片' : '';
     one.disabled = !!oneWhy; if (oneWhy) one.title = oneWhy;
     one.onclick = () => oneClick();
     const why = el('div', 'r7-hint', oneWhy); why.id = 'r7MemeWhy'; why.hidden = !oneWhy;
@@ -26167,7 +26205,7 @@ document.addEventListener('keydown', e => {
       off.hidden = !d.auto_approve;
       autoUsed.textContent = '今天已經自動花了：' + (LOCAL ? (d.auto_today_upstream || '0') + ' AppleToken 額度'
         : (d.auto_today_points || '0') + ' 點、' + (d.auto_today_upstream || '0') + ' AppleToken 額度') + (d.auto_approve ? '' : '（目前關閉）');
-      used.textContent = '今天已核准：' + (LOCAL ? (d.used_today_upstream || '0') + ' AppleToken 額度'
+      used.textContent = (CARDS ? '今天已核准：' : '今天已花：') + (LOCAL ? (d.used_today_upstream || '0') + ' AppleToken 額度'
         : (d.used_today_points || '0') + ' 點、' + (d.used_today_upstream || '0') + ' AppleToken 額度') + '（以台北時間的日曆日計）';
     }
     getJ('/api/approvals/limits').then(r => { if (r.ok) fill(r.d); else msg.textContent = errText(r.d); });
@@ -26414,6 +26452,46 @@ document.addEventListener('keydown', e => {
   if (!wrap) return;
   const BASE = note ? note.textContent : '';
   const ROWS = [{ id: 'sfUiV2Chat', key: 'STUDIO_UI_V2_CHAT' }];
+  const known = st => ROWS.filter(row => Array.isArray(st.keys) && st.keys.includes(row.key));
+  const show = st => {
+    if (!st || !st.saved || !st.active) return false;
+    const rows = known(st);
+    if (!rows.length) return false;
+    let pending = false;
+    rows.forEach(row => {
+      const ctl = $(row.id), line = $(row.id + 'Row');
+      if (!ctl) return;
+      if (line) line.hidden = false;
+      ctl.checked = st.saved[row.key] === true;
+      if ((st.saved[row.key] === true) !== (st.active[row.key] === true)) pending = true;
+    });
+    wrap.hidden = false;
+    if (note) note.textContent = BASE + (pending ? ' 已經存好，重新開啟 App 之後才會生效。' : '');
+    if (again) again.hidden = !pending;
+    return true;
+  };
+  Promise.resolve(desk.serverFlags.get()).then(show).catch(() => {});
+  ROWS.forEach(row => {
+    const ctl = $(row.id);
+    if (!ctl) return;
+    ctl.addEventListener('change', () => {
+      const want = ctl.checked;
+      Promise.resolve(desk.serverFlags.set(row.key, ctl.checked))
+        .then(st => { if (!show(st)) ctl.checked = !want; })
+        .catch(() => { ctl.checked = !want; });
+    });
+  });
+  if (again) again.addEventListener('click', () => { Promise.resolve(desk.serverFlags.relaunch()).catch(() => {}); });
+})();
+(() => {
+  if (!(window.__STUDIO__ && window.__STUDIO__.local)) return;
+  const desk = window.iamdirectorDesktop;
+  if (!desk || !desk.serverFlags || typeof desk.serverFlags.get !== 'function') return;
+  const $ = id => document.getElementById(id);
+  const wrap = $('srvFlags4Wrap'), note = $('srvFlags4Note'), again = $('srvFlags4Relaunch');
+  if (!wrap) return;
+  const BASE = note ? note.textContent : '';
+  const ROWS = [{ id: 'sfAutoQuote', key: 'SPINE_AUTO_QUOTE' }, { id: 'sfKeyAutosave', key: 'KEY_AUTOSAVE' }];
   const known = st => ROWS.filter(row => Array.isArray(st.keys) && st.keys.includes(row.key));
   const show = st => {
     if (!st || !st.saved || !st.active) return false;
@@ -27730,6 +27808,7 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
 
   const KEY = 'iamd-dc-panel';
   const LOCAL = !!window.__STUDIO__.local;
+  const EXTRAS = window.__STUDIO__.director_extras_web === true;
   const box = document.getElementById('dcPanel');
   let on = false;
   try { on = localStorage.getItem(KEY) === 'on'; } catch (e) {}
@@ -27883,7 +27962,7 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
 
     wrap.append(camRow, camNote, txtRow, blk, perf);
 
-    if (LOCAL) {
+    if (LOCAL || EXTRAS) {
       const btn = el('button', 'r2-mini', '預覽送出句'); btn.type = 'button';
       const out = el('div', 'dc-prev');
       btn.onclick = () => {
@@ -27895,7 +27974,7 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
             out.textContent = ok ? d.prompt + (d.warnings && d.warnings.length ? '\n⚠ ' + d.warnings.join('、') : '')
                                  : '組不出來：' + (errMsg(d) || '未知的錯誤');
           })
-          .catch(() => { out.textContent = '組不出來：連不到本機伺服器'; });
+          .catch(() => { out.textContent = '組不出來：連不到' + (LOCAL ? '本機' : '') + '伺服器'; });
       };
       wrap.append(btn, out);
     }
@@ -28189,7 +28268,7 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
     box.checked = on;
     box.onchange = () => { on = box.checked; try { localStorage.setItem(KEY, on ? 'on' : 'off'); } catch (e) {} };
   }
-  const LOCAL = !!(window.__STUDIO__ && window.__STUDIO__.local);
+  const LOCAL = !!(window.__STUDIO__ && (window.__STUDIO__.local || window.__STUDIO__.director_extras_web === true));
   function rig(scene, spec) {
     return fetch('/api/previs-rig', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                       body: JSON.stringify({ scene, spec }) })
@@ -28201,7 +28280,7 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
   };
 })();
 (function studioPrevisSeed() {
-  if (!(window.__STUDIO__ && window.__STUDIO__.local)) return;
+  if (!(window.__STUDIO__ && (window.__STUDIO__.local || window.__STUDIO__.director_extras_web === true))) return;
   window.__PREVIS_SEED__ = {
     fromDc: (dc, dur, aspect) => fetch('/api/previs-from-dc', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                                                body: JSON.stringify({ dc, dur, aspect }) })

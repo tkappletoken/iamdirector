@@ -100,3 +100,110 @@ def catalog():
 def director_catalog():
     return {"moves": catalog(), "speeds": list(SPEEDS), "text_fields": list(TEXT_FIELDS),
             "labels": dict(LABEL), "max_text": MAX_TEXT}
+
+DC_KEYS = ("move", "speed", "direction", "end", "allow_cuts", "lens", "style", "color", "light", "location", "sound",
+           "blocking", "perf", "by")
+DC_BY = ("agent", "human")
+DC_BLOCK_KEYS = ("name", "x", "depth", "facing", "tox", "todepth", "action")
+
+def dc_clean(dc):
+    if not isinstance(dc, dict):
+        raise ValueError("dc 要是物件")
+    extra = set(dc) - set(DC_KEYS)
+    if extra:
+        raise ValueError("不認得的欄位 %s" % "、".join(sorted(extra)))
+    out = {}
+    for k, v in dc.items():
+        if k == "blocking":
+            if not isinstance(v, list):
+                raise ValueError("blocking 要是清單")
+            rows = []
+            for i, b in enumerate(v):
+                if not isinstance(b, dict) or set(b) - set(DC_BLOCK_KEYS):
+                    raise ValueError("blocking[%d] 只收 %s" % (i, "、".join(DC_BLOCK_KEYS)))
+                rows.append({kk: vv for kk, vv in b.items() if vv not in (None, "")})
+            v = rows
+        elif k == "perf":
+            if not isinstance(v, list) or not all(isinstance(p, dict) and set(p) <= {"name", "notes"} for p in v):
+                raise ValueError("perf 要是 [{name, notes}]")
+            v = [{"name": p.get("name"), "notes": "\n".join(p["notes"]) if isinstance(p.get("notes"), list) else p.get("notes")}
+                 for p in v]
+        elif k == "by":
+            if v not in DC_BY:
+                raise ValueError("by 只能是 %s" % "／".join(DC_BY))
+        elif k == "allow_cuts":
+            if not isinstance(v, bool):
+                raise ValueError("allow_cuts 要是 true／false")
+        elif v is not None and not isinstance(v, str):
+            raise ValueError("%s 要是字串" % k)
+        if v in (None, "", [], False):
+            continue
+        out[k] = v
+    if not set(out) - {"by"}:
+        raise ValueError("dc 是空的（要清掉請給 null）")
+    return out
+
+def dc_controls(dc):
+    c = {"camera_move": dc.get("move"), "speed": dc.get("speed"), "direction": dc.get("direction"), "end": dc.get("end")}
+    if dc.get("allow_cuts"):
+        c["allow_cuts"] = True
+    for k in ("lens", "style", "color", "light", "location", "sound"):
+        c[k] = dc.get(k)
+    return {k: v for k, v in c.items() if v not in (None, "")}
+
+def dc_desc(dc):
+    cam = {k: dc[k] for k in ("move", "speed", "direction", "end") if dc.get(k)}
+    if dc.get("allow_cuts"):
+        cam["allow_cuts"] = True
+    blocking = []
+    for b in dc.get("blocking") or []:
+        one = {"name": b.get("name"), "at": {k: v for k, v in (("x", b.get("x")), ("depth", b.get("depth"))) if v}}
+        if b.get("facing"):
+            one["facing"] = b["facing"]
+        to = {k: v for k, v in (("x", b.get("tox")), ("depth", b.get("todepth"))) if v}
+        if to:
+            one["to"] = to
+        if b.get("action"):
+            one["action"] = b["action"]
+        blocking.append(one)
+    perf = [{"name": p.get("name"), "notes": [n for n in str(p.get("notes") or "").split("\n") if n.strip()]}
+            for p in dc.get("perf") or []]
+    d = {"version": 1, "prompt": "x", "camera": cam, "blocking": blocking, "performance": perf}
+    d.update({k: dc[k] for k in ("lens", "style", "color", "light", "location", "sound") if dc.get(k)})
+    return d
+
+def dirctl_preview(body):
+    from filming import dir_controls
+    try:
+        out = dir_controls.compose(body if isinstance(body, dict) else {}, apply_controls=apply)
+    except (dir_controls.DirControlsError, ControlsError) as e:
+        return 400, {"error": str(e)}
+    return 200, {"prompt": out["prompt"], "warnings": out["warnings"]}
+
+def previs_rig(body):
+    from filming import camera_rigs
+    body = body if isinstance(body, dict) else {}
+    scene, spec = body.get("scene"), body.get("spec")
+    if not isinstance(scene, dict) or not isinstance(scene.get("objs"), list):
+        return 400, {"error": "scene 要是 3D 預演的場景"}
+    try:
+        return 200, camera_rigs.rig(scene, spec)
+    except (ValueError, KeyError, TypeError, IndexError) as e:
+        return 400, {"error": str(e) or type(e).__name__}
+
+def previs_from_dc(body):
+    from filming import dir_controls as D
+    body = body if isinstance(body, dict) else {}
+    dur, aspect = body.get("dur", 5), body.get("aspect") or "16:9"
+    if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not 1 <= dur <= 30:
+        return 400, {"error": "dur 是秒數（1–30）"}
+    if not isinstance(aspect, str) or not re.match(r"^\d{1,2}:\d{1,2}$", aspect):
+        return 400, {"error": "aspect 要像 16:9"}
+    try:
+        dc = dc_clean(body.get("dc"))
+        if not dc.get("blocking"):
+            return 400, {"error": "這一鏡的導演控制沒有站位（blocking）"}
+        scene = D.to_scene(dc_desc(dc), dur=dur, aspect=aspect)
+    except (ValueError, KeyError, TypeError) as e:
+        return 400, {"error": str(e) or type(e).__name__}
+    return 200, {"scene": scene}
