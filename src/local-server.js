@@ -35,9 +35,12 @@ function devFfmpegDir({ appRoot, arch, platform, exists }) {
 // 0.2.31: the web site's onboarding shortcuts (S5 auto-quote on spine step 4, S6 save the key on paste). The server keeps
 // them default off (same names as the web site); the desktop app turns them on out of the box (DEFAULT_ON) and the
 // settings page can turn them off. Auto-quote only quotes (no submit, no spend); the key goes to the local keystore.
+// Provider modules (plan api_fe38d0 P3, default off): STUDIO_PROVIDER_MODULES lets the external Agent build provider
+// modules by chat (its trial call spends one cheapest job on the user's own key, capped); STUDIO_PROVIDER_LOCAL is
+// "allow local generation tools" (ComfyUI-style modules, loopback only).
 const SERVER_FLAGS = Object.freeze(['STUDIO_TTS_FIRST', 'STUDIO_VOICE_LINE', 'STUDIO_LIPSYNC_SHOT',
   'STUDIO_LOCAL_BLOCKING_SYNC', 'STUDIO_WORK_FRAMES', 'STUDIO_MUTE_MODEL_AUDIO', 'STUDIO_UI_V2_CHAT',
-  'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE']);
+  'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE', 'STUDIO_PROVIDER_MODULES', 'STUDIO_PROVIDER_LOCAL']);
 const DEFAULT_ON = Object.freeze(['SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE']);
 
 // settings.json value -> { NAME: boolean } for exactly the whitelisted names
@@ -66,6 +69,16 @@ function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh26
   const token = crypto.randomBytes(32).toString('hex');
   let initialKey = null;
   try { initialKey = keystore.load() || null; } catch (_) { initialKey = null; }
+  // Keys of other sources (provider modules, plan api_fe38d0 P2). Only sent when there are any, so with
+  // just the AppleToken key the init line is byte-identical to 0.2.31 (and an old server ignores `keys`).
+  let otherKeys = null;
+  try {
+    const all = typeof keystore.loadAll === 'function' ? keystore.loadAll() || {} : {};
+    for (const [src, k] of Object.entries(all)) {
+      if (src === 'appletoken' || typeof k !== 'string' || !k) continue;
+      (otherKeys = otherKeys || {})[src] = k;
+    }
+  } catch (_) { otherKeys = null; }
   const args = ['-I', '-B', runtime.server, '--data-dir', dataDir];
   if (gatewayBase) args.push('--gateway-base', gatewayBase);
   if (runtime.ffmpegDir) args.push('--ffmpeg-dir', runtime.ffmpegDir);
@@ -90,13 +103,22 @@ function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh26
 
   function onMessage(msg) {
     if (msg.ready && Number.isInteger(msg.port)) { clearTimeout(timer); readyResolve(msg.port); return; }
+    // `source` is optional: without it this is exactly the 0.2.31 call and reply (the AppleToken key).
+    const hasSource = msg.source !== undefined && msg.source !== null;
     if (msg.op === 'store_key' && typeof msg.key === 'string') {
       let r;
-      try { r = keystore.save(msg.key); } catch (_) { r = { persisted: false, reason: 'invalid' }; }
-      send({ op: 'store_result', id: msg.id, persisted: !!r.persisted, reason: r.reason || null });
+      try { r = hasSource ? keystore.save(msg.key, msg.source) : keystore.save(msg.key); } catch (_) {
+        r = { persisted: false, reason: 'invalid' };
+      }
+      const out = { op: 'store_result', id: msg.id, persisted: !!r.persisted, reason: r.reason || null };
+      send(hasSource ? { ...out, source: msg.source } : out);
       return;
     }
-    if (msg.op === 'clear_key') { keystore.clear(); send({ op: 'clear_result', id: msg.id, ok: true }); }
+    if (msg.op === 'clear_key') {
+      let ok = true;
+      try { if (hasSource) keystore.clear(msg.source); else keystore.clear(); } catch (_) { ok = false; }
+      send(hasSource ? { op: 'clear_result', id: msg.id, ok, source: msg.source } : { op: 'clear_result', id: msg.id, ok });
+    }
     if (msg.op === 'openh264_result' && waiting.has(msg.id)) { waiting.get(msg.id)(msg.ok === true); waiting.delete(msg.id); }
   }
 
@@ -118,7 +140,8 @@ function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh26
     if (onExit) onExit(code);
   });
 
-  send({ op: 'init', token, key: initialKey, openh264_dir: openh264Dir || null });
+  const init = { op: 'init', token, key: initialKey, openh264_dir: openh264Dir || null };
+  send(otherKeys ? { ...init, keys: otherKeys } : init);
 
   return {
     token,

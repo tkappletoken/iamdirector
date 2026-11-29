@@ -808,7 +808,7 @@ pre.err { color:var(--ng); }
       <div class="hint" id="assetHint" hidden></div>
       <div class="bar" id="assetBar" hidden style="margin:5px 0">
         <button type="button" id="assetUpload">上傳成資產</button>
-        <button type="button" id="assetReload" title="換金鑰之後要重取">重新整理</button>
+        <button type="button" id="assetReload" title="換金鑰之後要重取" data-po-title="重新取得素材清單">重新整理</button>
         <input type="file" id="assetFile" accept="image/*,video/*,audio/*" multiple hidden>
         <span class="spacer"></span>
         <span class="note" id="assetCount"></span>
@@ -951,7 +951,7 @@ pre.err { color:var(--ng); }
         <div id="srvFlags2Wrap" hidden style="margin-top:14px">
           <div class="printed" style="font-weight:600">導演台與合併（測試中）</div>
           <div class="chk" id="sfBlockingSyncRow" hidden style="margin-top:6px"><input type="checkbox" id="sfBlockingSync"><label for="sfBlockingSync">站位換算成導演控制<span class="note"> · Agent 可以把 3D 預演裡人偶的站位換算成這一鏡的導演控制（previs_blocking_sync）；不花錢</span></label></div>
-          <div class="chk" id="sfWorkFramesRow" hidden style="margin-top:6px"><input type="checkbox" id="sfWorkFrames"><label for="sfWorkFrames">每一鏡指定首尾幀<span class="note"> · 作品的每一鏡可以指定首尾幀或參考圖，Agent 一條龍照它送件（work_run）；生成照舊走核准卡，會產生費用</span></label></div>
+          <div class="chk" id="sfWorkFramesRow" hidden style="margin-top:6px"><input type="checkbox" id="sfWorkFrames"><label for="sfWorkFrames">每一鏡指定首尾幀<span class="note"> · 作品的每一鏡可以指定首尾幀或參考圖，Agent 一條龍照它直接送件（work_run），會產生費用；只在超過花費硬上限時擋下</span></label></div>
           <div class="chk" id="sfMuteAudioRow" hidden style="margin-top:6px"><input type="checkbox" id="sfMuteAudio"><label for="sfMuteAudio">合併時原聲預設靜音<span class="note"> · 合併成一部時，影片原本的聲音預設換成靜音（配音另外鋪）；不花錢</span></label></div>
           <div class="hint" id="srvFlags2Note">預設全關。改了要重新開啟 App 才生效。</div>
           <button type="button" id="srvFlags2Relaunch" class="ghost" hidden style="margin-top:6px">重新開啟 App 套用</button>
@@ -975,19 +975,36 @@ pre.err { color:var(--ng); }
         </div>
         
         
+        <div id="srvFlags5Wrap" hidden style="margin-top:14px">
+          <div class="printed" style="font-weight:600">供應商模組（測試中）</div>
+          <div class="chk" id="sfProvModulesRow" hidden style="margin-top:6px"><input type="checkbox" id="sfProvModules"><label for="sfProvModules">用對話接其他 API 供應商<span class="note"> · 外部 Agent 可以照文件建立供應商模組（provider_draft／probe／save）；試打會用你自己的金鑰真的送一件最便宜的，受單件上限擋，會產生費用</span></label></div>
+          <div class="chk" id="sfProvLocalRow" hidden style="margin-top:6px"><input type="checkbox" id="sfProvLocal"><label for="sfProvLocal">允許連本機生成工具<span class="note"> · ComfyUI 這類跑在這台電腦上的工具，只准連 127.0.0.1／localhost；不開的話 Agent 建不了這種模組</span></label></div>
+          <div class="hint" id="srvFlags5Note">預設關。改了要重新開啟 App 才生效。</div>
+          <button type="button" id="srvFlags5Relaunch" class="ghost" hidden style="margin-top:6px">重新開啟 App 套用</button>
+        </div>
+        
+        
+        <div id="provCardsWrap" hidden style="margin-top:14px">
+          <div class="printed" style="font-weight:600">供應商模組</div>
+          <div class="hint">Agent 用對話建立的供應商。金鑰只在這裡輸入（不要貼在對話裡），只存在這台電腦；卡片內容改過就要重新輸入。</div>
+          <div id="provCardsList"></div>
+          <button type="button" id="provCardsReload" class="ghost" style="margin-top:6px">重新整理</button>
+        </div>
+        
+        
         <div id="srvFlagsWrap" hidden style="margin-top:14px">
           <div class="printed" style="font-weight:600">配音與對嘴（測試中）</div>
           <div class="chk" style="margin-top:6px"><input type="checkbox" id="sfVoiceLine"><label for="sfVoiceLine">一句台詞配音<span class="note"> · Agent 可以替一句台詞配音（voice_line）；會產生費用</span></label></div>
           <div class="chk" style="margin-top:6px"><input type="checkbox" id="sfLipsyncShot"><label for="sfLipsyncShot">對嘴一鏡<span class="note"> · Agent 可以用定裝圖＋配音替對嘴影片報價（lipsync_shot）；生成時會產生費用</span></label></div>
           <div class="chk" style="margin-top:6px"><input type="checkbox" id="sfTtsFirst"><label for="sfTtsFirst">先配音再對嘴<span class="note"> · Agent 一次做完配音＋對嘴報價（dub_lipsync_shot）；配音會產生費用</span></label></div>
-          <div class="hint" id="srvFlagsNote">預設全關。打開之後 Agent 經本機 MCP 多出對應的工具；花錢照舊走核准卡與上限。改了要重新開啟 App 才生效。</div>
+          <div class="hint" id="srvFlagsNote">預設全關。打開之後 Agent 經本機 MCP 多出對應的工具；花錢只在超過花費硬上限時擋下。改了要重新開啟 App 才生效。</div>
           <button type="button" id="srvFlagsRelaunch" class="ghost" hidden style="margin-top:6px">重新開啟 App 套用</button>
         </div>
         
         
         <div id="filmSetWrap" hidden style="margin-top:14px">
           <div class="printed" style="font-weight:600">長片與接縫（測試中）</div>
-          <div class="chk" style="margin-top:6px"><input type="checkbox" id="fsLongFilm"><label for="fsLongFilm">長片接力<span class="note"> · 只給一句話時切成 6–10 段、每段約 8 秒；段數變多，生成費用跟著變多（照舊走核准卡與上限）</span></label></div>
+          <div class="chk" style="margin-top:6px"><input type="checkbox" id="fsLongFilm"><label for="fsLongFilm">長片接力<span class="note"> · 只給一句話時切成 6–10 段、每段約 8 秒；段數變多，生成費用跟著變多（只在超過花費硬上限時擋下）</span></label></div>
           <div class="hint" id="fsLongFilmNote"></div>
           <div class="chk" style="margin-top:6px"><input type="checkbox" id="fsSeamRedo"><label for="fsSeamRedo">接縫不合格自動重做<span class="note"> · 交片前接不上的那一段重拍一次（每個接縫最多 1 次）；會產生費用</span></label></div>
           <div class="hint" id="fsSeamRedoNote"></div>
@@ -1254,6 +1271,8 @@ pre.err { color:var(--ng); }
 <!-- STUDIO-MANIFEST -->
 <script>
 const $ = id => document.getElementById(id);
+const pointsOnly = () => !!(window.__STUDIO__ && window.__STUDIO__.points_only === true && !window.__STUDIO__.local);
+const PAYER_LINE_PO = { points: '這件扣本站點數' };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const KEY = 'siraya-jobs-v2';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -1747,6 +1766,7 @@ function dualPts(apple, retail, opt) {
   const ask = typeof window !== 'undefined' && typeof window.__PAYER_OF__ === 'function' ? window.__PAYER_OF__ : null;
   const payer = opt.payer || (ask ? ask(opt.cap || 'video') : '');
   if (payer !== 'own_key' && pointsOn() && r != null && r !== '') return r + ' 點';
+  if ((typeof pointsOnly === 'function' && pointsOnly())) return r != null && r !== '' ? r + ' 點' : '—';
   return apple + ' AppleToken 點';
 }
 
@@ -1806,7 +1826,7 @@ async function loadModels() {
     } else if (window.__STUDIO__ && d.needs_key) {
       $('conn').textContent = window.__STUDIO__.local
         ? '● 用你自己的 API 金鑰生成，作品存在這台電腦 · 點這裡貼上金鑰'
-        : '● 還沒有模型目錄 · 到「付款與金鑰」設定，或等平台開通';
+        : (typeof pointsOnly === 'function' && pointsOnly()) ? '● 還沒有模型目錄 · 等平台開通本站點數' : '● 還沒有模型目錄 · 到「付款與金鑰」設定，或等平台開通';
       $('conn').style.color = 'var(--grease)';
       $('conn').title = d.error_text || '';
       $('conn').style.cursor = 'pointer';
@@ -2510,7 +2530,7 @@ async function refreshAssets(probe) {
     bar.hidden = true; box.innerHTML = '';
     note.textContent = ' · 這個上游沒有';
     hint.hidden = false;
-    hint.textContent = '這個上游沒有素材資產端點，或還沒設定金鑰。'
+    hint.textContent = (typeof pointsOnly === 'function' && pointsOnly()) ? '素材庫暫時讀不到，請稍後再試。' : '這個上游沒有素材資產端點，或還沒設定金鑰。'
       + '不含人臉的參考素材直接用上面的本機素材就可以；含人臉的需要一個支援資產的上游。';
     return;
   }
@@ -3940,10 +3960,10 @@ function sbTextModelNow() {
 function noPayerHint(pid) {
   const el = $('alert');
   if (!el) return;
-  el.textContent = '還沒有付款方式：貼上金鑰後就能報價。';
+  el.textContent = (typeof pointsOnly === 'function' && pointsOnly()) ? '本站點數不夠：先儲值就能報價。' : '還沒有付款方式：貼上金鑰後就能報價。';
   el.className = 'alert show info';
   const b = document.createElement('button');
-  b.type = 'button'; b.className = 'no-payer-go'; b.textContent = '去貼金鑰';
+  b.type = 'button'; b.className = 'no-payer-go'; b.textContent = (typeof pointsOnly === 'function' && pointsOnly()) ? '去儲值' : '去貼金鑰';
   b.onclick = () => {
     el.className = 'alert';
     const S = window.__SIMPLE__;
@@ -5671,7 +5691,7 @@ document.addEventListener('keydown', e => {
     conn.dataset.upstream = upstream;
 
     const raw = conn.textContent.replace(/^●\s*/, '');
-    const head = good ? '已連線' : /付款與金鑰|作品存在這台電腦/.test(raw) ? raw : '連不上';
+    const head = good ? '已連線' : /付款與金鑰|作品存在這台電腦/.test(raw) ? raw : /等平台開通本站點數/.test(raw) ? raw : '連不上';
     const extra = [];
 
     conn.className = 'bar-state';
@@ -5685,6 +5705,7 @@ document.addEventListener('keydown', e => {
       gone.length ? '未搬：' + gone.join('、') : ''
     ].filter(Boolean).join('\n');
     conn.title = good ? '已連上服務，可以報價和生成影片。'
+      : /等平台開通本站點數/.test(head) ? '本站點數還沒開通，開通後就能生成。'
       : /付款與金鑰/.test(head) ? '還沒有付款方式：點這裡到「付款與金鑰」貼上你的 AppleToken 金鑰。'
       : '暫時連不上服務，請稍後再試；一直連不上請聯絡我們。';
     conn.dataset.painted = conn.title;
@@ -5883,7 +5904,7 @@ document.addEventListener('keydown', e => {
     const note = document.createElement('div');
     note.style.cssText =
       'font:var(--printed);color:var(--grease);line-height:1.5;white-space:normal;margin-top:10px';
-    note.textContent = '本站點數用在「這件由誰付：本站點數」的送件上。' +
+    note.textContent = (typeof pointsOnly === 'function' && pointsOnly()) ? '每一件生成都從這裡的本站點數扣。' : '本站點數用在「這件由誰付：本站點數」的送件上。' +
       '用你自己 AppleToken 金鑰送的件扣的是那把金鑰的額度，不扣這裡。';
     wallet.append(note);
 
@@ -6300,7 +6321,7 @@ document.addEventListener('keydown', e => {
         const price = q.d.payer === 'points' ? '≈ ' + q.d.points + ' 點' : '≈ US$' + q.d.est_cost;
         go.textContent = st.busy ? '外擴中…（約 10–40 秒）' : '產生 ' + st.aspect + ' · ' + price;
         go.disabled = st.busy;
-        pay.textContent = (OP_PAYER[q.d.payer] || '') + '；圖片沒有平台確認單，按下去就是這個價格';
+        pay.textContent = (((typeof pointsOnly === 'function' && pointsOnly()) ? PAYER_LINE_PO : OP_PAYER)[q.d.payer] || '') + '；圖片沒有平台確認單，按下去就是這個價格';
       } else { go.disabled = true; if (!st.busy) go.textContent = st.aspect ? '這個比例做不了' : '查價中…'; }
     }
     OP_ASPECTS.forEach(([a, label]) => {
@@ -6649,6 +6670,7 @@ document.addEventListener('keydown', e => {
       line('你選的秒數', sg.label);
       line('平台解析的秒數', sg.gotText, !hasVideoRef && sg.mismatch);
       line('費用', priceText == null ? '（確認單沒給）' : priceText);
+      provPriceLine(box, sheet);
       if (sheet.open_ended || hasVideoRef) {
         line('帶參考影片', sheet.billing_note || '上游按參考影片秒數＋成品秒數計費，實際可能較高', true);
       }
@@ -6657,7 +6679,7 @@ document.addEventListener('keydown', e => {
       const shortBy = sheet.payer === 'points' && onePts != null
         ? pointsShort(Number(onePts) * nOf, sheet.points_available) : null;
       if (sheet.payer === 'points') {
-        line('這件由誰付', '本站 ' + (sheet.charge_points != null ? sheet.charge_points : '—') + ' 點');
+        line((typeof pointsOnly === 'function' && pointsOnly()) ? '這件' : '這件由誰付', '本站 ' + (sheet.charge_points != null ? sheet.charge_points : '—') + ' 點');
         if (sheet.points_available != null) {
           line('你的本站點數', shortBy
             ? sheet.points_available + ' 點，還差 ' + shortBy.toFixed(2) + ' 點'
@@ -13162,11 +13184,28 @@ document.addEventListener('keydown', e => {
   const byId = id => document.getElementById(id);
   const PREF = 'studio.payer.';
   let STATE = null;
+  const POINTS_ONLY = (typeof pointsOnly === 'function' && pointsOnly());
+  const toTopup = () => { const q = byId('studioQuota'); if (q && !q.hidden) { q.click(); return true; } return false; };
+  if (POINTS_ONLY) document.querySelectorAll('[data-po-title]').forEach(e => { e.title = e.dataset.poTitle; });
+  function topupBox() {
+    const box = document.createElement('div');
+    box.className = 'payer-inline';
+    const t = document.createElement('p');
+    t.innerHTML = '<b>網頁版用本站點數生成。</b>點數不夠時先儲值，按確認之前不會花錢。';
+    const go = document.createElement('button');
+    go.type = 'button'; go.className = 'primary'; go.textContent = '去儲值';
+    const msg = document.createElement('div');
+    msg.className = 'payer-msg';
+    go.onclick = () => { if (!toTopup()) { msg.className = 'payer-msg bad'; msg.textContent = '儲值暫時還沒開放，請稍後再試'; } };
+    box.append(t, go, msg);
+    return box;
+  }
 
   const pref = cap => { try { return localStorage.getItem(PREF + cap) || ''; } catch (e) { return ''; } };
   const cachePref = (cap, v) => { try { localStorage.setItem(PREF + cap, v); } catch (e) { } };
   const ALL_CAPS = ['video', 'image', 'tts', 'music', 'lipsync'];
   const setPref = (cap, v) => {
+    if (POINTS_ONLY) return;
     const before = effective(cap);
     ALL_CAPS.forEach(c => cachePref(c, v));
     prevFetch('/api/payer/choice', {
@@ -13274,6 +13313,7 @@ document.addEventListener('keydown', e => {
   function effective(cap) {
     const c = capOf(cap);
     if (!c) return '';
+    if (POINTS_ONLY) return c.points ? 'points' : '';
     if (hasKey(c) && pref(cap) !== 'points') return 'own_key';
     if (c.points) return 'points';
     if (hasKey(c)) return 'own_key';
@@ -13305,6 +13345,8 @@ document.addEventListener('keydown', e => {
       if (r.ok) STATE = await r.json();
     } catch (e) { }
     const one = STATE && STATE.payer_choice && STATE.payer_choice.value;
+    if (POINTS_ONLY && pref('video') && pref('video') !== 'points' &&
+        ((STATE && STATE.sources) || []).some(x => x.has_key)) syncAssets('points', 'own_key');
     if (one) ALL_CAPS.forEach(c => cachePref(c, one));
     renderTickets();
     if (typeof window.__REPRICE_MODELS__ === 'function') window.__REPRICE_MODELS__();
@@ -13341,9 +13383,14 @@ document.addEventListener('keydown', e => {
     t.hidden = false;
     const ownText = '你的 ' + provName(c.own_key.provider) + ' 金鑰 <b>··' +
       (c.own_key.last4 || '') + '</b>';
+    if (POINTS_ONLY) {
+      t.setAttribute('aria-label', '這件的點數');
+      t.innerHTML = '<span class="pt-k">這件</span><span class="pt-v">' +
+        pointsText(cap).replace(/^本站 /, '').replace(/^本站點數/, '點數') + '</span>';
+    } else
     t.innerHTML = '<span class="pt-k">這件由誰付</span><span class="pt-v">' +
       (who === 'own_key' ? ownText : pointsText(cap)) + '</span>';
-    if (hasKey(c) && c.points) {
+    if (!POINTS_ONLY && hasKey(c) && c.points) {
       const seg = document.createElement('span');
       seg.className = 'payer-seg';
       [['own_key', '我的金鑰'], ['points', '本站點數']].forEach(([v, label]) => {
@@ -13400,7 +13447,7 @@ document.addEventListener('keydown', e => {
         cost.textContent = '';
         const b = document.createElement('button');
         b.type = 'button'; b.className = 'est-setup';
-        b.textContent = pointsOn() ? '先到付款與金鑰設定 →' : '貼上你的 AppleToken 金鑰 →';
+        b.textContent = POINTS_ONLY ? '去儲值 →' : pointsOn() ? '先到付款與金鑰設定 →' : '貼上你的 AppleToken 金鑰 →';
         b.onclick = () => load().then(openSheet);
         cost.append(b);
       } else {
@@ -13409,7 +13456,7 @@ document.addEventListener('keydown', e => {
     }
     if (byId('estTime')) { byId('estTime').textContent = '—'; byId('estTime').className = 'report-v unset'; }
     if (byId('estNote')) byId('estNote').textContent = why === 'payer'
-      ? (pointsOn() ? '還沒有付款方式：貼上自己的 AppleToken 金鑰後，這裡會顯示每一件的費用'
+      ? (POINTS_ONLY ? '網頁版只用本站點數：本站點數開放後，這裡會顯示每一件的費用' : pointsOn() ? '還沒有付款方式：貼上自己的 AppleToken 金鑰後，這裡會顯示每一件的費用'
                     : '生成用的是你自己的 AppleToken 額度：貼上金鑰後，這裡會顯示每一件的費用')
       : '挑好模型後，這裡會顯示每一件的費用';
     if (typeof renderSecondsAdvice === 'function') renderSecondsAdvice(null);
@@ -13448,9 +13495,10 @@ document.addEventListener('keydown', e => {
   };
 
   const note = document.querySelector('.roll-note');
-  if (note) note.textContent = '⌘↵ 直接開拍 · 送出後不會改付款方式';
+  if (note) note.textContent = POINTS_ONLY ? '⌘↵ 直接開拍 · 確認後才扣點' : '⌘↵ 直接開拍 · 送出後不會改付款方式';
 
   function openSheet() {
+    if (POINTS_ONLY) { toTopup(); return; }
     const back = document.createElement('div');
     back.className = 'payer-back';
     const box = document.createElement('div');
@@ -13626,7 +13674,7 @@ document.addEventListener('keydown', e => {
   function mountMenu() {
     const menu = byId('studioWhoMenu');
     const out = byId('signOut');
-    if (!menu || byId('studioPayerBtn')) return;
+    if (POINTS_ONLY || !menu || byId('studioPayerBtn')) return;
     const b = document.createElement('button');
     b.type = 'button'; b.id = 'studioPayerBtn'; b.setAttribute('role', 'menuitem');
     b.textContent = '付款與金鑰';
@@ -13640,6 +13688,7 @@ document.addEventListener('keydown', e => {
   }
 
   function keyForm(cap, done) {
+    if (POINTS_ONLY) return topupBox();
     const box = document.createElement('div');
     box.className = 'payer-inline';
     const t = document.createElement('p');
@@ -13702,7 +13751,7 @@ document.addEventListener('keydown', e => {
     const path = url.split('?')[0].replace(/^https?:\/\/[^/]+/, '');
     if (String((opts && opts.method) || 'GET').toUpperCase() !== 'POST' || !KEY_SPEND.includes(path)) return p;
     p.then(r => {
-      if (r.status !== 409 || keySheetOpen) return;
+      if (POINTS_ONLY || r.status !== 409 || keySheetOpen) return;
       r.clone().json().then(d => {
         if (!d || !d.need_key || keySheetOpen || document.querySelector('.payer-sheet')) return;
         keySheetOpen = true;
@@ -13712,7 +13761,8 @@ document.addEventListener('keydown', e => {
     return p;
   };
 
-  window.__STUDIO_PAYER__ = { open: () => load().then(openSheet), effective, reload: load, state: () => STATE, keyForm };
+  window.__STUDIO_PAYER__ = { open: () => load().then(openSheet), effective, reload: load, state: () => STATE,
+                              pointsOnly: POINTS_ONLY, keyForm };
   mountMenu();
   stateReady = load();
 })();
@@ -15539,7 +15589,8 @@ document.addEventListener('keydown', e => {
     const r = (j && j.response) || {}, st = (j && j.statusRaw) || {};
     if (st.refunded_points != null) return '本站點數：這件已全額退回 ' + st.refunded_points + ' 點。';
     if (r.released_points != null) return '本站點數：送件被拒，預扣的 ' + r.released_points + ' 點已放回，沒有扣點。';
-    if (r.payer === 'own_key') return '這件用的是你自己的金鑰：本站沒有扣點；上游是否計費以 AppleToken 帳單為準。';
+    if (r.payer === 'own_key') return (typeof pointsOnly === 'function' && pointsOnly()) ? '這件不是用本站點數送的，本站沒有扣點。'
+      : '這件用的是你自己的金鑰：本站沒有扣點；上游是否計費以 AppleToken 帳單為準。';
     if (!j || !j.id) return '這件沒有建立成工作：本站沒有扣點。';
     return '用本站點數送的件，上游沒出片時會在查狀態那一刻自動全額退回。';
   }
@@ -15719,7 +15770,7 @@ document.addEventListener('keydown', e => {
       const s0 = shotStats(sh.sid, jobs, CHG);
       if (s0.n) {
         const hit = capHit(s0, pcfg());
-        const p = h('span', 'r3-pill' + (hit ? ' hot' : ''), '抽 ' + s0.n + (pcfg().cap ? '/' + pcfg().cap : '') + ' · ' + (s0.approx ? '≈' : '') + s0.pts + ' 點' + (s0.own ? ' ＋自帶金鑰 ' + s0.own + ' 次' : ''));
+        const p = h('span', 'r3-pill' + (hit ? ' hot' : ''), '抽 ' + s0.n + (pcfg().cap ? '/' + pcfg().cap : '') + ' · ' + (s0.approx ? '≈' : '') + s0.pts + ' 點' + (s0.own && !(typeof pointsOnly === 'function' && pointsOnly()) ? ' ＋自帶金鑰 ' + s0.own + ' 次' : ''));
         p.title = hit ? '這一鏡到了專案的重抽上限：再抽之前先考慮改分鏡、換模型或拆短（確認單上要多勾一次）'
                       : '這一鏡送出過 ' + s0.n + ' 次，累積花費 ' + s0.pts + ' 點' + (s0.approx ? '（含估價）' : '');
         statEl = p;
@@ -16569,7 +16620,7 @@ document.addEventListener('keydown', e => {
   }
   const PAYER_LINE = { own_key: '這件由誰付：從你的 AppleToken 額度扣', points: '這件由誰付：本站點數' };
   const modelName = id => ((((typeof CATALOG !== 'undefined' && CATALOG) || {}).video || []).find(x => x && x.send === id) || {}).name || id;
-  const fmtU = u => (u.pts != null ? u.pts + ' 點' : u.at != null ? u.at + ' AppleToken 點' : '—');
+  const fmtU = u => (u.pts != null ? u.pts + ' 點' : u.at != null && !(typeof pointsOnly === 'function' && pointsOnly()) ? u.at + ' AppleToken 點' : '—');
   async function quote(p) {
     try {
       const r = await fetch('/api/estimate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(estCtxOf(p)) });
@@ -16725,8 +16776,8 @@ document.addEventListener('keydown', e => {
             total = sumUnits(us);
             tn.textContent = '';
             tn.append(document.createTextNode(total.pts != null ? String(total.pts) : total.at != null ? String(total.at) : '以確認單為準'),
-                      h('small', null, total.pts != null ? ' 點' : total.at != null ? ' AppleToken 點' : ''));
-            pay.textContent = PAYER_LINE[total.payer] || '';
+                      h('small', null, total.pts != null ? ' 點' : total.at != null && !(typeof pointsOnly === 'function' && pointsOnly()) ? ' AppleToken 點' : ''));
+            pay.textContent = ((typeof pointsOnly === 'function' && pointsOnly()) ? PAYER_LINE_PO : PAYER_LINE)[total.payer] || '';
             sync();
           });
       }
@@ -16838,7 +16889,7 @@ document.addEventListener('keydown', e => {
         const mid = (j && ((j.payload && j.payload.model) || j.model)) || '';
         meta.append(h('span', 'm', modelName(mid) || '—'),
                     h('span', null, t.sec != null ? (Math.round(t.sec * 10) / 10) + 's' : ''),
-                    h('span', 'c', r.payer === 'own_key' ? '自帶金鑰' : r.charged_points != null ? r.charged_points + ' 點' : (j && j.estCost ? '≈' + (Math.round(j.estCost * 100) / 100) : '')));
+                    h('span', 'c', r.payer === 'own_key' ? ((typeof pointsOnly === 'function' && pointsOnly()) ? '未扣點' : '自帶金鑰') : r.charged_points != null ? r.charged_points + ' 點' : (j && j.estCost ? '≈' + (Math.round(j.estCost * 100) / 100) : '')));
         const tag = j && j.applied && j.applied.draft ? '草稿 ' + (j.applied.draft.res || '') : j && j.applied && j.applied.final ? '定稿'
           : j && j.nset ? (j.nset.shoot ? '試拍' : '×' + j.nset.of + ' 第 ' + (j.idx || '?') + ' 版') : k === 0 ? '原版' : '';
         if (tag) meta.insertBefore(h('span', 'tag', tag), meta.children[1]);
@@ -17150,7 +17201,7 @@ document.addEventListener('keydown', e => {
         f.append(im, h('figcaption', null, (sh.first.from ? '第 ' + sh.first.from.cell + ' 格 · ' : '') + (sh.first.w && sh.first.h ? sh.first.w + '×' + sh.first.h : sh.first.size || '')));
         side.append(f);
       }
-      side.append(h('div', 'g-note', '用的是工作台的圖片生成（跟圖片工作區同一條），付款方照你在上排選的。3×3、每格標號，九個機位：' + GRID_SETUPS.map((x, i) => (i + 1) + ' ' + x[1]).join('、') + '。'));
+      side.append(h('div', 'g-note', '用的是工作台的圖片生成（跟圖片工作區同一條），' + ((typeof pointsOnly === 'function' && pointsOnly()) ? '費用從本站點數扣' : '付款方照你在上排選的') + '。3×3、每格標號，九個機位：' + GRID_SETUPS.map((x, i) => (i + 1) + ' ' + x[1]).join('、') + '。'));
     }
     function paintStage() {
       stage.textContent = '';
@@ -17530,14 +17581,15 @@ document.addEventListener('keydown', e => {
     catch (e) {}
     return CAPS;
   }
-  const PLANNED = { lipsync: 'AppleToken 的對嘴模型還沒在正式站上架；付款方的註冊表已經留好位置，上架後在這裡開。' };
+  const PLANNED = { lipsync: (typeof pointsOnly === 'function' && pointsOnly()) ? '對嘴模型還沒上架，上架後在這裡開。'
+                              : 'AppleToken 的對嘴模型還沒在正式站上架；付款方的註冊表已經留好位置，上架後在這裡開。' };
   function payerText(cap) {
     const c = CAPS[cap];
     if (!c) return '';
     if (!c.open) return '尚未開放';
     if (c.default === 'own_key') return '自帶金鑰 ••' + ((c.own_key && c.own_key.last4) || '');
     if (c.default === 'points') return '本站點數';
-    return '沒有付款方式';
+    return (typeof pointsOnly === 'function' && pointsOnly()) ? '本站點數（尚未開放）' : '沒有付款方式';
   }
 
   const norm = t => String(t || '').replace(/[\s，。、！？!?,.…「」“”"'：:；;～~—\-]/g, '').toLowerCase();
@@ -18380,7 +18432,7 @@ document.addEventListener('keydown', e => {
       if (!r.ok || !r.d.audio) { say('試聽失敗：' + errText(r.d)); return; }
       const got = await srcOf(r.d.audio);
       try { const a = new Audio(got.src); a.play().catch(() => {}); } catch (e) {}
-      say('試聽：' + (r.d.charged_points ? r.d.charged_points + ' 點' : '自帶金鑰'), true);
+      say('試聽：' + (r.d.charged_points ? r.d.charged_points + ' 點' : (typeof pointsOnly === 'function' && pointsOnly()) ? '0 點' : '自帶金鑰'), true);
     };
     return box;
   }
@@ -18484,13 +18536,13 @@ document.addEventListener('keydown', e => {
         try { const r = await post('/api/estimate', turnBody(c, list[i], src, model)); u = (R5().unitOf || (x => x))(r.d); } catch (e) {}
         if (my !== seq) return;
         units.push(u);
-        rows[i].className = 'p'; rows[i].textContent = u.pts != null ? u.pts + ' 點' : u.at != null ? u.at + ' AppleToken 點' : '估不出';
+        rows[i].className = 'p'; rows[i].textContent = u.pts != null ? u.pts + ' 點' : u.at != null && !(typeof pointsOnly === 'function' && pointsOnly()) ? u.at + ' AppleToken 點' : '估不出';
       }
       const sum = typeof R5().sumUnits === 'function' ? R5().sumUnits(units) : { pts: null };
       tn.textContent = sum.pts != null ? String(sum.pts) : sum.at != null ? String(sum.at) : '—';
       if (sum.pts != null) tn.append(h('small', null, ' 點'));
-      else if (sum.at != null) tn.append(h('small', null, ' AppleToken 點'));
-      pay.textContent = (R5().PAYER_LINE || {})[sum.payer] || '';
+      else if (sum.at != null && !(typeof pointsOnly === 'function' && pointsOnly())) tn.append(h('small', null, ' AppleToken 點'));
+      pay.textContent = ((typeof pointsOnly === 'function' && pointsOnly()) ? PAYER_LINE_PO : (R5().PAYER_LINE || {}))[sum.payer] || '';
       go.disabled = !list.length || sum.pts == null && sum.at == null;
       go.textContent = list.length ? '確認並生成 ' + list.length + ' 個角度' : '勾選要補的角度';
       if (go.disabled && list.length) note.textContent = '有角度估不出價，先別送。';
@@ -18558,7 +18610,7 @@ document.addEventListener('keydown', e => {
     const fmod = h('div', 'r6-field'); fmod.append(h('label', null, '影片模型（只列收參考影片的）'));
     const ms = sel(models, model, '影片模型'); ms.onchange = () => { model = ms.value; }; fmod.append(ms);
     const note = h('div', 'r5-note', '只取動作、走位與運鏡；人換成灰色無臉人偶、場景換成灰盒——外觀不會跟著參考影片走。' +
-      '按下去會排進佇列，確認單先列出價格與付款方，確認了才扣點。好了會放回這一鏡的動作來源槽（跟 3D 預演的錄影同一格）。');
+      '按下去會排進佇列，確認單先列出價格' + ((typeof pointsOnly === 'function' && pointsOnly()) ? '' : '與付款方') + '，確認了才扣點。好了會放回這一鏡的動作來源槽（跟 3D 預演的錄影同一格）。');
     const ft = h('footer'); const no = h('button', null, '返回'); no.type = 'button';
     const go = h('button', 'go', '排進佇列（先出確認單）'); go.type = 'button'; go.disabled = !ref;
     ft.append(h('span', 'sp'), no, go);
@@ -21497,7 +21549,7 @@ document.addEventListener('keydown', e => {
       c.append(el('p', 'ag-k', it.path === '/api/generate' ? '影片送件' : it.path === '/api/image-generate' ? '圖片生成'
         : /audio/.test(it.path) ? '配音／配樂送件' : it.path === '/api/post-process' ? '音軌後處理' : it.path));
       const amt = el('div', 'amt', ch.points != null ? ch.points + ' 點' : '金額送出時才知道');
-      amt.append(el('small', null, ch.payer === 'own_key' ? '從你的 AppleToken 額度扣' : ch.payer === 'points' ? '本站點數' : ''));
+      amt.append(el('small', null, ch.payer === 'own_key' ? ((typeof pointsOnly === 'function' && pointsOnly()) ? '' : '從你的 AppleToken 額度扣') : ch.payer === 'points' ? '本站點數' : ''));
       const q = FEED.quotes[(it.body || {}).quote_id];
       c.append(amt, el('div', 'sum', q ? (q.model + '：' + q.prompt) : (it.summary || '')));
       c.append(el('div', 'who', 'Agent 在 ' + ago(it.created_at) + ' 送來 · 24 小時內有效 · 核准後也計入這把權杖的每日點數上限'));
@@ -21605,7 +21657,7 @@ document.addEventListener('keydown', e => {
       } else {
         Object.assign(r, { quoted: num(c.points), reserved: num(c.reserved), charged: num(c.charged), refunded: num(c.refunded),
                            usd: num(c.upstream_cost), state: c.status });
-        if (c.payer === 'own_key') r.note = '自帶金鑰' + (r.usd != null ? ' · USD ' + r.usd : '');
+        if (c.payer === 'own_key') r.note = (typeof pointsOnly === 'function' && pointsOnly()) ? '未扣本站點數' : '自帶金鑰' + (r.usd != null ? ' · USD ' + r.usd : '');
         else if (r.refunded) r.note = '已退點';
         else if (c.status === 'charged' && r.charged != null && r.quoted != null && Math.abs(r.charged - r.quoted) > 0.005)
           r.note = '實扣跟報價不同（帶參考影片的件照實際結算）';
@@ -21991,12 +22043,13 @@ document.addEventListener('keydown', e => {
       i.onchange = () => { QCFG = qcCfgOf(Object.assign({}, QCFG, { [key]: i.value })); i.value = QCFG[key]; saveCfg(); };
       return i;
     };
-    const auto = cb('qcAuto', '完成後自動驗片', 'auto', '每支完成後取 3 格畫面給視覺模型打分（物種、毛色、畸形）。付款方跟那一支影片一樣：本站點數件照實收扣點（每支不到 1 點，先依上限預扣），自帶金鑰件扣你自己的 AppleToken 額度；同樣畫面重驗不重扣');
+    const auto = cb('qcAuto', '完成後自動驗片', 'auto', '每支完成後取 3 格畫面給視覺模型打分（物種、毛色、畸形）。' + ((typeof pointsOnly === 'function' && pointsOnly()) ? '照實收扣本站點數（每支不到 1 點，先依上限預扣）'
+      : '付款方跟那一支影片一樣：本站點數件照實收扣點（每支不到 1 點，先依上限預扣），自帶金鑰件扣你自己的 AppleToken 額度') + '；同樣畫面重驗不重扣');
     const rate = cb('qcRate', '回報驗片評分', 'rate', '驗片分數換成 1–5 分回報給影片供應商，幫忙改善生成品質（不收費），對帳表裡可以手動改');
     const re = h('span', 'qc-re');
     re.append(h('span', null, '低於'), num('qcTh', 'threshold', 1, 10, '驗片 1–10 分，低於這個分數就重生'),
               h('span', null, '分自動重生，最多'), num('qcN', 'retries', 0, 5, '0＝不自動重生'), h('span', null, '次'));
-    re.title = '重生照同一份參數重送：照常報價（「先確認費用」開著會跳確認單），付款方與 Agent 權杖的每日上限照舊';
+    re.title = '重生照同一份參數重送：照常報價（「先確認費用」開著會跳確認單），' + ((typeof pointsOnly === 'function' && pointsOnly()) ? '' : '付款方與 ') + 'Agent 權杖的每日上限照舊';
     row.append(h('span', 'qc-tag', '驗片'), auto, rate, re);
     host.after(row);
     paintCfg();
@@ -23444,6 +23497,7 @@ document.addEventListener('keydown', e => {
     const mv = MD ? String(MD.get('video') || '') : '';
     const mb = btn('dh-chip mdl', '✦ 影片模型：' + (mv ? mv.split('/').pop() : '自動'), () => { const pay = window.__STUDIO_PAYER__; if (pay) pay.open(); });
     mb.title = '在「付款與金鑰」面板指定預設模型'; mb.dataset.k = 'model';
+    if (window.__STUDIO_PAYER__ && window.__STUDIO_PAYER__.pointsOnly) { mb.disabled = true; mb.title = '用的影片模型'; }
     const vo = h('span', 'dh-chip', '旁白：第 5 步再選'); vo.title = '旁白、對白配音和配樂在主線第 5 步（聲音）';
     bar.append(mb, vo, main);
     comp.append(tabs, body, bar);
@@ -23781,7 +23835,8 @@ document.addEventListener('keydown', e => {
       row.append(inp, pick, im, nm, clr); l.append(row); det.append(l);
       const P = window.__STUDIO_PAYER__;
       if (TPL.photo[t.id] && P && P.keyForm && typeof P.effective === 'function' && !P.effective('video')) {
-        det.append(h('p', 'help', '上傳產品照要先接上你的 AppleToken 金鑰（不花錢）：'), P.keyForm('video', () => render(true)));
+        det.append(h('p', 'help', P.pointsOnly ? '上傳產品照要先有本站點數：' : '上傳產品照要先接上你的 AppleToken 金鑰（不花錢）：'),
+                   P.keyForm('video', () => render(true)));
       }
     }
     const ar = h('div', 'opts'); ar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin-top:4px';
@@ -23957,7 +24012,7 @@ document.addEventListener('keydown', e => {
         quoteCache[key] = d;
       }
       if (d.points != null && d.payer === 'points') pts += Number(d.points) * n;
-      else if (d.est_cost != null || d.price != null) { pts += Number(d.est_cost != null ? d.est_cost : d.price) * n; unit = 'AppleToken 點'; }
+      else if (!(typeof pointsOnly === 'function' && pointsOnly()) && (d.est_cost != null || d.price != null)) { pts += Number(d.est_cost != null ? d.est_cost : d.price) * n; unit = 'AppleToken 點'; }
       else return null;
       if (d.points_available != null) avail = Number(d.points_available);
     }
@@ -24327,7 +24382,8 @@ document.addEventListener('keydown', e => {
       const P = window.__STUDIO_PAYER__;
       (P && P.reload ? P.reload().catch(() => {}) : Promise.resolve()).then(() => {
         if (P && P.keyForm && !P.effective('video')) {
-          big.textContent = '最後一步：接上你自己的 AppleToken 金鑰，費用會從你的 AppleToken 額度扣，按確認之前不會花錢。';
+          big.textContent = P.pointsOnly ? '最後一步：網頁版用本站點數生成，先儲值；按確認之前不會花錢。'
+            : '最後一步：接上你自己的 AppleToken 金鑰，費用會從你的 AppleToken 額度扣，按確認之前不會花錢。';
           big.after(P.keyForm('video', () => { if (MODE === 'simple' && w.step === 4) render(true); }));
           delete go.dataset.pending;
           return;
@@ -24345,7 +24401,7 @@ document.addEventListener('keydown', e => {
         big.textContent = '';
         if (!q) { big.textContent = '還算不出' + PT('點數', '費用') + '（工作台還沒挑模型）。'; return; }
         big.append(document.createTextNode('這次會花約 '), h('b', null, fmtPts(q.pts) + ' ' + q.unit), document.createTextNode('，送出後不能取消。'));
-        big.append(h('div', 'sm-spec', '用 ' + specOf(q) + ' 生成；要換模型到頁首的「付款與金鑰」，要換解析度到「展開進階」。'));
+        big.append(h('div', 'sm-spec', '用 ' + specOf(q) + ' 生成；' + ((typeof pointsOnly === 'function' && pointsOnly()) ? '要換模型或解析度到「展開進階」。' : '要換模型到頁首的「付款與金鑰」，要換解析度到「展開進階」。')));
         if (q.avail != null && q.avail < q.pts) {
           why.textContent = '點數不夠：現在有 ' + q.avail.toFixed(2) + ' 點，還差 ' + (q.pts - q.avail).toFixed(2) + ' 點。';
           const top = btn('sm-link', '去儲值', () => { const b = document.getElementById('studioQuota'); if (b) b.click(); });
@@ -24525,7 +24581,7 @@ document.addEventListener('keydown', e => {
     const cost = h('p', 'sm-asq'); cost.textContent = '重新生成這 ' + plan.length + ' 鏡：估價中…';
     quoteShots(plan.map(x => L[x.i])).then(q => {
       cost.textContent = '';
-      if (!q) { cost.textContent = '重新生成這 ' + plan.length + ' 鏡：還算不出' + PT('點數', '費用') + '（還沒挑模型或還沒接金鑰）'; return; }
+      if (!q) { cost.textContent = '重新生成這 ' + plan.length + ' 鏡：還算不出' + PT('點數', '費用') + '' + ((typeof pointsOnly === 'function' && pointsOnly()) ? '（還沒挑模型或點數不夠）' : '（還沒挑模型或還沒接金鑰）'); return; }
       cost.append(document.createTextNode('重新生成這 ' + plan.length + ' 鏡約 '), h('b', null, q.pts.toFixed(2) + ' ' + q.unit),
         document.createTextNode('。按確認只改文字；要重新生成，會再跳一次確認單，按了才' + PT('扣點', '收費') + '。'));
     }).catch(e => { cost.textContent = '算不出' + PT('點數', '費用') + '：' + e.message; });
@@ -24814,10 +24870,16 @@ document.addEventListener('keydown', e => {
         const miss = need.find(k => !P.effective(k));
         if (!miss || !slot.isConnected) return;
         ai.disabled = true;
-        why.textContent = '先接上金鑰，按確認之前不會花錢。';
         const box = h('div', 'sm-card2');
+        if (P.pointsOnly) {
+          why.textContent = '先儲值，按確認之前不會花錢。';
+          box.append(h('p', null, (miss === 'tts' ? '配音' : '配樂') + '要用本站點數：儲值後就能報價，確認之前不會花錢。'),
+            btn('sm-btn', '去儲值', () => openKeys(() => { if (MODE === 'simple' && w.step === 5) render(true); })));
+        } else {
+        why.textContent = '先接上金鑰，按確認之前不會花錢。';
         box.append(h('p', null, (miss === 'tts' ? '配音' : '配樂') + '還沒有付款方式：接上你的 AppleToken 金鑰就能報價，確認之前不會花錢。'),
           btn('sm-btn', '開啟金鑰設定', () => openKeys(() => { if (MODE === 'simple' && w.step === 5) render(true); })));
+        }
         slot.append(box);
       });
     }
@@ -25868,7 +25930,7 @@ document.addEventListener('keydown', e => {
   }
   function where(kind) {
     const store = LOCAL ? '你的 AppleToken 素材庫（原檔也留一份在這台電腦）'
-                        : '素材庫（' + (PAYER_LABEL[payerNow()] || '目前的付款方') + '那個帳戶）';
+                        : (typeof pointsOnly === 'function' && pointsOnly()) ? '素材庫' : '素材庫（' + (PAYER_LABEL[payerNow()] || '目前的付款方') + '那個帳戶）';
     return store + '，在左下「素材 › ' + (GRP[kind] || GRP.image)[1] + '」';
   }
   function announce(opts) {
@@ -25895,7 +25957,7 @@ document.addEventListener('keydown', e => {
     const other = ledger.filter(x => x.payer && x.payer !== cur && !real.has(x.id));
     const ids = [...new Set(other.map(x => x.id))];
     let note = pool.querySelector('.iad-payer-note');
-    if (!ids.length) { if (note) note.remove(); return; }
+    if (!ids.length || (typeof pointsOnly === 'function' && pointsOnly())) { if (note) note.remove(); return; }
     if (!note) { note = document.createElement('div'); note.className = 'iad-payer-note'; note.id = 'iadPayerNote'; pool.prepend(note); }
     const otherPayer = other[other.length - 1].payer;
     note.textContent = '你用「' + (PAYER_LABEL[otherPayer] || otherPayer) + '」上傳的 ' + ids.length + ' 份素材不在這裡：' +
@@ -26044,7 +26106,7 @@ document.addEventListener('keydown', e => {
       n.id = 'apvCardNote'; b.append(n);
     }
     b.append(st,
-      row('付款方', c.payer_text, true),
+      row((typeof pointsOnly === 'function' && pointsOnly()) ? '費用' : '付款方', c.payer_text, true),
       row('金額', (c.amount == null ? '—' : c.amount + ' ' + c.unit) + (s.open_ended ? '（帶參考影片，實際可能較高）' : ''), true),
       row('模型', s.model || '—', true),
       s.frames ? row('項目', '驗片（' + s.frames + ' 格）', true) : row('秒數', s.seconds != null ? s.seconds + ' 秒' : '—', true),
@@ -26156,6 +26218,7 @@ document.addEventListener('keydown', e => {
     box.id = 'apvLimits';
     box.append(el('summary', 'cursor:pointer', LOCAL ? '上限與 Agent 連線' : '上限'));
     const keys = LOCAL ? [['per_job_upstream', '單支上限（AppleToken 額度）'], ['daily_upstream', '每日上限（AppleToken 額度）']]
+                       : (typeof pointsOnly === 'function' && pointsOnly()) ? [['per_job_points', '單支上限（點）'], ['daily_points', '每日上限（點）']]
                        : [['per_job_points', '單支上限（點）'], ['daily_points', '每日上限（點）'],
                           ['per_job_upstream', '單支上限（自帶金鑰，AppleToken 額度）'], ['daily_upstream', '每日上限（自帶金鑰，AppleToken 額度）']];
     const form = el('div', 'display:grid;gap:8px;margin-top:8px');
@@ -26167,6 +26230,7 @@ document.addEventListener('keydown', e => {
       i.id = 'apv_' + k; inputs[k] = i;
       l.append(el('span', 'flex:1', label), i); form.append(l);
     });
+    if (LOCAL) form.append(el('p', 'margin:0;font-size:12px;color:var(--faint,#999)', '金額以美元計，AppleToken 和你自己接的供應商合併計算'));
     const autoBox = el('div', 'display:grid;gap:6px;padding:10px;border:1px solid var(--edge2,#444);border-radius:10px');
     autoBox.id = 'apvAuto';
     const autoL = el('label', 'display:flex;gap:8px;align-items:center;font-weight:600');
@@ -26204,9 +26268,9 @@ document.addEventListener('keydown', e => {
       auto.checked = !!d.auto_approve;
       off.hidden = !d.auto_approve;
       autoUsed.textContent = '今天已經自動花了：' + (LOCAL ? (d.auto_today_upstream || '0') + ' AppleToken 額度'
-        : (d.auto_today_points || '0') + ' 點、' + (d.auto_today_upstream || '0') + ' AppleToken 額度') + (d.auto_approve ? '' : '（目前關閉）');
+        : (d.auto_today_points || '0') + ' 點' + ((typeof pointsOnly === 'function' && pointsOnly()) ? '' : '、' + (d.auto_today_upstream || '0') + ' AppleToken 額度')) + (d.auto_approve ? '' : '（目前關閉）');
       used.textContent = (CARDS ? '今天已核准：' : '今天已花：') + (LOCAL ? (d.used_today_upstream || '0') + ' AppleToken 額度'
-        : (d.used_today_points || '0') + ' 點、' + (d.used_today_upstream || '0') + ' AppleToken 額度') + '（以台北時間的日曆日計）';
+        : (d.used_today_points || '0') + ' 點' + ((typeof pointsOnly === 'function' && pointsOnly()) ? '' : '、' + (d.used_today_upstream || '0') + ' AppleToken 額度')) + '（以台北時間的日曆日計）';
     }
     getJ('/api/approvals/limits').then(r => { if (r.ok) fill(r.d); else msg.textContent = errText(r.d); });
     if (LOCAL) {
@@ -26383,7 +26447,7 @@ document.addEventListener('keydown', e => {
       wrap.hidden = false; showBlock();
       if (key === 'on') ctl.checked = d.on; else ctl.value = d.scope;
       const base = key === 'scope'
-        ? '基本：拍片、後製、挑版本這些。完整多開放：' + (fullAdds(d.full_adds).join('、') || '更多功能') + '（多半會花錢，照樣走核准卡與上限）。預設基本。'
+        ? '基本：拍片、後製、挑版本這些。完整多開放：' + (fullAdds(d.full_adds).join('、') || '更多功能') + '（多半會花錢，只在超過花費硬上限時擋下）。預設基本。'
         : row.base;
       note.textContent = base + (envNote(d, row.env) ? ' ' + envNote(d, row.env) : '');
       return true;
@@ -26523,6 +26587,46 @@ document.addEventListener('keydown', e => {
   });
   if (again) again.addEventListener('click', () => { Promise.resolve(desk.serverFlags.relaunch()).catch(() => {}); });
 })();
+(() => {
+  if (!(window.__STUDIO__ && window.__STUDIO__.local)) return;
+  const desk = window.iamdirectorDesktop;
+  if (!desk || !desk.serverFlags || typeof desk.serverFlags.get !== 'function') return;
+  const $ = id => document.getElementById(id);
+  const wrap = $('srvFlags5Wrap'), note = $('srvFlags5Note'), again = $('srvFlags5Relaunch');
+  if (!wrap) return;
+  const BASE = note ? note.textContent : '';
+  const ROWS = [{ id: 'sfProvModules', key: 'STUDIO_PROVIDER_MODULES' }, { id: 'sfProvLocal', key: 'STUDIO_PROVIDER_LOCAL' }];
+  const known = st => ROWS.filter(row => Array.isArray(st.keys) && st.keys.includes(row.key));
+  const show = st => {
+    if (!st || !st.saved || !st.active) return false;
+    const rows = known(st);
+    if (!rows.length) return false;
+    let pending = false;
+    rows.forEach(row => {
+      const ctl = $(row.id), line = $(row.id + 'Row');
+      if (!ctl) return;
+      if (line) line.hidden = false;
+      ctl.checked = st.saved[row.key] === true;
+      if ((st.saved[row.key] === true) !== (st.active[row.key] === true)) pending = true;
+    });
+    wrap.hidden = false;
+    if (note) note.textContent = BASE + (pending ? ' 已經存好，重新開啟 App 之後才會生效。' : '');
+    if (again) again.hidden = !pending;
+    return true;
+  };
+  Promise.resolve(desk.serverFlags.get()).then(show).catch(() => {});
+  ROWS.forEach(row => {
+    const ctl = $(row.id);
+    if (!ctl) return;
+    ctl.addEventListener('change', () => {
+      const want = ctl.checked;
+      Promise.resolve(desk.serverFlags.set(row.key, ctl.checked))
+        .then(st => { if (!show(st)) ctl.checked = !want; })
+        .catch(() => { ctl.checked = !want; });
+    });
+  });
+  if (again) again.addEventListener('click', () => { Promise.resolve(desk.serverFlags.relaunch()).catch(() => {}); });
+})();
 
 (() => {
   if (!(window.__STUDIO__ && window.__STUDIO__.local)) return;
@@ -26561,6 +26665,96 @@ document.addEventListener('keydown', e => {
   });
   if (again) again.addEventListener('click', () => { Promise.resolve(desk.serverFlags.relaunch()).catch(() => {}); });
 })();
+
+(() => {
+  if (!(window.__STUDIO__ && window.__STUDIO__.local)) return;
+  if (typeof pointsOnly === 'function' && pointsOnly()) return;
+  const $ = id => document.getElementById(id);
+  const wrap = $('provCardsWrap'), list = $('provCardsList'), reload = $('provCardsReload');
+  if (!wrap || !list) return;
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  };
+  const price = m => m.price_usd == null ? '沒寫標價（不能試打）' : '約 ' + Number(m.price_usd).toFixed(2) + ' 美元／件';
+  const AUTH = { header: '標頭', query: '網址參數', none: '不用金鑰' };
+  const render = row => {
+    const c = row.card || {};
+    const box = el('div', 'prov-card');
+    box.style.cssText = 'border:1px solid var(--line, #ccc);border-radius:8px;padding:10px;margin-top:8px';
+    box.append(el('div', 'printed', (c.label || row.id) + (row.state === 'saved' ? '（已存）' : '（草稿）')));
+    const pr = el('div', 'prov-price');
+    pr.style.cssText = 'font-weight:600;margin:6px 0';
+    (c.models || []).forEach(m => pr.append(el('div', null, (m.label || m.ref) + ' · ' + price(m))));
+    pr.append(el('div', 'note', '標價是 Agent 從文件抄來的，請對一下官方價目'));
+    box.append(pr);
+    box.append(el('div', 'hint', '網域：' + (c.hosts || []).join('、')));
+    const a = c.auth || {};
+    box.append(el('div', 'hint', '認證方式：' + (AUTH[a.type] || a.type || '') + (a.name ? '（' + a.name + '）' : '')));
+    if (c.data_flow) box.append(el('div', 'hint', c.data_flow));
+    const fp = el('div', 'hint', '指紋：' + String(c.fingerprint || '').slice(0, 12));
+    fp.title = c.fingerprint || '';
+    box.append(fp);
+    if (!c.needs_key) {
+      box.append(el('div', 'hint', '不用金鑰'));
+      return box;
+    }
+    box.append(el('div', 'hint', row.key_set ? '已填金鑰（綁定這一版的卡片）' : '還沒填金鑰'));
+    const inp = el('input', 'prov-key');
+    inp.type = 'password';
+    inp.placeholder = row.key_set ? '換一把金鑰' : '貼上 ' + (c.label || row.id) + ' 的金鑰';
+    inp.setAttribute('autocomplete', 'off');
+    const btn = el('button', 'prov-save ghost', '驗證並儲存');
+    btn.type = 'button';
+    const st = el('div', 'prov-status hint', '');
+    btn.addEventListener('click', () => {
+      const key = String(inp.value || '').trim();
+      if (!key) { st.textContent = '先貼上金鑰'; return; }
+      btn.disabled = true;
+      st.textContent = '驗證中…';
+      fetch('/api/payer/key', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ provider: row.id, key, fingerprint: c.fingerprint }) })
+        .then(r => r.json().catch(() => ({})).then(d => ({ ok: r.ok, d })))
+        .then(({ ok, d }) => {
+          btn.disabled = false;
+          if (!ok) { st.textContent = errMsg(d) || '沒有儲存'; return; }
+          inp.value = '';
+          load();
+        })
+        .catch(e => { btn.disabled = false; st.textContent = errMsg(e) || '連不上本機伺服器'; });
+    });
+    box.append(inp, btn, st);
+    return box;
+  };
+  const load = () => fetch('/api/local/providers')
+    .then(r => r.ok ? r.json() : null)
+    .then(d => {
+      if (!d || !Array.isArray(d.providers)) { wrap.hidden = true; return; }
+      wrap.hidden = false;
+      list.replaceChildren(...(d.providers.length ? d.providers.map(render)
+                                                  : [el('div', 'hint', '還沒有模組：在對話裡請 Agent 幫你接一家供應商。')]));
+    })
+    .catch(() => {});
+  load();
+  if (reload) reload.addEventListener('click', load);
+})();
+function provPriceLine(box, sheet) {
+  if (!(window.__STUDIO__ && window.__STUDIO__.local)) return null;
+  if (typeof pointsOnly === 'function' && pointsOnly()) return null;
+  const src = sheet && sheet.provider, usd = sheet && sheet.estimate && sheet.estimate.usd;
+  if (!src || src === 'appletoken' || usd == null || usd === '' || !isFinite(Number(usd))) return null;
+  const fee = box.lastChild;
+  if (!fee || !fee.firstChild || fee.firstChild.textContent !== '費用') return null;
+  fee.lastChild.textContent = '約 ' + Number(usd).toFixed(2) + ' 美元';
+  fee.style.cssText = (fee.style.cssText || '') + ';font-weight:700';
+  const note = document.createElement('div');
+  note.className = 'note';
+  note.textContent = '標價是 Agent 從文件抄來的，請對一下官方價目';
+  box.append(note);
+  return note;
+}
 
 (() => {
   if (!(window.__STUDIO__ && window.__STUDIO__.local)) return;
@@ -27185,10 +27379,12 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
     sec.append(head, body);
     return sec;
   };
+  const cardsOn = () => !!(window.__STUDIO__ && window.__STUDIO__.approval_cards);
+  const SHOWN = { approvals: cardsOn };
   const MOUNT = {
     agent_run: c => (window.__AGENTRUN__ && window.__AGENTRUN__.mount ? (window.__AGENTRUN__.mount(c), () => window.__AGENTRUN__.unmount()) : null),
     film_preview: c => MOUNT.agent_run(c),
-    approvals: c => (!!(window.__STUDIO__ && window.__STUDIO__.approval_cards) && window.__APPROVALS__ && window.__APPROVALS__.mountList ? (window.__APPROVALS__.mountList(c), () => window.__APPROVALS__.unmountList()) : null),
+    approvals: c => (cardsOn() && window.__APPROVALS__ && window.__APPROVALS__.mountList ? (window.__APPROVALS__.mountList(c), () => window.__APPROVALS__.unmountList()) : null),
   };
   const afterRender = d => {
     if (d.panels.some(p => p.items.some(it => it.action === 'agent.panel')) && window.__AGENTRUN__ && window.__AGENTRUN__.autoEnable) {
@@ -27219,7 +27415,8 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
       size[side] = Math.max(size[side] || 0, px);
       dockOf(side).append(layoutSection(p, c));
     }
-    const cols = (L.main && L.main.slots || []).slice(1).map(s => ({ s, px: V2_PX.side[s.size || 'm'] }));
+    const cols = (L.main && L.main.slots || []).slice(1).filter(s => !SHOWN[s.component] || SHOWN[s.component]())
+      .map(s => ({ s, px: V2_PX.side[s.size || 'm'] }));
     const R = (size.right || 0), mainW = cols.reduce((n, c) => n + c.px, 0), B = size.bottom || 0, Lw = size.left || 0;
     if (docks.left) docks.left.style.cssText = base + ';position:fixed;left:0;top:0;bottom:' + B + 'px;width:' + Lw + 'px';
     if (docks.right) docks.right.style.cssText = base + ';position:fixed;right:0;top:0;bottom:' + B + 'px;width:' + R + 'px';
@@ -28301,7 +28498,7 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
 const AGRUN_PHASE = { budget: '規劃中', execute: '拍攝中', deliver: '交片中', done: '完成', stopped: '已停止' };
 const AGRUN_SHOT = { pending: '還沒拍', checking: '檢查中', wait_refund: '等退款', ok: '通過', accepted: '收下了', exhausted: '重做用完' };
 const AGRUN_REASON = {
-  interrupted: '你按了中斷', card_pending: '要你核准這一鏡的費用', repriced: '重新報價變貴了，要你再核准', over_limit: '超過核准卡的上限',
+  interrupted: '你按了中斷', card_pending: '要你核准這一鏡的費用', repriced: '重新報價變貴了，要你再核准', over_limit: '超過花費上限',
   controls_gap: '分鏡有缺口（例如缺角色）', plan_over_budget: '這次規劃超過預算', over_per_job: '這一鏡超過單鏡上限',
   over_per_run: '再拍會超過這次拍片的上限', no_price: '算不出這一鏡要多少', retakes_exhausted: '重做次數用完了',
   approval_needed: '要你本人放行' };
@@ -28329,7 +28526,7 @@ function agRunModel(st) {
             options: opts.map(d => ({ d, label: AGRUN_DECISION[d] })), approve_url: p.approve_url || null,
             limits: AGRUN_CARD.includes(p.reason) && opts.includes('resume'),
             hint: p.reason === 'controls_gap' ? '請 Agent 補好分鏡再送回來（它手上有完整分鏡）；或在這裡停止。'
-              : AGRUN_CARD.includes(p.reason) ? '超過上限就按「到設定調整上限」改好，或打開核准卡直接核准；再按「繼續」。'
+              : AGRUN_CARD.includes(p.reason) ? '超過上限就按「到設定調整上限」改好，再按「繼續」。'
               : (p.reason === 'plan_over_budget' || p.reason === 'over_per_run' || p.reason === 'over_per_job') && !opts.includes('raise')
                 ? '這是 Agent 開拍時設的這次拍片上限，設定頁改不到；要拍下去就請 Agent 用新的上限重開一次，或在這裡停止。' : '' };
   }

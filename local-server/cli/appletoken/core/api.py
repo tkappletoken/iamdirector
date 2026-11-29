@@ -18,6 +18,8 @@ USAGE_LIMIT_RE = re.compile(r"^[0-9]{1,4}$")
 PROJECT_ID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 SB_QUOTE_RE = re.compile(r"^sb_[0-9a-f]{24}$")
 PROJECT_ACTIONS = ("add", "remove")
+PAYER_POINTS_ONLY_POST = ("/api/payer/key", "/api/payer/key/delete", "/api/payer/choice")
+PAYER_POINTS_ONLY_CODE = "points_only"
 
 WALLET_LIMIT_RE = re.compile(r"^[0-9]+$")
 WALLET_HISTORY_CLAMP = 500
@@ -439,6 +441,9 @@ class Workbench:
 
     def chat_post(self, body):
         return self.c.post("/api/local/chat", body)
+
+    def providers_post(self, body):
+        return self.c.post("/api/local/providers", body)
 
     def take_add(self, shot_key, project_id=None, job_id=None, parent_take=None, reason=None, approval_id=None,
                  status="queued"):
