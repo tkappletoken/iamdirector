@@ -35,9 +35,12 @@ function devFfmpegDir({ appRoot, arch, platform, exists }) {
 // 0.2.31: the web site's onboarding shortcuts (S5 auto-quote on spine step 4, S6 save the key on paste). The server keeps
 // them default off (same names as the web site); the desktop app turns them on out of the box (DEFAULT_ON) and the
 // settings page can turn them off. Auto-quote only quotes (no submit, no spend); the key goes to the local keystore.
+// Provider modules (plan api_fe38d0 P3, default off): STUDIO_PROVIDER_MODULES lets the external Agent build provider
+// modules by chat (its trial call spends one cheapest job on the user's own key, capped); STUDIO_PROVIDER_LOCAL is
+// "allow local generation tools" (ComfyUI-style modules, loopback only).
 const SERVER_FLAGS = Object.freeze(['STUDIO_TTS_FIRST', 'STUDIO_VOICE_LINE', 'STUDIO_LIPSYNC_SHOT',
   'STUDIO_LOCAL_BLOCKING_SYNC', 'STUDIO_WORK_FRAMES', 'STUDIO_MUTE_MODEL_AUDIO', 'STUDIO_UI_V2_CHAT',
-  'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE']);
+  'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE', 'STUDIO_PROVIDER_MODULES', 'STUDIO_PROVIDER_LOCAL']);
 const DEFAULT_ON = Object.freeze(['SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE']);
 
 // settings.json value -> { NAME: boolean } for exactly the whitelisted names
