@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "iamdirector.provider/1",
+  "title": "供應商模組（宣告式，不含程式碼、不含金鑰；plan api_fe38d0）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "label", "base", "allow_hosts", "auth", "models", "ops"],
+  "properties": {
+    "schema": {"const": "iamdirector.provider/1"},
+    "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,31}$"},
+    "label": {"type": "string", "minLength": 1, "maxLength": 60},
+    "docs": {"type": "string", "maxLength": 500},
+    "local": {"type": "boolean"},
+    "base": {"type": "string", "pattern": "^https?://[^/?#@]+$"},
+    "allow_hosts": {"type": "array", "minItems": 1, "maxItems": 10,
+                    "items": {"type": "string", "pattern": "^[A-Za-z0-9.:-]{1,253}$"}},
+    "auth": {
+      "type": "object", "additionalProperties": false, "required": ["type"],
+      "properties": {
+        "type": {"enum": ["header", "query", "none"]},
+        "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+        "format": {"type": "string", "maxLength": 100}
+      }
+    },
+    "verify": {"$ref": "#/$defs/verify"},
+    "models": {"type": "array", "minItems": 1, "maxItems": 200, "items": {"$ref": "#/$defs/model"}},
+    "ops": {
+      "type": "object", "additionalProperties": false, "minProperties": 1,
+      "properties": {
+        "video": {"$ref": "#/$defs/op"},
+        "image": {"$ref": "#/$defs/op"},
+        "tts": {"$ref": "#/$defs/op"},
+        "music": {"$ref": "#/$defs/op"}
+      }
+    },
+    "errors": {"type": "array", "maxItems": 50, "items": {"$ref": "#/$defs/error"}}
+  },
+  "$defs": {
+    "template": {"type": "string", "maxLength": 2000},
+    "capture": {"type": "object", "maxProperties": 20,
+                "patternProperties": {"^[a-z][a-z0-9_]{0,31}$": {"$ref": "#/$defs/template"}},
+                "additionalProperties": false},
+    "request": {
+      "type": "object",
+      "properties": {
+        "method": {"enum": ["GET", "POST", "PUT", "DELETE"]},
+        "path": {"type": "string", "pattern": "^/", "maxLength": 500},
+        "url": {"type": "string", "maxLength": 500},
+        "query": {"type": "object", "maxProperties": 20,
+                  "additionalProperties": {"type": "string", "maxLength": 500}},
+        "body": {},
+        "capture": {"$ref": "#/$defs/capture"}
+      }
+    },
+    "verify": {
+      "allOf": [{"$ref": "#/$defs/request"}],
+      "required": ["ok"],
+      "properties": {"ok": {"type": "string", "pattern": "^\\$"}}
+    },
+    "status": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "from": {"type": "string", "pattern": "^\\$"},
+        "map": {"type": "object", "additionalProperties": {"enum": ["queued", "processing", "completed", "failed"]}},
+        "exists": {"type": "string", "pattern": "^\\$"}
+      }
+    },
+    "op": {
+      "type": "object", "additionalProperties": false, "required": ["submit", "poll", "fetch"],
+      "properties": {
+        "submit": {"allOf": [{"$ref": "#/$defs/request"}], "required": ["capture"]},
+        "poll": {
+          "allOf": [{"$ref": "#/$defs/request"}],
+          "required": ["status"],
+          "properties": {
+            "status": {"$ref": "#/$defs/status"},
+            "error": {"type": "string", "pattern": "^\\$"},
+            "every_s": {"type": "number", "minimum": 1, "maximum": 60},
+            "max_s": {"type": "number", "minimum": 10, "maximum": 7200}
+          }
+        },
+        "fetch": {
+          "allOf": [{"$ref": "#/$defs/request"}],
+          "properties": {"download": {"$ref": "#/$defs/template"}}
+        }
+      }
+    },
+    "model": {
+      "type": "object", "additionalProperties": false, "required": ["ref", "upstream", "modality"],
+      "properties": {
+        "ref": {"type": "string", "pattern": "^[a-z0-9-]+/[A-Za-z0-9._-]{1,100}$"},
+        "upstream": {"type": "string", "pattern": "^[A-Za-z0-9._/:-]{1,200}$"},
+        "label": {"type": "string", "maxLength": 100},
+        "modality": {"enum": ["video", "image", "tts", "music"]},
+        "constraints": {"type": "object"},
+        "pricing": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "unit": {"enum": ["usd", "credits"]},
+            "from": {"type": "number", "minimum": 0},
+            "to": {"type": "number", "minimum": 0}
+          }
+        },
+        "params": {"type": "object"}
+      }
+    },
+    "error": {
+      "type": "object", "additionalProperties": false, "required": ["status", "code", "msg"],
+      "properties": {
+        "status": {"type": "integer", "minimum": 400, "maximum": 599},
+        "match": {"type": "object", "maxProperties": 5,
+                  "patternProperties": {"^\\$": {"type": ["string", "number", "boolean"]}},
+                  "additionalProperties": false},
+        "code": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+        "msg": {"type": "string", "maxLength": 300}
+      }
+    }
+  }
+}

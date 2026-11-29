@@ -126,7 +126,7 @@ class Registry:
         for name in _LOCAL_FILE_TOOLS:
             self._tools.pop(name, None)
         if not self.local:
-            for name in _LOCAL_UI_TOOLS + _LOCAL_AGENT_TOOLS + _LOCAL_MEDIA_TOOLS + _LOCAL_CHAT_GATED:
+            for name in _LOCAL_UI_TOOLS + _LOCAL_AGENT_TOOLS + _LOCAL_MEDIA_TOOLS + _LOCAL_CHAT_GATED + _LOCAL_PROVIDER_GATED:
                 self._tools.pop(name, None)
         self._tools.pop("session_logout", None)
         base = getattr(self.session, "public_url", None) or self.session.base_url
@@ -343,6 +343,7 @@ class Registry:
             self._add_agent_tools(add)
             self._add_local_media_tools(add)
             self._add_chat_tools(add)
+            self._add_provider_tools(add)
 
         add("take_list",
             "列一鏡（shot_key）或整個專案的候選（take）：狀態、品管報告、是不是定稿；best＝品管最好的那支。免費。",
@@ -725,7 +726,9 @@ class Registry:
             "這個帳號能用哪些付款方：own_key（創作者自己的 AppleToken 金鑰，"
             "扣他自己的 AppleToken 額度）與 points（本站點數）。回自帶金鑰的末四碼"
             "與預設付款方，**永遠不含金鑰明文**。報價時可以在 payload 帶 payer 指定；"
-            "確認那一趟沿用報價時鎖定的付款方，不能更改。",
+            "確認那一趟沿用報價時鎖定的付款方，不能更改。"
+            "回應帶 points_only: true 時是網頁版只用點數：每一項都只剩 points，"
+            "存金鑰、記付款方會回 403（code points_only），要用自己的金鑰請改用開源桌面版。",
             _obj({}), lambda a: wb.payer_state())
 
         add("wallet_balance",
@@ -1332,6 +1335,45 @@ class Registry:
                 "不給就回最近的。all=true 連自己（Agent）說過的也一起回。免費。",
                 _obj({"after": {"type": "integer"}, "all": {"type": "boolean"}, "limit": {"type": "integer"}}),
                 lambda a: wb.chat_get(a.get("after") or 0, None if a.get("all") else "human", a.get("limit")))
+
+    def _add_provider_tools(self, add):
+        wb = self.wb
+
+        def call(body):
+            try:
+                return wb.providers_post(body)
+            except ApiError as e:
+                out = {"error": str(e)}
+                for k in ("errors", "need_setting"):
+                    if isinstance(e.payload, dict) and e.payload.get(k):
+                        out[k] = e.payload[k]
+                return out
+        if not gate_on("provider_draft"):
+            return
+        add("provider_draft",
+            "把一份供應商模組（宣告式 JSON，格式 iamdirector.provider/1：base、allow_hosts、auth、models、ops 的 submit／poll／fetch、errors）"
+            "存成草稿。伺服器先過 schema、網域白名單（只准 https、不准 IP 與私有位址）與金鑰掃描；"
+            "本機供應商（ComfyUI 這類，local=true，只准 127.0.0.1／localhost）要使用者先到設定打開「允許連本機生成工具」，"
+            "沒開時回 need_setting——**要明確告訴使用者去設定打開那一列、重新開啟 App**，不要自己換別的做法；"
+            "沒過回 errors 逐條列出，照著改再送。模組裡**不准放金鑰**，auth.format 只寫 {key} 佔位。"
+            "過了回模組卡（網域、認證方式、模型、送件形狀）；key_set=false 時請使用者在模組卡上輸入金鑰（不要叫他貼在對話裡）。免費。",
+            _obj({"module": {"type": "object"}}, ["module"]),
+            lambda a: call({"op": "draft", "module": a["module"]}))
+        add("provider_probe",
+            "試打一家草稿：驗金鑰（免費）→ dry-run（組出真正的送件請求、不送，金鑰只留末四碼）→ "
+            "試打：選模型清單裡最便宜的那個、參數取最小，報價在單件上限內（使用者沒設就是 1 美元）才**真的送一件**、"
+            "用使用者自己的金鑰付費，背景跑完送件→輪詢→取回；報不出價、超過上限、或這家已經真送 3 次，就只做 dry-run 並說原因。"
+            "同一版草稿只真送一次，再叫一次只回結果（trial.state：running／done／failed／skipped）。"
+            "**回應的 spent_line 要原樣告訴使用者**（這次試打花了多少）。失敗就照 verify／dry_run／trial 的錯誤改草稿再 provider_draft，最多 3 輪。",
+            _obj({"id": {"type": "string"}}, ["id"]),
+            lambda a: call({"op": "probe", "id": a["id"]}), spends=True)
+        add("provider_save",
+            "把 provider_probe 通過（金鑰驗證與 dry-run 都過）的那一版草稿存成正式模組（存檔前再掃一次金鑰）。"
+            "存好之後這家就能填金鑰、出現在付款方狀態；金鑰對得上之後，它的模型會出現在模型目錄（ref 以模組 id 開頭），"
+            "送件時 model 填那個 ref 就送到這一家、用它自己的金鑰（不會改用 AppleToken 的金鑰）。"
+            "報不出美元價、或超過單件上限（providers/limits.json，沒設是 1 美元）都不送。這一步免費。",
+            _obj({"id": {"type": "string"}}, ["id"]),
+            lambda a: call({"op": "save", "id": a["id"]}))
 
     def _add_ui_tools(self, add):
         wb = self.wb
@@ -2096,7 +2138,9 @@ def _shot_payload(a):
 _GATED_TOOLS = {"voice_line": "STUDIO_VOICE_LINE", "lipsync_shot": "STUDIO_LIPSYNC_SHOT",
                 "dub_lipsync_shot": "STUDIO_TTS_FIRST",
                 "previs_blocking_sync": "STUDIO_LOCAL_BLOCKING_SYNC",
-                "chat_post": "STUDIO_UI_V2_CHAT", "chat_inbox": "STUDIO_UI_V2_CHAT"}
+                "chat_post": "STUDIO_UI_V2_CHAT", "chat_inbox": "STUDIO_UI_V2_CHAT",
+                "provider_draft": "STUDIO_PROVIDER_MODULES", "provider_probe": "STUDIO_PROVIDER_MODULES",
+                "provider_save": "STUDIO_PROVIDER_MODULES"}
 
 _MP3_BITRATE = {1: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
                 2: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
@@ -2246,6 +2290,7 @@ _LOCAL_UI_TOOLS = ("ui_actions_list", "ui_get", "ui_compose", "ui_edit", "ui_pre
 _LOCAL_AGENT_TOOLS = ("agent_plan", "agent_run", "agent_answer", "agent_film_preview", "agent_pick", "work_run")
 _LOCAL_MEDIA_TOOLS = ("video_concat", "agent_settings")
 _LOCAL_CHAT_GATED = ("chat_post", "chat_inbox")
+_LOCAL_PROVIDER_GATED = ("provider_draft", "provider_probe", "provider_save")
 
 class _NoLedger:
 

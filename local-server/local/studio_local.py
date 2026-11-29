@@ -55,6 +55,7 @@ import studio_store
 import film_settings
 import chat_thread
 import work_frames
+import provider_registry
 import studio_tools
 import takes
 import gen_retry
@@ -191,6 +192,7 @@ LOCAL_API = (
     "/api/local/chat",
     "/api/local/ui-desc", "/api/local/ui-profiles",
     "/api/local/mcp-direct",
+    "/api/local/providers",
 )
 
 AGENT_ALLOWED = {
@@ -212,6 +214,7 @@ AGENT_ALLOWED |= {("POST", "/api/local/agent/start"), ("POST", "/api/local/agent
 AGENT_ALLOWED |= {("GET", "/api/local/frame-relay")}
 AGENT_ALLOWED |= {("GET", "/api/local/film-settings")}
 AGENT_ALLOWED |= {("GET", "/api/local/chat"), ("POST", "/api/local/chat")}
+AGENT_ALLOWED |= {("GET", "/api/local/providers"), ("POST", "/api/local/providers")}
 AGENT_ALLOWED |= {("GET", "/api/local/ui-desc"), ("POST", "/api/local/ui-desc")}
 UI_PROFILES_OFF = "介面描述檔沒有開（設定 ui_profiles.json 或 STUDIO_LOCAL_UI_PROFILES=on）"
 AGENT_ALLOWED |= {("GET", "/api/local/mcp-direct")}
@@ -433,6 +436,11 @@ class State:
         self.originals = os.path.join(data_dir, "originals")
         os.makedirs(self.originals, mode=0o700, exist_ok=True)
         self.models = None
+        self._providers = None
+        self._provider_flow = None
+        self.port = None
+        self._src_keys = {}
+        self._src_verified = {}
         self.quotes = {}
         self.agent_loop = secrets.token_urlsafe(32)
         self.mcp_token = None
@@ -842,6 +850,23 @@ class State:
             self.key_verified_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if key else None
             self.models = None
 
+    def key_for(self, source):
+        if source == provider_registry.DEFAULT:
+            return self.key()
+        with self.lock:
+            return self._src_keys.get(source)
+
+    def set_source_key(self, source, key, verified=True):
+        if source == provider_registry.DEFAULT or not provider_registry.SOURCE_RE.match(source or ""):
+            raise ValueError("來源名稱不對")
+        with self.lock:
+            if key:
+                self._src_keys[source] = key
+                self._src_verified[source] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if verified else None
+            else:
+                self._src_keys.pop(source, None)
+                self._src_verified.pop(source, None)
+
     def needs_openh264(self):
         return bool(self.ffmpeg_dir) and os.path.isfile(os.path.join(self.ffmpeg_dir, OPENH264_SO))
 
@@ -879,6 +904,11 @@ class State:
         return Cred("own_key", k) if k else None
 
     def call(self, path, payload=None, method=None, timeout=TIMEOUT, raw=False, meta=None, stream=False, key=None):
+        if provider_registry.on():
+            prov = self.providers().for_call(path, payload, self._at_refs)
+            if prov.id != provider_registry.DEFAULT:
+                return prov.call(path, payload=payload, method=method, timeout=timeout, raw=raw, meta=meta,
+                                 stream=stream)
         key = key or self.key()
         if not key:
             raise ConsoleError(409, NO_KEY)
@@ -891,17 +921,51 @@ class State:
                     payload = dict(payload, model=ref)
             except ConsoleError:
                 pass
+        if provider_registry.on():
+            return self.providers().for_payload(payload).call(
+                path, key, payload=payload, method=method, timeout=timeout, raw=raw, meta=meta, stream=stream,
+                user_agent="iamdirector-local/1.0")
         return upstream.request(self.base, path, key, payload=payload, method=method, timeout=timeout,
                                 raw=raw, meta=meta, stream=stream, user_agent="iamdirector-local/1.0")
 
+    def providers(self):
+        if self._providers is None:
+            self._providers = provider_registry.Registry(self.base)
+            self.provider_flow().register_saved(self._providers)
+        self._providers.set_base(self.base)
+        return self._providers
+
+    def provider_flow(self):
+        if self._provider_flow is None:
+            import provider_flow
+            self._provider_flow = provider_flow.Flow(self.data_dir, self.key_for, self.all_keys,
+                                                     own_port=lambda: self.port)
+        return self._provider_flow
+
+    def all_keys(self):
+        with self.lock:
+            return [k for k in [self._key] + list(self._src_keys.values()) if k]
+
     def models_cached(self):
+        if provider_registry.on():
+            if not self.key():
+                return self._merge_decl({"data": []}), False
+            got, stale = self._models_at()
+            return self._merge_decl(got), stale
+        return self._models_at()
+
+    def _models_at(self):
         now = time.monotonic()
         hit = self.models
         if hit and now - hit[0] < MODELS_TTL:
             return hit[1], False
         try:
-            got = upstream.request(self.base, "/models", self.key() or "", timeout=TIMEOUT,
-                                   user_agent="iamdirector-local/1.0")
+            if provider_registry.on():
+                got = self.providers().for_payload(None).call("/models", self.key() or "", timeout=TIMEOUT,
+                                                              user_agent="iamdirector-local/1.0")
+            else:
+                got = upstream.request(self.base, "/models", self.key() or "", timeout=TIMEOUT,
+                                       user_agent="iamdirector-local/1.0")
         except ConsoleError:
             if hit:
                 return hit[1], True
@@ -911,7 +975,43 @@ class State:
 
     def models_peek(self):
         hit = self.models
-        return hit[1] if hit and time.monotonic() - hit[0] < MODELS_TTL else None
+        got = hit[1] if hit and time.monotonic() - hit[0] < MODELS_TTL else None
+        if provider_registry.on() and (got is not None or not self.key()):
+            return self._merge_decl(got if got is not None else {"data": []})
+        return got
+
+    def _at_refs(self):
+        if not self.key():
+            return set()
+        hit = self.models
+        listing = hit[1] if hit else None
+        if listing is None:
+            try:
+                listing, _ = self._models_at()
+            except ConsoleError:
+                return None
+        data = listing.get("data") if isinstance(listing, dict) else None
+        return {r.get("ref") for r in data if isinstance(r, dict)} if isinstance(data, list) else None
+
+    def _merge_decl(self, listing):
+        data = listing.get("data") if isinstance(listing, dict) else None
+        rows = list(data) if isinstance(data, list) else []
+        refs = {r.get("ref") for r in rows if isinstance(r, dict)}
+        for p in self.providers().decls():
+            if p.ready():
+                rows += [r for r in p.catalog_rows() if r["ref"] not in refs]
+        return dict(listing if isinstance(listing, dict) else {}, data=rows)
+
+    def decl_ready(self):
+        return provider_registry.on() and any(p.ready() for p in self.providers().decls())
+
+    def routed_elsewhere(self, path, payload=None):
+        if not provider_registry.on():
+            return False
+        try:
+            return self.providers().for_call(path, payload, self._at_refs).id != provider_registry.DEFAULT
+        except ConsoleError:
+            return True
 
     def model_constraints(self, model):
         listing = self.models_peek()
@@ -993,6 +1093,12 @@ class Controller:
                     self.state.token = tok
                     k = msg.get("key")
                     self.state.set_key(k if isinstance(k, str) and k else None)
+                    keys = msg.get("keys")
+                    if provider_registry.on() and isinstance(keys, dict):
+                        for src, v in keys.items():
+                            if isinstance(src, str) and isinstance(v, str) and v \
+                                    and src != provider_registry.DEFAULT and provider_registry.SOURCE_RE.match(src):
+                                self.state.set_source_key(src, v, verified=False)
                     self.state.set_openh264(msg.get("openh264_dir"))
                     self.ready.set()
             elif op == "set_openh264":
@@ -1283,6 +1389,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, film_settings.info(st.data_dir))
         if path == "/api/local/chat":
             return self._chat_get(q)
+        if path == "/api/local/providers":
+            if not provider_registry.on():
+                return self._json(404, {"error": "供應商模組沒有開（STUDIO_PROVIDER_MODULES）"})
+            return self._json(200, st.provider_flow().listing())
         if path == "/api/local/agent-qc":
             return self._json(200, st.agent_qc_info())
         if path == "/api/local/ui-profiles":
@@ -1345,7 +1455,7 @@ class Handler(BaseHTTPRequestHandler):
                 sha = self._job_media().get(vid)
                 if sha and os.path.exists(os.path.join(st.media, sha)):
                     return self._local_file(sha)
-            if not st.key():
+            if not st.key() and not st.routed_elsewhere("/videos/" + vid):
                 return self._json(404, {"error": "找不到這個任務或素材"})
             try:
                 if path == "/api/status":
@@ -1465,6 +1575,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/payer/key/delete":
             if not self._human():
                 return self._json(403, {"error": "刪除金鑰要你本人在 App 裡做"})
+            if provider_registry.on() and (body.get("provider") or provider_registry.DEFAULT) != provider_registry.DEFAULT:
+                return self._payer_key_delete_source(body.get("provider"))
             st.set_key(None)
             if st.desktop:
                 st.desktop.request({"op": "clear_key"})
@@ -1552,6 +1664,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, film_settings.info(st.data_dir))
         if path == "/api/local/chat":
             return self._chat_post(body)
+        if path == "/api/local/providers":
+            return self._providers_post(body)
         if path in ("/api/local/agent/start", "/api/local/agent/step", "/api/local/agent/plan"):
             return self._agentloop(path.rsplit("/", 1)[1], body)
         if path == "/api/local/work/run":
@@ -1607,7 +1721,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._approvals_run(lambda c, u: approvals.batch_public(
                     approvals.decide_batch(c, u, body["batch_id"], bool(body.get("approve"))),
                     self._card_link(body["batch_id"]), self._card_link))
-            return self._approvals_run(lambda c, u: approvals.public(approvals.decide(c, u, body.get("id"), bool(body.get("approve")))))
+            return self._approvals_run(lambda c, u: self._pub(approvals.decide(c, u, body.get("id"), bool(body.get("approve")))))
         if path == "/api/approvals/limits":
             if not self._human():
                 return self._json(403, {"error": "上限要你本人在 App 裡設"})
@@ -1812,20 +1926,78 @@ class Handler(BaseHTTPRequestHandler):
                             "available": bool(prov)},
                 "points": False, "default": "own_key" if (k and prov) else None, "last_choice": None,
             })
+        sources = [{"id": "appletoken", "name": "AppleToken", "has_key": bool(k),
+                    "last4": last4(k) if k else "", "verified_at": st.key_verified_at,
+                    "available": True}]
+        if provider_registry.on():
+            for p in st.providers().providers():
+                if p.id == provider_registry.DEFAULT:
+                    continue
+                sk = st.key_for(p.id)
+                sources.append({"id": p.id, "name": p.label, "has_key": bool(sk), "last4": last4(sk) if sk else "",
+                                "verified_at": st._src_verified.get(p.id), "available": True})
         return {"capabilities": caps,
-                "sources": [{"id": "appletoken", "name": "AppleToken", "has_key": bool(k),
-                             "last4": last4(k) if k else "", "verified_at": st.key_verified_at,
-                             "available": True}],
+                "sources": sources,
                 "payer_choice": {"value": "own_key" if k else None, "mixed": False},
                 "providers": {"appletoken": {"name": "AppleToken", "capabilities": list(PROVIDED)}},
                 "points": {"available": False, "reason": "本機模式不使用點數", "enabled": False,
                            "provider": "appletoken"}}
+
+    def _payer_key_source(self, body):
+        st = self.state
+        pid = body.get("provider")
+        prov = st.providers().get(pid) if isinstance(pid, str) else None
+        if prov is None and isinstance(pid, str) and pid != provider_registry.DEFAULT:
+            prov = st.provider_flow().draft_provider(pid)
+        if prov is None:
+            if len(st.providers().providers()) == 1:
+                return self._json(400, {"error": "目前只支援 AppleToken"})
+            return self._json(400, {"error": "還沒有串接這個供應商（%s）" % str(pid)[:40]})
+        key = body.get("key")
+        key = key.strip() if isinstance(key, str) else ""
+        if not 8 <= len(key) <= 256 or re.search(r"\s", key):
+            return self._json(400, {"error": "金鑰格式不對（8–256 個字元、中間不能有空白）"})
+        mod = getattr(prov, "mod", None)
+        if isinstance(mod, dict):
+            import provider_flow
+            if body.get("fingerprint") != provider_flow.fingerprint(mod):
+                return self._json(409, {"error": "%s 的模組在你輸入金鑰時改過了：請看過最新的模組卡再輸入一次" % prov.label})
+        try:
+            prov.verify_key(key, timeout=TIMEOUT, user_agent="iamdirector-local/1.0")
+        except ConsoleError as e:
+            if e.code in (401, 403):
+                return self._json(400, {"error": "%s 不認得這把金鑰（%d），沒有儲存" % (prov.label, e.code)})
+            return self._json(502, {"error": "現在驗證不了這把金鑰（%s 回 %d），沒有儲存" % (prov.label, e.code)})
+        st.set_source_key(prov.id, key)
+        if isinstance(mod, dict):
+            st.provider_flow().bind_key(prov.id, mod)
+        stored = {"ok": False, "reason": "no_desktop"}
+        if st.desktop:
+            stored = st.desktop.request({"op": "store_key", "key": key, "source": prov.id})
+        out = dict(self._payer_state(), persisted=bool(stored.get("persisted")))
+        if not stored.get("persisted"):
+            out["persist_note"] = {
+                "no_keyring": "這台電腦沒有可用的系統鑰匙圈，金鑰只在這次開著時有效，關掉後要重新貼上",
+                "encryption_unavailable": "系統的加密服務不能用，金鑰只在這次開著時有效",
+            }.get(stored.get("reason"), "金鑰只在這次開著時有效")
+        return self._json(200, out)
+
+    def _payer_key_delete_source(self, pid):
+        st = self.state
+        if not isinstance(pid, str) or not provider_registry.SOURCE_RE.match(pid):
+            return self._json(400, {"error": "來源名稱不對"})
+        st.set_source_key(pid, None)
+        if st.desktop:
+            st.desktop.request({"op": "clear_key", "source": pid})
+        return self._json(200, dict(self._payer_state(), removed=True))
 
     def _payer_key(self, body):
         st = self.state
         cap = body.get("capability") or "video"
         if cap not in PROVIDED:
             return self._json(400, {"error": "「%s」還沒有可用的供應商串接" % cap})
+        if provider_registry.on() and (body.get("provider") or provider_registry.DEFAULT) != provider_registry.DEFAULT:
+            return self._payer_key_source(body)
         if (body.get("provider") or "appletoken") != "appletoken":
             return self._json(400, {"error": "目前只支援 AppleToken"})
         key = body.get("key")
@@ -1833,7 +2005,11 @@ class Handler(BaseHTTPRequestHandler):
         if not 8 <= len(key) <= 256 or re.search(r"\s", key):
             return self._json(400, {"error": "金鑰格式不對（8–256 個字元、中間不能有空白）"})
         try:
-            upstream.request(st.base, "/me", key, timeout=TIMEOUT, user_agent="iamdirector-local/1.0")
+            if provider_registry.on():
+                st.providers().get(provider_registry.DEFAULT).verify_key(
+                    key, timeout=TIMEOUT, user_agent="iamdirector-local/1.0")
+            else:
+                upstream.request(st.base, "/me", key, timeout=TIMEOUT, user_agent="iamdirector-local/1.0")
         except ConsoleError as e:
             if e.code in (401, 403):
                 return self._json(400, {"error": "AppleToken 不認得這把金鑰（%d），沒有儲存" % e.code})
@@ -1852,7 +2028,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _model_groups(self):
         st = self.state
-        if not st.key():
+        if not st.key() and not st.decl_ready():
             return self._json(200, {"video": [], "image": [], "text": [], "audio": [], "model_meta": {},
                                     "fallback": True, "needs_key": True, "error_text": NEEDS_KEY})
         try:
@@ -1893,6 +2069,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code if 400 <= e.code < 600 else 502, out)
         out = dict(r) if isinstance(r, dict) else {"data": r}
         out["payer"] = "own_key"
+        if "_source" in out:
+            out["provider"] = out.pop("_source")
         if body.get("include_video_url") or upstream.has_video_ref(body):
             out["open_ended"] = True
         if cast_info is not None:
@@ -1927,6 +2105,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(e)
         if shadow is not None:
             cast_info["shadow"] = self._cast_shadow(shadow, sheet, "/videos/generations")
+        src = sheet.pop("_source", None) if isinstance(sheet, dict) else None
         if not (isinstance(sheet, dict) and sheet.get("quote_id") and isinstance(sheet.get("estimate"), dict)):
             out = dict(sheet) if isinstance(sheet, dict) else {"data": sheet}
             out["payer"] = "own_key"
@@ -1938,7 +2117,7 @@ class Handler(BaseHTTPRequestHandler):
             for k in [k for k, v in st.quotes.items() if now - v["t"] > QUOTE_TTL]:
                 st.quotes.pop(k, None)
             st.quotes[qid] = {"open_ended": open_ended, "status": "quoted", "t": now}
-        cost = (sheet.get("estimate") or {}).get("points")
+        cost = (sheet.get("estimate") or {}).get("usd" if src else "points")
         try:
             st.db.run(lambda c, u: c.cursor().execute(
                 "INSERT INTO local_quotes (quote_id, payload, upstream_cost) VALUES (%s, %s, %s) ON CONFLICT (quote_id) DO NOTHING",
@@ -1946,11 +2125,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         if want_sheet:
-            out = dict(sheet, payer="own_key", provider="appletoken")
+            out = dict(sheet, payer="own_key", provider=src or "appletoken")
             if cast_info is not None:
                 out["cast_refs"] = cast_info
             if want_card:
-                out["approval"] = self._card_for_quote(qid, cost, open_ended, body, sheet)
+                out["approval"] = self._card_for_quote(qid, cost, open_ended, body, sheet, src=src)
                 if self._direct_refused(out["approval"]):
                     return None
                 if out["approval"].get("direct"):
@@ -1995,7 +2174,7 @@ class Handler(BaseHTTPRequestHandler):
         if not confirm:
             return self._json(200, r)
         out = dict(r) if isinstance(r, dict) else {"data": r}
-        out.update(payer="own_key", provider="appletoken")
+        out.update(payer="own_key", provider=out.pop("_source", None) or "appletoken")
         self._record_charge(out.get("id"), qid)
         self._auto_take(out.get("id"), qid)
         return self._json(200, out)
@@ -2074,6 +2253,22 @@ class Handler(BaseHTTPRequestHandler):
             self.state.quotes.setdefault(qid, q)
         return q
 
+    def _prov_summary(self, src):
+        if not src or src == provider_registry.DEFAULT:
+            return {}
+        p = self.state.providers().get(src)
+        return {"provider": src, "provider_label": getattr(p, "label", None) or src}
+
+    def _pub(self, card, link=None):
+        out = approvals.public(card, link)
+        lab = (card.get("summary") or {}).get("provider_label") if isinstance(card, dict) else None
+        if lab and card.get("payer") == "own_key":
+            pt = "你自己的 %s 額度" % lab
+            out.update(payer_text=pt, unit="美元",
+                       text=out["text"].replace("付款方：" + approvals.payer_text("own_key"), "付款方：" + pt, 1)
+                                       .replace(" AppleToken 額度", " 美元", 1))
+        return out
+
     def _card_link(self, cid):
         return "iamdirector://approve/%s" % cid
 
@@ -2084,7 +2279,7 @@ class Handler(BaseHTTPRequestHandler):
         return approvals.try_auto(c, u, card) or approvals.get(c, u, card["id"])
 
     def _card_public(self, card):
-        out = dict(approvals.public(card, self._card_link(card["id"])), enabled=True)
+        out = dict(self._pub(card, self._card_link(card["id"])), enabled=True)
         if card.get("_direct_stop"):
             out["direct_stop"] = list(card["_direct_stop"])
         elif card.get("_direct"):
@@ -2099,9 +2294,9 @@ class Handler(BaseHTTPRequestHandler):
                              "approval": {k: v for k, v in card.items() if k != "direct_stop"}})
         return True
 
-    def _card_for_quote(self, qid, cost, open_ended, body, sheet):
+    def _card_for_quote(self, qid, cost, open_ended, body, sheet, src=None):
         charge = {"id": None, "quote_ref": qid, "kind": "video", "payer": "own_key", "points": None, "upstream_cost": cost}
-        summ = dict(approvals.summary_of(body), **({"open_ended": True} if open_ended else {}))
+        summ = dict(approvals.summary_of(body), **({"open_ended": True} if open_ended else {}), **self._prov_summary(src))
         pl, q_exp = approvals.payload_for_card(body), approvals.quote_expiry(sheet)
         try:
             def go(c, u):
@@ -2127,16 +2322,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _spend_hold(self, kind, body, cost=None, summary=None):
         st = self.state
-        if not st.key():
+        routed = st.routed_elsewhere("/%ss/generations" % kind, body)
+        if not st.key() and not routed:
             return self._json(409, NO_KEY)
+        src = None
+        if routed and cost is None:
+            try:
+                q = st.call("/quote", payload=body)
+            except ConsoleError as e:
+                return self._err(e)
+            src, cost = q.get("_source"), (q.get("estimate") or {}).get("usd")
         ref = "sp_" + secrets.token_hex(12)
         with st.lock:
             now = time.monotonic()
             for k in [k for k, v in st.spend.items() if now - v["t"] > SPEND_TTL]:
                 st.spend.pop(k, None)
             st.spend[ref] = {"kind": kind, "body": body, "t": now, "status": "quoted"}
-        summ = summary or {"model": body.get("model"), "prompt": str(body.get("prompt") or "")[:280],
-                           "n": body.get("n")}
+        summ = dict(summary or {"model": body.get("model"), "prompt": str(body.get("prompt") or "")[:280],
+                                "n": body.get("n")}, **self._prov_summary(src))
         card = self._agent_card(kind, ref, cost, SPEND_TTL, summ)
         if self._direct_refused(card):
             with st.lock:
@@ -2435,6 +2638,10 @@ class Handler(BaseHTTPRequestHandler):
                                        put=lambda k, v: st.db.run(studio_store.kv_put, k, v),
                                        get=lambda k: st.db.run(studio_store.kv_get, k)["value"],
                                        query=query, onboarding=st.uiprofiles_onboarding())
+        if code == 200 and (query or {}).get("catalog") and not approvals.cards_on() and isinstance(out, dict):
+            lay = out.get("layout")
+            if isinstance(lay, dict) and isinstance(lay.get("components"), list):
+                out = dict(out, layout=dict(lay, components=[c for c in lay["components"] if c != "approvals"]))
         return self._json(code, out)
 
     def _agentloop(self, op, body):
@@ -2693,11 +2900,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not card:
                     raise approvals.ApprovalError(404, "找不到這張核准卡")
                 card = approvals.try_auto(c, u, card) or card
-                return approvals.public(card, self._card_link(card["id"]))
+                return self._pub(card, self._card_link(card["id"]))
             if status and status not in approvals.STATUSES:
                 raise approvals.ApprovalError(400, "status 不合法")
             items = approvals.reapply_auto(c, u, approvals.list_cards(c, u, status or None))
-            return {"items": [approvals.public(x, self._card_link(x["id"])) for x in items]}
+            return {"items": [self._pub(x, self._card_link(x["id"])) for x in items]}
         return self._approvals_run(go)
 
     def _approvals_batch_get(self, bid):
@@ -2740,7 +2947,7 @@ class Handler(BaseHTTPRequestHandler):
                                       approvals.mark_result(c, u, card["id"], error=(obj or {}).get("error") or "HTTP %s" % code),
                                       approvals.get(c, u, card["id"]))[1])
         out = dict(obj) if isinstance(obj, dict) else {"data": obj}
-        out["approval"] = approvals.public(card, self._card_link(card["id"]))
+        out["approval"] = self._pub(card, self._card_link(card["id"]))
         return self._json(code, out)
 
     def _gen_retry_hook(self, vid, s):
@@ -2830,7 +3037,7 @@ class Handler(BaseHTTPRequestHandler):
                     st.db.run(lambda cn, u: approvals.mark_result(cn, u, c["id"], job_id=jid))
                 elif stop is None:
                     st.db.run(lambda cn, u: approvals.mark_result(cn, u, c["id"], error=(obj or {}).get("error") or "HTTP %s" % code))
-                card = approvals.public(st.db.run(lambda cn, u: approvals.get(cn, u, c["id"])), self._card_link(c["id"]))
+                card = self._pub(st.db.run(lambda cn, u: approvals.get(cn, u, c["id"])), self._card_link(c["id"]))
             except approvals.ApprovalError as e:
                 gen_retry.log("submit_refused", str(e.code))
         t = st.db.run(lambda cn, u: gen_retry.record(cn, u, p["take"], card["id"], jid, p.get("reason") or gen_retry.GEN_REASON))
@@ -2871,7 +3078,7 @@ class Handler(BaseHTTPRequestHandler):
             c = st.db.run(lambda c, u: (approvals.mark_result(c, u, card["id"], error="重新報價失敗：" + msg),
                                         approvals.get(c, u, card["id"]))[1])
             return c, (code, {"error": "報價過期了，重新報價失敗：" + msg,
-                              "approval": approvals.public(c, self._card_link(c["id"]))})
+                              "approval": self._pub(c, self._card_link(c["id"]))})
         if card["payer"] != "own_key":
             return fail(409, "本機模式只能用你自己的金鑰付款")
         pl = card["payload"]
@@ -2881,7 +3088,7 @@ class Handler(BaseHTTPRequestHandler):
             return fail(e.code if 400 <= e.code < 600 else 502, getattr(e, "body", None) or str(e))
         if not (isinstance(sheet, dict) and sheet.get("quote_id") and isinstance(sheet.get("estimate"), dict)):
             return fail(502, "上游沒有回確認單")
-        qid, cost = str(sheet["quote_id"]), (sheet.get("estimate") or {}).get("points")
+        qid, cost = str(sheet["quote_id"]), (sheet.get("estimate") or {}).get("usd" if sheet.get("_source") else "points")
         open_ended = upstream.has_video_ref(pl)
         with st.lock:
             st.quotes[qid] = {"open_ended": open_ended, "status": "quoted", "t": time.monotonic()}
@@ -2897,7 +3104,7 @@ class Handler(BaseHTTPRequestHandler):
             return approvals.apply_requote(c, u, card, charge, approvals.quote_expiry(sheet))
         c, why = st.db.run(go)
         if why:
-            return c, (409, {"error": why, "repriced": True, "approval": approvals.public(c, self._card_link(c["id"]))})
+            return c, (409, {"error": why, "repriced": True, "approval": self._pub(c, self._card_link(c["id"]))})
         return c, None
 
     def _work_template(self, pid):
@@ -3099,6 +3306,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(e)
         out = dict(r) if isinstance(r, dict) else {"data": r}
         out["payer"] = "own_key"
+        if "_source" in out:
+            out["provider"] = out.pop("_source")
         return self._json(200, out)
 
     def _cast_image(self, body):
@@ -4017,6 +4226,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "author 只收 human 或 agent"})
         return self._json(200, dict(chat_thread.listing(self.state.db, after, author, limit), on=True))
 
+    def _providers_post(self, body):
+        if not provider_registry.on():
+            return self._json(404, {"error": "供應商模組沒有開（STUDIO_PROVIDER_MODULES）"})
+        st = self.state
+        import provider_flow
+        try:
+            return self._json(200, st.provider_flow().handle(body, st.providers()))
+        except provider_flow.FlowError as e:
+            return self._json(e.status, e.body)
+
     def _chat_post(self, body):
         if not chat_thread.on():
             return self._json(404, {"error": chat_thread.OFF})
@@ -4919,6 +5138,7 @@ def serve(data_dir, base=DEFAULT_BASE, port=0, ui_path=None, stdin=None, stdout=
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
     handler.port = httpd.server_address[1]
+    st.port = handler.port
     st.mcp_setup(handler.port)
     if stdin is not None:
         ctl = Controller(st, stdin, stdout, on_eof=lambda: threading.Thread(target=httpd.shutdown, daemon=True).start())
