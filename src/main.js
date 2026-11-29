@@ -777,7 +777,7 @@ async function startLocal() {
   trace('local-server-ready', { pid: srv.pid });
 }
 
-// Settings page switches for the local server (localServer.SERVER_FLAGS, all default off).
+// Settings page switches for the local server (localServer.SERVER_FLAGS; default off except localServer.DEFAULT_ON).
 // Saved to settings.json; the server reads them at start, so a change applies after relaunch.
 let activeFlags = null;
 function flagState() {

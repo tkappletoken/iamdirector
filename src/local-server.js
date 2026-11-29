@@ -26,20 +26,29 @@ function devFfmpegDir({ appRoot, arch, platform, exists }) {
   return exists(path.join(dir, platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg')) ? dir : null;
 }
 
-// Feature switches the settings page may turn on for the local server (all default off).
+// Feature switches the settings page may turn on for the local server (default off, except DEFAULT_ON).
 // Only these names ever reach the server, and only from the app's own settings: the parent
 // environment (e.g. launchctl setenv) is not read for them.
 // 0.2.24: dubbing / lip-sync (cost money). 0.2.26: previs blocking -> director controls for the Agent,
 // per-shot first/last frames for work_run (generation still goes through approval cards), mute model audio on merge.
 // 0.2.27: chat-as-interface (UI v2 B, phase 1): the chat panel and the external Agent's chat_post / chat_inbox MCP tools.
+// 0.2.31: the web site's onboarding shortcuts (S5 auto-quote on spine step 4, S6 save the key on paste). The server keeps
+// them default off (same names as the web site); the desktop app turns them on out of the box (DEFAULT_ON) and the
+// settings page can turn them off. Auto-quote only quotes (no submit, no spend); the key goes to the local keystore.
 const SERVER_FLAGS = Object.freeze(['STUDIO_TTS_FIRST', 'STUDIO_VOICE_LINE', 'STUDIO_LIPSYNC_SHOT',
-  'STUDIO_LOCAL_BLOCKING_SYNC', 'STUDIO_WORK_FRAMES', 'STUDIO_MUTE_MODEL_AUDIO', 'STUDIO_UI_V2_CHAT']);
+  'STUDIO_LOCAL_BLOCKING_SYNC', 'STUDIO_WORK_FRAMES', 'STUDIO_MUTE_MODEL_AUDIO', 'STUDIO_UI_V2_CHAT',
+  'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE']);
+const DEFAULT_ON = Object.freeze(['SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE']);
 
-// settings.json value -> { NAME: boolean } for exactly the whitelisted names (missing/invalid = false).
+// settings.json value -> { NAME: boolean } for exactly the whitelisted names
+// (missing/invalid = the default: true for DEFAULT_ON, false for the rest).
 function pickFlags(saved) {
   const src = saved && typeof saved === 'object' ? saved : {};
   const out = {};
-  for (const k of SERVER_FLAGS) out[k] = Object.prototype.hasOwnProperty.call(src, k) && src[k] === true;
+  for (const k of SERVER_FLAGS) {
+    const v = Object.prototype.hasOwnProperty.call(src, k) ? src[k] : undefined;
+    out[k] = typeof v === 'boolean' ? v : DEFAULT_ON.includes(k);
+  }
   return out;
 }
 
@@ -139,4 +148,4 @@ function gatewayOverride(value, isPackaged) {
   return /^http:\/\/127\.0\.0\.1:\d{1,5}\/[A-Za-z0-9/_-]*$/.test(value) ? value : null;
 }
 
-module.exports = { resolveRuntime, serverEnv, pickFlags, SERVER_FLAGS, start, needsToken, gatewayOverride, TOKEN_HEADER: 'X-Local-Token' };
+module.exports = { resolveRuntime, serverEnv, pickFlags, SERVER_FLAGS, DEFAULT_ON, start, needsToken, gatewayOverride, TOKEN_HEADER: 'X-Local-Token' };
