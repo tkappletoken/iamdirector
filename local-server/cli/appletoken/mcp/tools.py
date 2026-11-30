@@ -1384,6 +1384,20 @@ class Registry:
             "同 id 已經有模組而且綁了金鑰會回 409、不覆蓋：要改 id（模型 ref 的前綴一起改）再匯入，或照實告訴使用者。免費。",
             _obj({"module": {"type": "object"}}, ["module"]),
             lambda a: call({"op": "import", "module": a["module"]}))
+        if not gate_on("provider_comfyui"):
+            return
+        add("provider_comfyui",
+            "ComfyUI 現成範例：把使用者自己的 ComfyUI 工作流接成一家供應商（只連這台電腦 127.0.0.1，不用金鑰、不花錢）。"
+            "workflow 是 ComfyUI 用「Export (API)」存出來的 **API 格式** JSON（{節點 id: {class_type, inputs}}）；"
+            "map 指定哪個節點的哪個欄位對應 prompt（必填）、image（參考圖，填 ComfyUI input 資料夾裡的檔名）、seconds、seed，"
+            "寫成「節點 id.欄位」，例如 {\"prompt\": \"6.text\", \"seed\": \"3.seed\"}；沒給的欄位送件時保留工作流原本的值。"
+            "port 是 ComfyUI 的連接埠（預設 8188）。只改 port 或 map 時可以不帶 workflow（沿用草稿裡那一份）。"
+            "過了存成草稿、預設停用；**回應的 hosts_line 與 license_note 要原樣告訴使用者**（開源模型授權各家不同，商用前要先確認）。"
+            "接著 provider_probe 試打（真的送一件到本機 ComfyUI），trial.state＝done 才能 provider_save 啟用；"
+            "失敗時照 trial.error 的說明告訴使用者（ComfyUI 沒開、缺模型、缺節點、顯存不足、佇列等太久）。",
+            _obj({"workflow": {"type": "object"}, "map": {"type": "object"}, "port": {"type": "integer"},
+                  "modality": {"type": "string", "enum": ["image", "video"]}, "id": {"type": "string"}}, []),
+            lambda a: call(dict({k: a[k] for k in ("workflow", "map", "port", "modality", "id") if k in a}, op="comfyui")))
 
     def _add_ui_tools(self, add):
         wb = self.wb
@@ -2151,7 +2165,8 @@ _GATED_TOOLS = {"voice_line": "STUDIO_VOICE_LINE", "lipsync_shot": "STUDIO_LIPSY
                 "chat_post": "STUDIO_UI_V2_CHAT", "chat_inbox": "STUDIO_UI_V2_CHAT",
                 "provider_draft": "STUDIO_PROVIDER_MODULES", "provider_probe": "STUDIO_PROVIDER_MODULES",
                 "provider_save": "STUDIO_PROVIDER_MODULES", "provider_export": "STUDIO_PROVIDER_MODULES",
-                "provider_import": "STUDIO_PROVIDER_MODULES"}
+                "provider_import": "STUDIO_PROVIDER_MODULES",
+                "provider_comfyui": "STUDIO_PROVIDER_LOCAL"}
 
 _MP3_BITRATE = {1: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
                 2: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
@@ -2301,7 +2316,8 @@ _LOCAL_UI_TOOLS = ("ui_actions_list", "ui_get", "ui_compose", "ui_edit", "ui_pre
 _LOCAL_AGENT_TOOLS = ("agent_plan", "agent_run", "agent_answer", "agent_film_preview", "agent_pick", "work_run")
 _LOCAL_MEDIA_TOOLS = ("video_concat", "agent_settings")
 _LOCAL_CHAT_GATED = ("chat_post", "chat_inbox")
-_LOCAL_PROVIDER_GATED = ("provider_draft", "provider_probe", "provider_save", "provider_export", "provider_import")
+_LOCAL_PROVIDER_GATED = ("provider_draft", "provider_probe", "provider_save", "provider_export", "provider_import",
+                         "provider_comfyui")
 
 class _NoLedger:
 

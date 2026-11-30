@@ -13,6 +13,7 @@ FILES = (
     "local/provider_registry.py",
     "local/provider_decl.py", "local/provider_module.schema.json",
     "local/provider_flow.py",
+    "local/comfyui_example.py",
     "local/provider_route.py",
     "upstream.py", "studio_store.py", "studio_tools.py", "storyboard.py", "qc.py", "page_strip.py",
     "export_spec.py", "templates.py", "cast_refs.py", "shot_controls.py", "takes.py", "gen_retry.py", "approvals.py",

@@ -26697,6 +26697,7 @@ document.addEventListener('keydown', e => {
     const fp = el('div', 'hint', '指紋：' + String(c.fingerprint || '').slice(0, 12));
     fp.title = c.fingerprint || '';
     box.append(fp);
+    if (c.comfyui && typeof provComfyForm === 'function') box.append(provComfyForm(row, load));
     if (!c.needs_key) {
       box.append(el('div', 'hint', '不用金鑰'));
       return box;
@@ -26740,6 +26741,63 @@ document.addEventListener('keydown', e => {
   load();
   if (reload) reload.addEventListener('click', load);
 })();
+function provComfyForm(row, reload) {
+  if (!(window.__STUDIO__ && window.__STUDIO__.local)) return null;
+  if (typeof pointsOnly === 'function' && pointsOnly()) return null;
+  const cf = (row && row.card && row.card.comfyui) || null;
+  if (!cf) return null;
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  };
+  const NAMES = { prompt: '提示詞', image: '參考圖（ComfyUI input 資料夾裡的檔名）', seconds: '秒數', seed: '種子' };
+  const box = el('div', 'prov-comfy');
+  box.style.cssText = 'margin:8px 0;display:grid;gap:4px';
+  box.append(el('div', 'hint', cf.license_note || ''));
+  box.append(el('div', 'hint', 'ComfyUI 連接埠'));
+  const port = el('input', 'prov-comfy-port');
+  port.type = 'number';
+  port.value = String(cf.port || 8188);
+  box.append(port);
+  const maps = (cf.fields || ['prompt', 'image', 'seconds', 'seed']).map(f => {
+    box.append(el('div', 'hint', (NAMES[f] || f) + '對應到（節點 id.欄位，例如 6.text；空白＝不對應）'));
+    const inp = el('input', 'prov-comfy-map');
+    inp.dataset.field = f;
+    inp.value = (cf.map && cf.map[f]) || '';
+    inp.placeholder = f === 'prompt' ? '6.text' : '';
+    box.append(inp);
+    return inp;
+  });
+  const btn = el('button', 'prov-comfy-apply ghost', '套用連接埠與對應');
+  btn.type = 'button';
+  const st = el('div', 'prov-comfy-status hint', '');
+  btn.addEventListener('click', () => {
+    const p = Number(String(port.value || '').trim());
+    if (!Number.isInteger(p) || p < 1 || p > 65535) { st.textContent = '連接埠要是 1–65535 的整數'; return; }
+    const map = {};
+    maps.forEach(e => { const v = String(e.value || '').trim(); if (v) map[e.dataset.field] = v; });
+    btn.disabled = true;
+    st.textContent = '套用中…';
+    fetch('/api/local/providers', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ op: 'comfyui', id: row.id, port: p, map }) })
+      .then(r => r.json().catch(() => ({})).then(d => ({ ok: r.ok, d })))
+      .then(({ ok, d }) => {
+        btn.disabled = false;
+        if (!ok) {
+          const more = d && Array.isArray(d.errors) && d.errors.length ? '：' + d.errors.join('；') : '';
+          st.textContent = (errMsg(d) || '沒有套用') + more;
+          return;
+        }
+        st.textContent = '已存成草稿（先停用）：請 Agent 試打，在這台電腦的 ComfyUI 跑成功之後再存';
+        reload();
+      })
+      .catch(e => { btn.disabled = false; st.textContent = errMsg(e) || '連不上本機伺服器'; });
+  });
+  box.append(btn, st);
+  return box;
+}
 function provPriceLine(box, sheet) {
   if (!(window.__STUDIO__ && window.__STUDIO__.local)) return null;
   if (typeof pointsOnly === 'function' && pointsOnly()) return null;
