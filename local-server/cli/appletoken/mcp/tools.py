@@ -1374,6 +1374,16 @@ class Registry:
             "報不出美元價、或超過單件上限（providers/limits.json，沒設是 1 美元）都不送。這一步免費。",
             _obj({"id": {"type": "string"}}, ["id"]),
             lambda a: call({"op": "save", "id": a["id"]}))
+        add("provider_export",
+            "匯出一家存好的供應商模組給別人用：回模組 JSON 原樣（不含金鑰——輸出前再掃一次；也不含單件上限、金鑰綁定這些個人設定）。免費。",
+            _obj({"id": {"type": "string"}}, ["id"]),
+            lambda a: call({"op": "export", "id": a["id"]}))
+        add("provider_import",
+            "匯入別人分享的供應商模組 JSON：伺服器重跑 schema、網域白名單（不准私有位址）與金鑰掃描，過了存成**草稿**（預設停用，不會出現在模型目錄）。"
+            "**回應的 hosts_line（這個模組會連到哪些網域）要原樣告訴使用者**；之後請使用者在模組卡上輸入金鑰，再 provider_probe → provider_save 才啟用。"
+            "同 id 已經有模組而且綁了金鑰會回 409、不覆蓋：要改 id（模型 ref 的前綴一起改）再匯入，或照實告訴使用者。免費。",
+            _obj({"module": {"type": "object"}}, ["module"]),
+            lambda a: call({"op": "import", "module": a["module"]}))
 
     def _add_ui_tools(self, add):
         wb = self.wb
@@ -2140,7 +2150,8 @@ _GATED_TOOLS = {"voice_line": "STUDIO_VOICE_LINE", "lipsync_shot": "STUDIO_LIPSY
                 "previs_blocking_sync": "STUDIO_LOCAL_BLOCKING_SYNC",
                 "chat_post": "STUDIO_UI_V2_CHAT", "chat_inbox": "STUDIO_UI_V2_CHAT",
                 "provider_draft": "STUDIO_PROVIDER_MODULES", "provider_probe": "STUDIO_PROVIDER_MODULES",
-                "provider_save": "STUDIO_PROVIDER_MODULES"}
+                "provider_save": "STUDIO_PROVIDER_MODULES", "provider_export": "STUDIO_PROVIDER_MODULES",
+                "provider_import": "STUDIO_PROVIDER_MODULES"}
 
 _MP3_BITRATE = {1: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
                 2: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
@@ -2290,7 +2301,7 @@ _LOCAL_UI_TOOLS = ("ui_actions_list", "ui_get", "ui_compose", "ui_edit", "ui_pre
 _LOCAL_AGENT_TOOLS = ("agent_plan", "agent_run", "agent_answer", "agent_film_preview", "agent_pick", "work_run")
 _LOCAL_MEDIA_TOOLS = ("video_concat", "agent_settings")
 _LOCAL_CHAT_GATED = ("chat_post", "chat_inbox")
-_LOCAL_PROVIDER_GATED = ("provider_draft", "provider_probe", "provider_save")
+_LOCAL_PROVIDER_GATED = ("provider_draft", "provider_probe", "provider_save", "provider_export", "provider_import")
 
 class _NoLedger:
 
