@@ -18,7 +18,7 @@ DEFAULT_CAP_USD = 1.0
 MAX_PAID_TRIALS = 3
 TRIAL_PROMPT = "A red ball rolls slowly across a white table."
 TTS_TEXT = "測試"
-OPS = ("draft", "probe", "save")
+OPS = ("draft", "probe", "save", "export", "import")
 
 def local_on(env=None):
     return str((env if env is not None else os.environ).get(LOCAL_ENV, "")).strip().lower() in ("1", "on", "true")
@@ -235,8 +235,8 @@ class Flow:
     def handle(self, body, registry=None):
         op = body.get("op") if isinstance(body, dict) else None
         if op not in OPS:
-            raise FlowError(400, "op 只收 draft／probe／save")
-        out = self.save(body, registry) if op == "save" else getattr(self, op)(body)
+            raise FlowError(400, "op 只收 draft／probe／save／export／import")
+        out = self.save(body, registry) if op == "save" else getattr(self, "import_" if op == "import" else op)(body)
         return _scrub(out, self.all_keys())
 
     def draft(self, body):
@@ -249,6 +249,31 @@ class Flow:
         has = self.key_ok(pid, mod)
         return {"id": pid, "draft": _hash(doc), "card": card(mod), "key_set": has,
                 "next": "provider_probe" if has else "請使用者在模組卡上輸入 %s 的金鑰，再 provider_probe" % mod["label"]}
+
+    def export(self, body):
+        pid = self._pid(body)
+        doc = _read(self._saved_path(pid))
+        if not isinstance(doc, dict) or doc.get("id") != pid:
+            raise FlowError(404, "沒有存好的 %s；匯出只收 provider_save 過的模組" % pid)
+        mod = self._load(doc)
+        return {"id": pid, "module": doc, "hosts": list(mod["allow_hosts"]),
+                "note": "這是模組 JSON 原樣：不含金鑰，也不含單件上限、金鑰綁定這些個人設定"}
+
+    def import_(self, body):
+        doc = body.get("module")
+        if not isinstance(doc, dict):
+            raise FlowError(400, "module 要是一份 JSON 物件")
+        pid = self._pid(doc)
+        mod = self._load(doc)
+        exists = os.path.exists(self._saved_path(pid)) or os.path.exists(self._draft_path(pid))
+        if exists and self.key_for(pid):
+            raise FlowError(409, "這台電腦已經有 %s 的模組而且綁了金鑰，不覆蓋；請另取 id（模型 ref 的前綴一起改）再匯入" % pid)
+        _write(self._draft_path(pid), doc)
+        hosts = list(mod["allow_hosts"])
+        return {"id": pid, "state": "draft", "draft": _hash(doc), "card": card(mod), "hosts": hosts,
+                "hosts_line": "這個模組會連到：%s" % "、".join(hosts), "key_set": self.key_ok(pid, mod),
+                "next": "匯入的模組先停用：請使用者看過模組卡上的網域、在卡上輸入 %s 的金鑰，再 provider_probe → provider_save"
+                        % mod["label"]}
 
     def _trials(self):
         return _read(self._trials_path(), {}) or {}
