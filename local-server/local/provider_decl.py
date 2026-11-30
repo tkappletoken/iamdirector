@@ -255,6 +255,9 @@ def load(doc, allow_local=False, known_keys=()):
     if errs:
         raise ModuleError(errs)
     errs = host_errors(doc, allow_local) + secret_errors(doc, known_keys)
+    for i, e in enumerate(doc.get("errors") or ()):
+        if e.get("on", "http") == "http" and "status" not in e:
+            errs.append("errors[%d]：HTTP 錯誤（on 沒寫或寫 http）要寫 status" % i)
     pid = doc["id"]
     for m in doc["models"]:
         if not m["ref"].startswith(pid + "/"):
@@ -312,6 +315,10 @@ def fill(tpl, vars_, quote=True):
     return _VAR.sub(sub, tpl)
 
 def render(tpl, payload, model):
+    if isinstance(tpl, dict) and set(tpl) == {"$from", "default"} and isinstance(tpl["$from"], str) \
+            and tpl["$from"].startswith("$."):
+        got = jget(tpl["$from"], payload)
+        return tpl["default"] if got is _MISSING or got is None else got
     if isinstance(tpl, dict):
         out = {}
         for k, v in tpl.items():
@@ -401,6 +408,11 @@ class DeclProvider:
             status, hdrs, body = self.transport(method, url, headers, data, timeout)
         except (OSError, urllib.error.URLError) as e:
             timed_out = isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+            if self.mod.get("local") is True:
+                where = urllib.parse.urlsplit(url).netloc
+                raise ConsoleError(502, {"error": {"code": "local_unreachable", "provider": self.id,
+                                                   "message": "連不到本機 %s（%s），請先開啟 %s" % (self.label, where, self.label)}},
+                                   timed_out=timed_out) from None
             raise ConsoleError(502, "連不上 %s：%s" % (self.label, type(e).__name__), timed_out=timed_out) from None
         if len(body) > MAX_BODY:
             raise ConsoleError(502, {"error": {"code": "too_large", "message": "回應太大"}})
@@ -440,17 +452,28 @@ class DeclProvider:
             if got is not _MISSING and got is not None:
                 vars_[name] = got
 
+    def _error_for(self, on, data, vars_=None, status=None):
+        for e in self.mod.get("errors") or ():
+            if e.get("on", "http") != on or (on == "http" and e.get("status") != status):
+                continue
+            if not all(jget(p, data, vars_) == v for p, v in (e.get("match") or {}).items()):
+                continue
+            hit = True
+            for p, v in (e.get("contains") or {}).items():
+                got = jget(p, data, vars_)
+                hit = hit and isinstance(got, str) and v.lower() in got.lower()
+            if hit:
+                return e
+        return None
+
     def translate_error(self, status, body, headers):
         try:
             data = json.loads(body)
         except (ValueError, TypeError):
             data = None
-        for e in self.mod.get("errors") or ():
-            if e["status"] != status:
-                continue
-            if all(jget(p, data) == v for p, v in (e.get("match") or {}).items()):
-                code, msg = e["code"], e["msg"]
-                break
+        e = self._error_for("http", data, status=status)
+        if e:
+            code, msg = e["code"], e["msg"]
         else:
             code, msg = "upstream_error", "%s 回 HTTP %d" % (self.label, status)
         ra = (headers or {}).get("retry-after")
@@ -529,8 +552,11 @@ class DeclProvider:
             self._capture(spec, data, vars_)
         out = {"id": handle["id"], "status": status}
         if status == "failed":
+            e = self._error_for("failed", data, vars_)
             err = jget(spec["error"], data, vars_) if spec.get("error") else _MISSING
-            out["error"] = str(err)[:300] if err not in (_MISSING, None) else "%s 回報失敗" % self.label
+            out["error"] = e["msg"] if e else str(err)[:300] if err not in (_MISSING, None) else "%s 回報失敗" % self.label
+            if e:
+                out["code"] = e["code"]
         handle["status"] = status
         return out
 
@@ -562,12 +588,15 @@ class DeclProvider:
         while True:
             got = self.poll(h, key)
             if got["status"] == "failed":
-                raise ConsoleError(502, {"error": {"code": "generation_failed", "message": got["error"],
+                raise ConsoleError(502, {"error": {"code": got.get("code") or "generation_failed", "message": got["error"],
                                                    "provider": self.id}})
             if got["status"] == "completed":
                 break
             if self.clock() - t0 > limit:
-                raise ConsoleError(504, {"error": {"code": "poll_timeout", "message": "%s 超過 %d 秒還沒做完" % (self.label, limit)}})
+                e = self._error_for("timeout", None)
+                raise ConsoleError(504, {"error": {"code": e["code"] if e else "poll_timeout",
+                                                   "message": "%s（等了 %d 秒）" % (e["msg"], limit) if e
+                                                   else "%s 超過 %d 秒還沒做完" % (self.label, limit)}})
             self.sleep(every)
         raw, ctype = self.fetch(h, key)
         return raw, ctype, h

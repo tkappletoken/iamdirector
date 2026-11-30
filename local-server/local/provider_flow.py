@@ -6,6 +6,7 @@ import socket
 import threading
 import time
 
+import comfyui_example
 import provider_decl
 from provider_registry import DEFAULT, SOURCE_RE
 from upstream import ConsoleError
@@ -18,7 +19,7 @@ DEFAULT_CAP_USD = 1.0
 MAX_PAID_TRIALS = 3
 TRIAL_PROMPT = "A red ball rolls slowly across a white table."
 TTS_TEXT = "測試"
-OPS = ("draft", "probe", "save", "export", "import")
+OPS = ("draft", "probe", "save", "export", "import", "comfyui")
 
 def local_on(env=None):
     return str((env if env is not None else os.environ).get(LOCAL_ENV, "")).strip().lower() in ("1", "on", "true")
@@ -96,7 +97,16 @@ def card(mod):
             "submit": ops,
             "data_flow": "提示詞與素材只會送到：%s" % "、".join(mod["allow_hosts"]),
             "key_note": "輸入金鑰＝這把金鑰只送到上面這些網域；網域、認證方式、模型、標價或送件內容之後有改，要重新輸入",
-            "fingerprint": fingerprint(mod)}
+            "fingerprint": fingerprint(mod),
+            **({"comfyui": _comfy_card(mod)} if comfyui_example.unmap(mod) else {})}
+
+def _comfy_card(mod):
+    u = comfyui_example.unmap(mod)
+    return {"port": u["port"], "map": u["map"], "modality": u["modality"], "fields": list(comfyui_example.FIELDS),
+            "license_note": comfyui_example.LICENSE_NOTE}
+
+def _free_local(mod):
+    return mod.get("local") is True and mod["auth"]["type"] == "none"
 
 def _write(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -235,7 +245,7 @@ class Flow:
     def handle(self, body, registry=None):
         op = body.get("op") if isinstance(body, dict) else None
         if op not in OPS:
-            raise FlowError(400, "op 只收 draft／probe／save／export／import")
+            raise FlowError(400, "op 只收 draft／probe／save／export／import／comfyui")
         out = self.save(body, registry) if op == "save" else getattr(self, "import_" if op == "import" else op)(body)
         return _scrub(out, self.all_keys())
 
@@ -275,6 +285,29 @@ class Flow:
                 "next": "匯入的模組先停用：請使用者看過模組卡上的網域、在卡上輸入 %s 的金鑰，再 provider_probe → provider_save"
                         % mod["label"]}
 
+    def comfyui(self, body):
+        pid = self._pid({"id": body.get("id") or "comfyui"})
+        old = None
+        if body.get("workflow") is None:
+            for path in (self._draft_path(pid), self._saved_path(pid)):
+                old = comfyui_example.unmap(_read(path) or {})
+                if old:
+                    break
+            if not old:
+                raise FlowError(404, "沒有 %s 的工作流：第一次要帶 workflow（ComfyUI 用「Export (API)」存出來的 JSON）" % pid)
+        old = old or {}
+        try:
+            doc = comfyui_example.build(body.get("workflow") or old.get("workflow"),
+                                        body.get("map") or old.get("map"),
+                                        port=body.get("port", old.get("port", comfyui_example.DEFAULT_PORT)),
+                                        pid=pid, modality=body.get("modality") or old.get("modality") or "image")
+        except provider_decl.ModuleError as e:
+            raise FlowError(400, "工作流或欄位對應沒通過檢查", errors=list(e.errors)) from None
+        out = self.import_({"module": doc})
+        out.update(license_note=comfyui_example.LICENSE_NOTE,
+                   next="先停用：請 provider_probe 試打（真的送一件到這台電腦的 ComfyUI，不花錢），trial.state＝done 之後 provider_save 才啟用")
+        return out
+
     def _trials(self):
         return _read(self._trials_path(), {}) or {}
 
@@ -298,6 +331,8 @@ class Flow:
         except ConsoleError as e:
             out["verify"] = {"ok": False, "error": e.body}
         model, quote = cheapest(mod)
+        if quote is None and _free_local(mod):
+            quote = 0.0
         payload = minimal_payload(model)
         cap = self.cap_usd(pid)
         try:
@@ -306,7 +341,7 @@ class Flow:
             out["dry_run"] = {"ok": False, "error": e.body}
         out["quote"] = {"model": model["ref"], "params": payload, "usd": quote, "cap_usd": cap}
         out["trial"] = self._trial(pid, h, p, model, payload, key, quote, cap,
-                                   out["verify"].get("ok") and out["dry_run"]["ok"])
+                                   out["verify"].get("ok") and out["dry_run"]["ok"], free=_free_local(mod))
         with self.lock:
             t = self._trials()
             t.setdefault(pid, {})["probed"] = {"draft": h, "ok": bool(out["verify"].get("ok") and out["dry_run"]["ok"])}
@@ -322,6 +357,8 @@ class Flow:
             return "這次試打沒有花錢（只做 dry-run）：%s" % trial["reason"]
         if st == "running":
             return "試打送出了，預估花費 %.2f 美元（%s 標價上緣）；做完再叫一次 provider_probe 看結果" % (usd, label)
+        if st == "done" and not usd:
+            return "這次試打在這台電腦上跑完，沒有花錢（%s）" % label
         if st == "done":
             return "這次試打花了約 %.2f 美元（%s 標價上緣，實際以 %s 帳單為準）" % (usd, label, label)
         if st == "failed":
@@ -329,7 +366,7 @@ class Flow:
                     else "試打失敗，沒有送出、沒有花錢")
         return ""
 
-    def _trial(self, pid, h, p, model, payload, key, quote, cap, ready):
+    def _trial(self, pid, h, p, model, payload, key, quote, cap, ready, free=False):
         with self.lock:
             t = self._trials()
             rec = t.get(pid) or {}
@@ -344,11 +381,11 @@ class Flow:
                 return skip("報不出價格（模型沒寫美元的 pricing），不能真的送")
             if quote > cap:
                 return skip("報價 %.2f 美元超過單件上限 %.2f 美元" % (quote, cap))
-            if rec.get("paid", 0) >= MAX_PAID_TRIALS:
+            if not free and rec.get("paid", 0) >= MAX_PAID_TRIALS:
                 return skip("%s 已經真的試打 %d 次，不再花錢；回報卡在哪" % (pid, MAX_PAID_TRIALS))
             last = {"state": "running", "draft": h, "model": model["ref"], "params": payload, "spent_usd": 0,
                     "quote_usd": quote, "started": int(time.time())}
-            rec["paid"] = rec.get("paid", 0) + 1
+            rec["paid"] = rec.get("paid", 0) + (0 if free else 1)
             rec["last"] = last
             t[pid] = rec
             _write(self._trials_path(), t)
@@ -388,6 +425,10 @@ class Flow:
         probed = (self._trials().get(pid) or {}).get("probed") or {}
         if probed.get("draft") != h or not probed.get("ok"):
             raise FlowError(409, "這一版草稿還沒 provider_probe 通過（金鑰驗證與 dry-run 都要過）")
+        last = (self._trials().get(pid) or {}).get("last") or {}
+        if _free_local(mod) and not (last.get("draft") == h and last.get("state") == "done"):
+            raise FlowError(409, "本機工具要試打成功才啟用：provider_probe 的 trial.state 要是 done（現在是 %s）"
+                            % (last.get("state") if last.get("draft") == h else "還沒試打"))
         _write(self._saved_path(pid), doc)
         try:
             os.remove(self._draft_path(pid))

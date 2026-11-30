@@ -105,12 +105,16 @@
       }
     },
     "error": {
-      "type": "object", "additionalProperties": false, "required": ["status", "code", "msg"],
+      "type": "object", "additionalProperties": false, "required": ["code", "msg"],
       "properties": {
+        "on": {"enum": ["http", "failed", "timeout"]},
         "status": {"type": "integer", "minimum": 400, "maximum": 599},
         "match": {"type": "object", "maxProperties": 5,
                   "patternProperties": {"^\\$": {"type": ["string", "number", "boolean"]}},
                   "additionalProperties": false},
+        "contains": {"type": "object", "maxProperties": 5,
+                     "patternProperties": {"^\\$": {"type": "string", "minLength": 1, "maxLength": 200}},
+                     "additionalProperties": false},
         "code": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
         "msg": {"type": "string", "maxLength": 300}
       }
