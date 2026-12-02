@@ -92,6 +92,7 @@ def card(mod):
         ops[kind] = {"method": s.get("method") or ("POST" if "body" in s else "GET"), "path": s.get("path") or s.get("url")}
     return {"id": mod["id"], "label": mod["label"], "hosts": list(mod["allow_hosts"]),
             "auth": {"type": a["type"], "name": a.get("name")}, "needs_key": a["type"] != "none",
+            "local_free": _free_local(mod),
             "models": [{"ref": m["ref"], "label": m.get("label") or m["ref"], "modality": m["modality"],
                         "price_usd": _quote(m)} for m in mod["models"]],
             "submit": ops,
