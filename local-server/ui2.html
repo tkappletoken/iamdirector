@@ -26687,8 +26687,13 @@ document.addEventListener('keydown', e => {
     box.append(el('div', 'printed', (c.label || row.id) + (row.state === 'saved' ? '（已存）' : '（草稿）')));
     const pr = el('div', 'prov-price');
     pr.style.cssText = 'font-weight:600;margin:6px 0';
-    (c.models || []).forEach(m => pr.append(el('div', null, (m.label || m.ref) + ' · ' + price(m))));
-    pr.append(el('div', 'note', '標價是 Agent 從文件抄來的，請對一下官方價目'));
+    if (c.local_free) {
+      (c.models || []).forEach(m => pr.append(el('div', null, (m.label || m.ref) + ' · 本機工具，不花錢')));
+      pr.append(el('div', 'note', '在你這台電腦上跑，不會產生費用，可以直接試打（先開啟 ' + (c.label || row.id) + '）'));
+    } else {
+      (c.models || []).forEach(m => pr.append(el('div', null, (m.label || m.ref) + ' · ' + price(m))));
+      pr.append(el('div', 'note', '標價是 Agent 從文件抄來的，請對一下官方價目'));
+    }
     box.append(pr);
     box.append(el('div', 'hint', '網域：' + (c.hosts || []).join('、')));
     const a = c.auth || {};
