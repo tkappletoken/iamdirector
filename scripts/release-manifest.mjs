@@ -76,6 +76,8 @@ export function buildManifest(dist, version, { debArch = debArchDefault, minSize
   const app = byArch(groups['Linux AppImage']);
   const out = {
     'latest-mac.yml': yml(mac, mac.find((e) => nameArch(e.f) === 'arm64' && e.url.endsWith('.zip'))),
+    // electron-updater 6.8.11 NsisUpdater picks the .exe whose name contains process.arch (findFile in
+    // providers/Provider.js); `path` is only read when `files` is empty, so both archs share one latest.yml.
     'latest.yml': yml(win, win[0]),
     'latest-linux.yml': yml([app[0]], app[0]),
     'latest-linux-arm64.yml': yml([app[1]], app[1]),
