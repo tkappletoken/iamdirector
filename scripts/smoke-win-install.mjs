@@ -71,7 +71,7 @@ try {
   };
   await rpc(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ci-smoke', version: '1' } });
   const tools = ((await rpc(2, 'tools/list', {})).result || {}).tools || [];
-  if (tools.length < 20) die(`tools/list returned only ${tools.length} tools`);
+  if (tools.length < 9999) die(`tools/list returned only ${tools.length} tools`);
   console.log(`local server OK: ${cfg.url.replace(/\/mcp$/, '')} answered tools/list with ${tools.length} tools`);
   ok = true;
 } catch (e) {
