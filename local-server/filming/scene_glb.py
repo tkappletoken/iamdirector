@@ -15,6 +15,8 @@ def obj_parts(o):
     w, h, d = o["size"]
     col = o.get("color") or NEUTRAL
     k = o["kind"]
+    if pose.animated(o):
+        return [dict(p, color=col) for p in pose.local_parts(o)]
     if k == "char" and o.get("pose"):
         return [dict(p, color=col) for p in pose.parts(h, o["pose"], o.get("hip"), o.get("rest"))]
     if k == "char":
@@ -116,7 +118,10 @@ def _within_limits(sc):
             parts_total += len(obj_parts(o))
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
             return False
-        keys_total += len(keys or [])
+        pk = o.get("pose_keys") if pose.export_on() else None
+        if pk is not None and not (isinstance(pk, list) and len(pk) <= MAX_KEYS):
+            return False
+        keys_total += len(keys or []) + len(pk or [])
         if parts_total > MAX_TOTAL_PARTS:
             return False
     ck = sc["cam"].get("keys")
@@ -124,18 +129,40 @@ def _within_limits(sc):
         return False
     return keys_total + len(ck or []) <= MAX_TOTAL_KEYS
 
+def _shots_ok(v, sc):
+    if not (isinstance(v, list) and 0 < len(v) <= shots.MAX_SHOTS and _finite(v)):
+        return None
+    out, total = [], 0
+    for sh in v:
+        if not (isinstance(sh, dict) and isinstance(sh.get("key"), str) and shots.KEY_RE.match(sh["key"])
+                and all(isinstance(sh.get(k), (int, float)) and not isinstance(sh.get(k), bool) for k in ("from", "to"))
+                and 0 <= sh["from"] < sh["to"] <= sc["dur"] and isinstance(sh.get("cam"), dict)
+                and isinstance(sh["cam"].get("base"), dict)):
+            return None
+        ck = sh["cam"].get("keys") or []
+        if not isinstance(ck, list) or len(ck) > MAX_KEYS:
+            return None
+        total += len(ck)
+        out.append({"key": sh["key"], "from": float(sh["from"]), "to": float(sh["to"]), "cam": sh["cam"]})
+    return out if total <= MAX_TOTAL_KEYS else None
+
 def respond(body):
     sc = body.get("scene") if isinstance(body, dict) else None
     if not (isinstance(sc, dict) and isinstance(sc.get("objs"), list) and isinstance(sc.get("cam"), dict)
             and isinstance(sc.get("dur"), (int, float)) and 0 < sc["dur"] <= 60 and len(sc["objs"]) <= MAX_OBJS
             and _within_limits(sc)):
         return 400, {"error": BAD_SCENE}
+    shots_ = None
+    if isinstance(body, dict) and "shots" in body and blender.blend_shots_on():
+        shots_ = _shots_ok(body["shots"], sc)
+        if shots_ is None:
+            return 400, {"error": BAD_SCENE}
     try:
-        return 200, export(sc)
+        return 200, export(sc, shots_)
     except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError, AttributeError):
         return 400, {"error": BAD_OBJ}
 
-def export(scene):
+def export(scene, shots_=None):
     if "plan" in scene.get("cam", {}) and not scene["cam"].get("keys"):
         scene = camera_path.apply(scene)[0]
     frames = max(1, camera_path._jround(float(scene["dur"]) * FPS))
@@ -159,6 +186,7 @@ def export(scene):
 
     for o in scene["objs"]:
         kids = []
+        tr = pose.part_tracks(o, ts, scene["objs"]) if pose.animated(o) else None
         for i, p in enumerate(obj_parts(o)):
             pos, nor, idx = prop_shapes.mesh(p)
             a_pos = W.accessor(pos, glb.FLOAT, "VEC3", glb.ARRAY_BUFFER, minmax=True)
@@ -169,6 +197,14 @@ def export(scene):
                                                                          "mode": 4}]})
             nodes.append({"name": "%s_%d" % (o["id"], i), "mesh": len(meshes) - 1})
             kids.append(len(nodes) - 1)
+            if tr is not None:
+                seq = tr[p["name"]]
+                nodes[-1]["name"] = "%s_%s" % (o["id"], p["name"])
+                nodes[-1]["translation"] = [float(v) for v in seq[0][0]]
+                nodes[-1]["rotation"] = list(quat_xyz(seq[0][1]))
+                if t_acc is not None:
+                    animate(len(nodes) - 1, "translation", [tuple(a) for a, _r in seq], "VEC3")
+                    animate(len(nodes) - 1, "rotation", _cont([quat_xyz(r) for _a, r in seq]), "VEC4")
         s0 = shots.sample(o, 0)
         node = {"name": o.get("name") or o["id"], "children": kids, "translation": [float(v) for v in s0["p"]],
                 "rotation": list(quat_xyz(s0["r"])), "scale": [float(v) for v in s0["s"]],
@@ -181,19 +217,37 @@ def export(scene):
             animate(ni, "translation", [tuple(s["p"]) for s in ss], "VEC3")
             animate(ni, "rotation", _cont([quat_xyz(s["r"]) for s in ss]), "VEC4")
             animate(ni, "scale", [tuple(s["s"]) for s in ss], "VEC3")
-    cs = [camera_path.sample_cam(scene["cam"], t) for t in ts]
+    if shots_:
+        cs = [blender.shot_cam(shots_[blender.cut_index(shots_, t)], t) for t in ts]
+    else:
+        cs = [camera_path.sample_cam(scene["cam"], t) for t in ts]
     cam = {"type": "perspective", "perspective": {"yfov": math.radians(camera_path.vfov(cs[0]["mm"])),
                                                   "aspectRatio": _aspect(scene.get("aspect")), "znear": 0.05, "zfar": 400.0}}
     nodes.append({"name": "shot", "camera": 0, "translation": [float(v) for v in cs[0]["p"]], "rotation": list(cam_quat(cs[0])),
                   "extras": {"mm": [round(c["mm"], 3) for c in cs]}})
     ci = len(nodes) - 1
     top.append(ci)
-    if scene["cam"].get("keys") and t_acc is not None:
+    if (scene["cam"].get("keys") or shots_) and t_acc is not None:
         animate(ci, "translation", [tuple(c["p"]) for c in cs], "VEC3")
         animate(ci, "rotation", _cont([cam_quat(c) for c in cs]), "VEC4")
+    cams, markers = [cam], []
+    for sh in shots_ or []:
+        ss = [blender.shot_cam(sh, t) for t in ts]
+        cams.append({"type": "perspective", "perspective": {"yfov": math.radians(camera_path.vfov(ss[0]["mm"])),
+                                                            "aspectRatio": _aspect(scene.get("aspect")), "znear": 0.05, "zfar": 400.0}})
+        name = "shot-%s" % sh["key"]
+        nodes.append({"name": name, "camera": len(cams) - 1, "translation": [float(v) for v in ss[0]["p"]],
+                      "rotation": list(cam_quat(ss[0])), "extras": {"mm": [round(c["mm"], 3) for c in ss]}})
+        top.append(len(nodes) - 1)
+        if t_acc is not None:
+            animate(len(nodes) - 1, "translation", [tuple(c["p"]) for c in ss], "VEC3")
+            animate(len(nodes) - 1, "rotation", _cont([cam_quat(c) for c in ss]), "VEC4")
+        markers.append({"name": name, "frame": camera_path._jround(sh["from"] * FPS), "camera": len(nodes) - 1})
     doc = {"asset": {"version": "2.0", "generator": glb.GENERATOR}, "scene": 0,
            "scenes": [{"name": "previs", "nodes": top}], "nodes": nodes, "meshes": meshes, "materials": mats,
-           "cameras": [cam], "extras": {"fps": FPS, "frames": frames, "aspect": scene.get("aspect") or "16:9"}}
+           "cameras": cams, "extras": {"fps": FPS, "frames": frames, "aspect": scene.get("aspect") or "16:9"}}
+    if markers:
+        doc["extras"]["markers"] = markers
     if channels:
         doc["animations"] = [{"name": "previs", "channels": channels, "samplers": samplers}]
     return W.pack(doc)

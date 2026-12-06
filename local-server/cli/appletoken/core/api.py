@@ -559,12 +559,17 @@ class Workbench:
         _check_body(body, BODY_LIMIT_DEFAULT, "/api/scene-spec")
         return self.c.post("/api/scene-spec", body)
 
-    def previs_build(self, desc, save=None):
+    def previs_build(self, desc, save=None, since=None, views=None):
         if not isinstance(desc, dict):
             raise ValidationError("desc 要是場景描述檔（物件）")
         if save is not None and not (isinstance(save, str) and re.match(r"^previs(-[0-9a-z]{1,8}|-none)?-[0-9a-z]{4,}$", save) and len(save) <= 32):
             raise ValidationError("save 要是這一鏡的預演鍵（previs-<專案>-<鏡頭 id>）")
-        body = {"build": desc, **({"save": save} if save is not None else {})}
+        if since is not None and not (isinstance(since, str) and re.match(r"^[0-9a-f]{16}$", since)):
+            raise ValidationError("since 要是上一次 build 回的 rev")
+        if views is not None and not (isinstance(views, list) and all(v in ("floor_plan", "elevation", "board") for v in views)):
+            raise ValidationError("views 只能列 floor_plan、elevation、board")
+        body = {"build": desc, **({"save": save} if save is not None else {}), **({"since": since} if since is not None else {}),
+                **({"views": views} if views is not None else {})}
         _check_body(body, BODY_LIMIT_DEFAULT, "/api/scene-spec")
         return self.c.post("/api/scene-spec", body)
 

@@ -1183,9 +1183,11 @@ class Registry:
             add("previs_build",
                 "一次建好 3D 預演場景：給 desc＝場景描述檔（規格先用 scene_spec 拿），會驗、排攝影機路徑、查碰撞與出畫，"
                 "回 scene 與 warnings（哪兩樣東西在幾秒重疊、誰出畫）。給 save＝這一鏡的預演鍵（previs-<專案>-<鏡頭 id>）就存進去，"
-                "預演編輯器打開那一鏡就看得到。不花錢。",
-                _obj({"desc": {"type": "object"}, "save": {"type": "string"}}, ["desc"]),
-                lambda a: wb.previs_build(a.get("desc"), a.get("save")))
+                "預演編輯器打開那一鏡就看得到。回應有 rev 時，下次改完再建可以給 since＝那個 rev，只回改過的物件（delta）。"
+                "要平面圖或立面圖時給 views（floor_plan、elevation；多鏡頭要整場分鏡板給 board），不給就不附圖、回應比較小。不花錢。",
+                _obj({"desc": {"type": "object"}, "save": {"type": "string"}, "since": {"type": "string"},
+                      "views": {"type": "array", "items": {"type": "string", "enum": ["floor_plan", "elevation", "board"]}}}, ["desc"]),
+                lambda a: wb.previs_build(a.get("desc"), a.get("save"), a.get("since"), a.get("views")))
         add("export_request",
             "請導演匯出剪輯軌成 mp4。**Agent 不直接送匯出**：工作台會打開匯出面板、列出授權警告"
             "（第三方素材、沒標可商用的），由人看過再按送出（r2-13）。回這一筆動態的 id。",

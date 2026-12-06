@@ -51,12 +51,12 @@ def subject_scale(scene):
         raise ValueError("subject_height 要是 0.05–3 公尺")
     return h / REF_HEIGHT
 
-def framing(cam, T, scale=1.0):
+def framing(cam, T, scale=1.0, d_min=0):
     c = cam or {}
     h_frame, mm = SIZE_FRAME.get(c.get("size"), SIZE_FRAME["ms"])
     h_frame = h_frame * scale
     half = _rad(vfov(mm) / 2)
-    d = clamp(h_frame / 2 / math.tan(half), 0.6 * scale, 60)
+    d = max(clamp(h_frame / 2 / math.tan(half), 0.6 * scale, 60), d_min or 0)
     y, roll, top = T[1] + 0.15 * scale, 0, False
     a = c.get("angle")
     if a == "high":
@@ -76,7 +76,7 @@ def cam_path(cam, ctx):
     dur = clamp(_num(ctx.get("dur"), 5), 0.5, 30)
     k = SPEED_K.get(c.get("speed"), 1)
     s = float(ctx.get("scale") or 1.0)
-    f = framing(c, T, s)
+    f = framing(c, T, s, ctx.get("d_min") or 0)
     c24, c04, c11, c22, c7, c26, c008, c005, c006, c004 = (v * s for v in (2.4, 0.4, 1.1, 2.2, 7, 2.6, 0.08, 0.05, 0.06, 0.04))
     move_end = dur - 1 if dur > 2.5 else dur
     N = 8
@@ -209,9 +209,9 @@ def pose_aim_on(env=None):
     env = os.environ if env is None else env
     return str(env.get(POSE_AIM_FLAG, "off")).strip().lower() == "on"
 
-def _pose_aim(o, s, aim):
+def _pose_aim(o, s, aim, t=0.0):
     from . import pose
-    hd = pose.anchor(pose.parts(o["size"][1], o["pose"], o.get("hip"), o.get("rest")), "head")
+    hd = pose.anchor(pose.parts_at(o, t), "head")
     k = aim / HEAD_K
     v = [hd[i] * k * s["s"][i] for i in range(3)]
     M = _rot3(s["r"])
@@ -224,10 +224,87 @@ def _rot3(r):
             [ca * sc + sa * sb * cc, ca * cc - sa * sb * sc, -sa * cb],
             [sa * sc - ca * sb * cc, sa * cc + ca * sb * sc, ca * cb]]
 
-def subject_target(scene, t, size, pose_aim=False):
+GROUP_FLAG = "STUDIO_PREVIS_FRAME_GROUP"
+GROUP_LINK = 5.0
+
+def group_on(env=None):
+    env = os.environ if env is None else env
+    return str(env.get(GROUP_FLAG, "off")).strip().lower() == "on"
+
+def main_group(chars, t):
+    from .shots import sample
+    pos = [sample(o, t or 0)["p"] for o in chars]
+    gid = list(range(len(chars)))
+
+    def root(i):
+        while gid[i] != i:
+            i = gid[i]
+        return i
+    for i in range(len(chars)):
+        for j in range(i + 1, len(chars)):
+            if math.hypot(pos[i][0] - pos[j][0], pos[i][2] - pos[j][2]) <= GROUP_LINK:
+                gid[root(j)] = root(i)
+    groups = {}
+    for i in range(len(chars)):
+        groups.setdefault(root(i), []).append(i)
+    if len(groups) <= 1:
+        return chars, []
+    best = max(groups.values(), key=lambda g: (len(g), -g[0]))
+    out = [(chars[i], min(math.hypot(pos[i][0] - pos[j][0], pos[i][2] - pos[j][2]) for j in best))
+           for i in range(len(chars)) if i not in best]
+    return [chars[i] for i in best], out
+
+FIT_FLAG = "STUDIO_PREVIS_FRAME_FIT"
+FIT_NOTE = "人太散，這個景別裝不下，建議用 ws 或分鏡"
+
+def fit_on(env=None):
+    env = os.environ if env is None else env
+    return str(env.get(FIT_FLAG, "off")).strip().lower() == "on"
+
+def _aspect_ratio(aspect):
+    a, _, b = str(aspect or "16:9").partition(":")
+    try:
+        a, b = float(a), float(b)
+    except ValueError:
+        return 16 / 9
+    return a / b if a > 0 and b > 0 else 16 / 9
+
+def view_dir(key):
+    p, look = key["p"], key["look"]
+    dx, dz = p[0] - look[0], p[2] - look[2]
+    n = math.hypot(dx, dz)
+    return look, ((dx / n, dz / n) if n > 0.05 else None)
+
+def fit_dist(group, T, mm, aspect, t, scale=1.0, u=None):
+    from .shots import sample
+    tn = math.tan(math.atan(math.tan(_rad(vfov(mm) / 2)) * _aspect_ratio(aspect)))
+    m = 0.3 * scale
+    need = 0.0
+    for o in group:
+        p = sample(o, t or 0)["p"]
+        vx, vz = p[0] - T[0], p[2] - T[2]
+        if u is None:
+            r = math.hypot(vx, vz)
+            need = max(need, r + (r + m) / tn)
+        else:
+            need = max(need, vx * u[0] + vz * u[1] + (abs(vx * u[1] - vz * u[0]) + m) / tn)
+    return need
+
+def frame_fit(cam, T, group, aspect, scale=1.0, u=None):
+    if len(group) < 2:
+        return 0, ""
+    f0 = framing(cam, T, scale)
+    need = fit_dist(group, T, f0["mm"], aspect, 0, scale, u)
+    if need <= f0["d"]:
+        return 0, ""
+    return min(need, 2 * f0["d"]), (FIT_NOTE if need > 2 * f0["d"] else "")
+
+def subject_target(scene, t, size, pose_aim=False, group=False):
     from .shots import sample
     aim = AIM.get(size, 0.8)
     pick = [o for o in scene["objs"] if o["kind"] == "char"]
+    if group and len(pick) > 1:
+        pick = main_group(pick, t)[0]
     lst = pick or [o for o in scene["objs"] if o["kind"] == "prop"]
     if not lst:
         return [0, 1.2, 0]
@@ -236,7 +313,7 @@ def subject_target(scene, t, size, pose_aim=False):
         s = sample(o, t or 0)
         p = s["p"]
         if pose_aim and o["kind"] == "char" and o.get("pose"):
-            q = _pose_aim(o, s, aim)
+            q = _pose_aim(o, s, aim, t or 0)
             acc[0] += q[0]
             acc[1] += q[1]
             acc[2] += q[2]
@@ -258,8 +335,29 @@ def apply(scene):
         def follow(t):
             p = sample(c0, t)["p"]
             return [p[0], c0["size"][1] * 0.8 + p[1], p[2]]
-    res = cam_path(plan, {"target": subject_target(scene, 0, plan.get("size"), pose_aim_on()), "dur": scene["dur"], "follow": follow,
-                          "scale": subject_scale(scene)})
+    grp = group_on()
+    ctx = {"target": subject_target(scene, 0, plan.get("size"), pose_aim_on(), grp), "dur": scene["dur"], "follow": follow,
+           "scale": subject_scale(scene)}
+    fit_note = ""
+    if fit_on():
+        chars = [o for o in scene["objs"] if o["kind"] == "char"]
+        mg = main_group(chars, 0)[0] if grp and len(chars) > 1 else chars
+        res0 = cam_path(plan, ctx)
+        if res0["keys"]:
+            look, u = view_dir(res0["keys"][0])
+            d_min, fit_note = frame_fit(plan, look, mg, scene.get("aspect"), ctx["scale"], u)
+        else:
+            d_min = 0
+        if d_min:
+            ctx["d_min"] = d_min
+    res = cam_path(plan, ctx)
+    if fit_note:
+        res = dict(res, note="；".join(t for t in (res["note"], fit_note) if t))
+    if grp:
+        away = main_group([o for o in scene["objs"] if o["kind"] == "char"], 0)[1]
+        extra = "；".join("「%s」離其他人太遠（約 %d 公尺），沒有算進取景" % (o.get("name") or "角色", round(d)) for o, d in away)
+        if extra:
+            res = dict(res, note="；".join(t for t in (res["note"], extra) if t))
     cam["keys"] = res["keys"] if len(res["keys"]) > 1 else []
     if res["keys"]:
         k0 = res["keys"][0]
@@ -278,6 +376,12 @@ def follow_on(env=None):
     env = os.environ if env is None else env
     return str(env.get(FOLLOW_FLAG, "off")).strip().lower() == "on"
 
+FOLLOW_UI_FLAG = "STUDIO_PREVIS_FOLLOW_UI"
+
+def follow_ui_on(env=None):
+    env = os.environ if env is None else env
+    return follow_on(env) and str(env.get(FOLLOW_UI_FLAG, "off")).strip().lower() == "on"
+
 def follow_path(cam, scene, plan, pose_aim=False):
     from .shots import sample
     o = next(x for x in scene["objs"] if x["id"] == plan["follow"])
@@ -291,7 +395,7 @@ def follow_path(cam, scene, plan, pose_aim=False):
         c = sample_cam(cam, t)
         st = sample(o, t)
         if pose_aim and o.get("pose"):
-            q = _pose_aim(o, st, aim)
+            q = _pose_aim(o, st, aim, t)
         else:
             q = [st["p"][0], o["size"][1] * aim + st["p"][1], st["p"][2]]
         L = q if L is None else [L[j] + (1 - sm) * (q[j] - L[j]) for j in range(3)]

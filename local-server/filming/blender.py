@@ -61,9 +61,56 @@ def _parts(o):
         return [{"shape": "ramp", "verts": vs, "faces": [[0, 1, 2], [3, 5, 4], [0, 3, 4, 1], [1, 4, 5, 2], [0, 2, 5, 3]]}]
     return [{"shape": "box", "size": [w, d, h], "z": h / 2}]
 
+def _posed_parts(o, ts, objs=None):
+    tr = pose.part_tracks(o, ts, objs)
+    out = []
+    for p in pose.local_parts(o):
+        m = _mesh_part(p, None)
+        m["track"] = [{"loc": to_b(at), "rot": _rot_b(rot)} for at, rot in tr[p["name"]]]
+        out.append(m)
+    return out
+
 DRAFT = {"pct": 50, "step": 2, "eevee_samples": 4}
 
-def prepare(scene, draft=False):
+BLEND_SHOTS_FLAG = "STUDIO_PREVIS_BLEND_SHOTS"
+
+def blend_shots_on(env=None):
+    return str((env if env is not None else os.environ).get(BLEND_SHOTS_FLAG, "off")).strip().lower() in ("on", "1", "true")
+
+def shot_cam(sh, t):
+    local = min(max(t - sh["from"], 0.0), sh["to"] - sh["from"])
+    return camera_path.sample_cam(sh["cam"], local)
+
+def cut_index(shots_, t):
+    started = [i for i, sh in enumerate(shots_) if sh["from"] <= t + 1e-9]
+    if not started:
+        return min(range(len(shots_)), key=lambda i: shots_[i]["from"])
+    return max(started, key=lambda i: (shots_[i]["from"], i))
+
+TRACK_FLAG = "STUDIO_PREVIS_BLEND_TRACK"
+
+def blend_track_on(env=None):
+    return str((env if env is not None else os.environ).get(TRACK_FLAG, "off")).strip().lower() in ("on", "1", "true")
+
+def aim_track(scene, looks, ts, who=None):
+    from .clearance import _rot
+    chars = [o for o in scene["objs"] if o["kind"] == "char"]
+    subj = next((o for o in chars if who is not None and o.get("name") == who), chars[0] if chars else None)
+    if subj is None:
+        return {"parent": None, "aim": [to_b(L) for L in looks]}
+    aim = []
+    for t, L in zip(ts, looks):
+        s = shots.sample(subj, t)
+        R = _rot(s["r"])
+        d = [L[i] - s["p"][i] for i in range(3)]
+        loc = [sum(R[j][i] * d[j] for j in range(3)) / (s["s"][i] or 1.0) for i in range(3)]
+        aim.append(to_b(loc))
+    return {"parent": subj["id"], "aim": aim}
+
+def _cam_rec(c):
+    return {"loc": to_b(c["p"]), "look": to_b(c["look"]), "mm": c["mm"], "roll": c["roll"]}
+
+def prepare(scene, draft=False, shots_=None):
     if "plan" in scene.get("cam", {}) and not scene["cam"].get("keys"):
         scene = camera_path.apply(scene)[0]
     size = blockout.export_size(scene.get("aspect"))
@@ -76,11 +123,15 @@ def prepare(scene, draft=False):
         for t in (ts if moving else ts[:1]):
             s = shots.sample(o, t)
             track.append({"loc": to_b(s["p"]), "rot": _rot_b(s["r"]), "scale": [s["s"][0], s["s"][2], s["s"][1]]})
-        objs.append({"id": o["id"], "kind": o["kind"], "color": o.get("color") or "#a7acb3", "parts": _parts(o), "track": track})
+        objs.append({"id": o["id"], "kind": o["kind"], "color": o.get("color") or "#a7acb3",
+                     "parts": _posed_parts(o, ts, scene["objs"]) if pose.animated(o) else _parts(o), "track": track})
     cam = []
     for t in ts:
-        c = camera_path.sample_cam(scene["cam"], t)
-        cam.append({"loc": to_b(c["p"]), "look": to_b(c["look"]), "mm": c["mm"], "roll": c["roll"]})
+        if shots_:
+            c = shot_cam(shots_[cut_index(shots_, t)], t)
+        else:
+            c = camera_path.sample_cam(scene["cam"], t)
+        cam.append(_cam_rec(c))
     far = 1.0
     for o in objs:
         for tr in o["track"][:1]:
@@ -93,6 +144,18 @@ def prepare(scene, draft=False):
         out["lights"] = {"suns": [dict(l, dir=to_b(l["dir"])) for l in L["lights"]], "ambient": L["ambient"]}
     if (scene["cam"].get("plan") or {}).get("dof") or scene["cam"].get("dof"):
         out["dof"] = {"fstop": 2.8, "focus": [round(math.dist(c["loc"], c["look"]), 4) for c in cam]}
+    if blend_track_on() and not any(c["roll"] for c in cam):
+        tr = aim_track(scene, [[c["look"][0], c["look"][2], -c["look"][1]] for c in cam], ts)
+        out["track"] = tr
+    if shots_:
+        out["shots"] = []
+        for sh in shots_:
+            sts = [sh["from"] + i / FPS for i in range(max(1, camera_path._jround((sh["to"] - sh["from"]) * FPS)))]
+            item = {"name": "shot-%s" % sh["key"], "start": camera_path._jround(sh["from"] * FPS),
+                    "cam": [_cam_rec(shot_cam(sh, t)) for t in sts]}
+            if blend_track_on() and not any(c["roll"] for c in item["cam"]):
+                item["track"] = aim_track(scene, [[c["look"][0], c["look"][2], -c["look"][1]] for c in item["cam"]], sts, sh.get("aim"))
+            out["shots"].append(item)
     if draft:
         out["draft"] = dict(DRAFT)
     return out
@@ -159,6 +222,12 @@ for o in D["objs"]:
         sc.collection.objects.link(ob)
         ob.data.materials.append(material(part["color"]) if part.get("color") else mat)
         ob.parent = root
+        if part.get("track"):
+            ob.rotation_mode = "YZX"                         # C3：頭會左右轉，轉角換算成 YZX（同 root）
+        for i, ptr in enumerate(part.get("track") or []):   # C7：換姿勢的角色每塊各自的關鍵影格（角色自己的座標系）
+            ob.location, ob.rotation_euler = ptr["loc"], ptr["rot"]
+            ob.keyframe_insert("location", frame=i + 1)
+            ob.keyframe_insert("rotation_euler", frame=i + 1)
     for i, tr in enumerate(o["track"]):
         keyframe(root, tr, i + 1)
 
@@ -176,12 +245,55 @@ for i, c in enumerate(D["cam"]):
         q = q @ Quaternion((0, 0, 1), math.radians(c["roll"]))
     cam.location, cam.rotation_quaternion, cd.lens = loc, q, c["mm"]
     cam.keyframe_insert("location", frame=f)
-    cam.keyframe_insert("rotation_quaternion", frame=f)
+    if not D.get("track"):
+        cam.keyframe_insert("rotation_quaternion", frame=f)
     cd.keyframe_insert("lens", frame=f)
     if D.get("dof"):
         cd.dof.use_dof, cd.dof.aperture_fstop = True, D["dof"]["fstop"]
         cd.dof.focus_distance = D["dof"]["focus"][i]
         cd.dof.keyframe_insert("focus_distance", frame=f)
+if D.get("track"):
+    # D7：攝影機改用 Track To 約束（−Z 對準 aim、Y 朝上），aim 掛在主體角色底下、逐格寫它的位置
+    aim = bpy.data.objects.new("aim", None)
+    sc.collection.objects.link(aim)
+    if D["track"]["parent"]:
+        aim.parent = bpy.data.objects[D["track"]["parent"]]
+    for i, a in enumerate(D["track"]["aim"]):
+        aim.location = a
+        aim.keyframe_insert("location", frame=i + 1)
+    tc = cam.constraints.new("TRACK_TO")
+    tc.target, tc.track_axis, tc.up_axis = aim, "TRACK_NEGATIVE_Z", "UP_Y"
+for S in D.get("shots") or []:
+    # D5：每鏡一支攝影機，時間軸標記綁這支攝影機（＝Marker ‣ Bind Camera to Markers：播到這一格換成它）
+    sd = bpy.data.cameras.new(S["name"])
+    sd.sensor_fit, sd.sensor_height, sd.clip_start, sd.clip_end = "VERTICAL", 24, 0.05, 400
+    so = bpy.data.objects.new(S["name"], sd)
+    sc.collection.objects.link(so)
+    so.rotation_mode = "QUATERNION"
+    for i, c in enumerate(S["cam"]):
+        f = S["start"] + i + 1
+        loc = Vector(c["loc"])
+        q = (Vector(c["look"]) - loc).to_track_quat("-Z", "Y")
+        if c["roll"]:
+            q = q @ Quaternion((0, 0, 1), math.radians(c["roll"]))
+        so.location, so.rotation_quaternion, sd.lens = loc, q, c["mm"]
+        so.keyframe_insert("location", frame=f)
+        if not S.get("track"):
+            so.keyframe_insert("rotation_quaternion", frame=f)
+        sd.keyframe_insert("lens", frame=f)
+    if S.get("track"):
+        # E7：這一鏡的攝影機也用 Track To，aim-<鏡頭> 掛在這一鏡的主體底下，只在這一鏡的範圍裡打關鍵影格
+        sa = bpy.data.objects.new("aim-" + S["name"], None)
+        sc.collection.objects.link(sa)
+        if S["track"]["parent"]:
+            sa.parent = bpy.data.objects[S["track"]["parent"]]
+        for i, a in enumerate(S["track"]["aim"]):
+            sa.location = a
+            sa.keyframe_insert("location", frame=S["start"] + i + 1)
+        st = so.constraints.new("TRACK_TO")
+        st.target, st.track_axis, st.up_axis = sa, "TRACK_NEGATIVE_Z", "UP_Y"
+    mk = sc.timeline_markers.new(S["name"], frame=S["start"] + 1)
+    mk.camera = so
 
 # 灰模畫面：Workbench（不要光影、只要形狀與分色）
 sc.render.engine = "BLENDER_WORKBENCH"
@@ -219,6 +331,13 @@ if D.get("draft"):
             getattr(sc, k).taa_render_samples = D["draft"]["eevee_samples"]
         except AttributeError:
             pass
+if D.get("blend_only"):
+    # D5：只存 .blend（多鏡頭、標記綁攝影機），不渲染
+    sc.frame_set(1)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT, "previs.blend"))
+    with open(os.path.join(OUT, "done.json"), "w") as fh:
+        json.dump({"blender": bpy.app.version_string, "blend": "previs.blend"}, fh)
+    sys.exit(0)
 sc.render.filepath = os.path.join(OUT, "frames", "f_####")
 bpy.ops.render.render(animation=True)
 if D.get("draft") and (D["frames"] - 1) % D["draft"]["step"]:
@@ -312,6 +431,35 @@ def render(scene, outdir, blender=None, ffmpeg="ffmpeg", timeout=900, on_start=N
     with open(os.path.join(outdir, "done.json"), encoding="utf-8") as fh:
         done = json.load(fh)
     return {"files": files, "pid": p.pid, "blender": done.get("blender"), "log": lp}
+
+def save_blend(scene, shots_, outdir, blender=None, timeout=300, on_start=None):
+    blender = blender or find()
+    if not blender:
+        raise BlenderError("找不到 Blender")
+    data = dict(prepare(scene, shots_=shots_), blend_only=True)
+    os.makedirs(outdir, exist_ok=True)
+    sp, dp, lp = (os.path.join(outdir, n) for n in ("blockout_bpy.py", "scene.json", "blender.log"))
+    with open(sp, "w", encoding="utf-8") as fh:
+        fh.write(BPY)
+    with open(dp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    with open(lp, "w", encoding="utf-8") as log:
+        p = subprocess.Popen(argv(blender, sp, dp, outdir), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        if on_start:
+            on_start(p.pid)
+        try:
+            rc = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            raise BlenderError("Blender 超過 %d 秒，已結束 PID %d" % (timeout, p.pid)) from None
+    path = os.path.join(outdir, "previs.blend")
+    if rc != 0 or not os.path.isfile(path):
+        with open(lp, encoding="utf-8", errors="replace") as fh:
+            raise BlenderError("Blender 失敗（exit %s）：%s" % (rc, fh.read()[-600:]))
+    with open(os.path.join(outdir, "done.json"), encoding="utf-8") as fh:
+        done = json.load(fh)
+    return {"blend": path, "pid": p.pid, "blender": done.get("blender")}
 
 def _draft_finish(data, fr, files, ffmpeg, enc, timeout):
     w, h, n, step = data["w"], data["h"], data["frames"], data["draft"]["step"]

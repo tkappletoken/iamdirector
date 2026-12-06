@@ -90,9 +90,14 @@ export function normalize(raw, fallback) {
       if (o.pose === 'sit' && typeof o.hip === 'number' && o.hip >= 0.05 && o.hip <= 3) out.hip = r3(o.hip);
       if (o.pose === 'sit' && typeof o.rest === 'number' && o.rest >= 0.05 && o.rest <= 3) out.rest = r3(o.rest);
       if (typeof o.sit_on === 'string' && o.sit_on) out.sit_on = o.sit_on.slice(0, 24);
+      const pk = normPoseKeys(o.pose_keys);
+      if (pk) out.pose_keys = pk;
+      if (typeof o.look === 'string' && o.look) out.look = o.look.slice(0, 24);
     }
+    if (out.kind === 'prop' && o.hold && typeof o.hold.id === 'string' && o.hold.id) out.hold = { id: o.hold.id.slice(0, 24), hand: o.hold.hand === 'l' ? 'l' : 'r' };
     return out;
   }).filter(Boolean);
+  if (objs.some(o => o.hold)) bakeHolds({ dur: clamp(num(s.dur, num(fb.dur, 5)), 1, 30), objs });
   const c = s.cam || {};
   const cb = c.base || {};
   const cam = {
@@ -223,6 +228,17 @@ export function furnitureParts(preset, size) {
   return [box([w, t, d], [0, h - t / 2, 0])].concat(legs(h - t, leg));
 }
 
+function normPoseKeys(list) {
+  if (!Array.isArray(list)) return null;
+  const ks = list.filter(k => k && Number.isFinite(Number(k.t)) && POSES.includes(k.pose)).slice(0, 40).map(k => {
+    const q = { t: r3(clamp(Number(k.t), 0, 30)), pose: k.pose };
+    if (k.pose === 'sit' && typeof k.hip === 'number' && k.hip >= 0.05 && k.hip <= 3) q.hip = r3(k.hip);
+    if (k.pose === 'sit' && typeof k.rest === 'number' && k.rest >= 0.05 && k.rest <= 3) q.rest = r3(k.rest);
+    if (k.pose === 'sit' && k.lock === true) q.lock = true;
+    return q;
+  }).sort((a, b) => a.t - b.t).filter((k, i, a) => i === 0 || k.t - a[i - 1].t > 1e-4);
+  return ks.length >= 2 ? ks : null;
+}
 function normKeys(list, fix) {
   return (Array.isArray(list) ? list : []).filter(k => k && Number.isFinite(Number(k.t)))
     .slice(0, MAX_KEYS).map(k => fix(Object.assign({}, k, { t: r3(clamp(Number(k.t), 0, 30)) })))
@@ -287,7 +303,7 @@ export function followPath(cam, scene, plan, poseAim) {
     const t = r3(dur * i / n);
     const c = sampleCam(cam, t);
     const st = sampleObj(o, t);
-    const q = poseAim && o.pose ? poseAimPt(o, st, aim) : [st.p[0], o.size[1] * aim + st.p[1], st.p[2]];
+    const q = poseAim && o.pose ? poseAimPt(o, st, aim, t) : [st.p[0], o.size[1] * aim + st.p[1], st.p[2]];
     L = L === null ? q : [0, 1, 2].map(j => L[j] + (1 - sm) * (q[j] - L[j]));
     out.push({ t, p: c.p.map(r3), look: L.map(r3), mm: r3(c.mm), roll: r3(c.roll) });
   }
@@ -326,14 +342,14 @@ export function subjectScale(scene) {
   const h = scene && scene.subject_height;
   return typeof h === 'number' && h >= 0.05 && h <= 3 ? h / REF_HEIGHT : 1;
 }
-export function framing(cam, T, scale) {
+export function framing(cam, T, scale, dMin) {
   const c = cam || {};
   const s = scale || 1;
   const [hFrame0, mm0] = SIZE_FRAME[c.size] || SIZE_FRAME.ms;
   const hFrame = hFrame0 * s;
   const mm = mm0;
   const half = rad(vfov(mm) / 2);
-  const d = clamp(hFrame / 2 / Math.tan(half), 0.6 * s, 60);
+  const d = Math.max(clamp(hFrame / 2 / Math.tan(half), 0.6 * s, 60), dMin || 0);
   let y = T[1] + 0.15 * s, roll = 0, top = false;
   if (c.angle === 'high') y = T[1] + d * 0.55;
   else if (c.angle === 'low') y = Math.max(0.25 * s, T[1] - d * 0.35);
@@ -349,7 +365,7 @@ export function camPath(cam, ctx) {
   const k = SPEED_K[c.speed] || 1;
   const s = (ctx && ctx.scale) || 1;
   const [c24, c04, c11, c22, c7, c26, c008, c005, c006, c004] = [2.4, 0.4, 1.1, 2.2, 7, 2.6, 0.08, 0.05, 0.06, 0.04].map(v => v * s);
-  const f = framing(c, T, s);
+  const f = framing(c, T, s, (ctx && ctx.dMin) || 0);
   const moveEnd = dur > 2.5 ? dur - 1 : dur;
   const N = 8;
   const out = [];
@@ -454,17 +470,72 @@ function adjustKey(k, a) {
 }
 
 const AIM = { ecu: 0.93, cu: 0.92, mcu: 0.88, ms: 0.74, ws: 0.55, ews: 0.5 };
-function poseAimPt(o, sm, aim) {
-  const hd = posedParts(o.size[1], o.pose, o.hip, o.rest).find(q => q.name === 'head').at;
+function poseAimPt(o, sm, aim, t) {
+  const hd = posedAt(o, t || 0).find(q => q.name === 'head').at;
   const k = aim / 0.93;
   const v = [0, 1, 2].map(i => hd[i] * k * sm.s[i]);
   const M = eulerM(sm.r);
   return [0, 1, 2].map(i => M[i][0] * v[0] + M[i][1] * v[1] + M[i][2] * v[2] + sm.p[i]);
 }
+export const GROUP_LINK = 5.0;
+export function mainGroup(chars, t) {
+  const pos = chars.map(o => sampleObj(o, t || 0).p);
+  const gid = chars.map((_, i) => i);
+  const root = i => { while (gid[i] !== i) i = gid[i]; return i; };
+  const dist = (i, j) => Math.hypot(pos[i][0] - pos[j][0], pos[i][2] - pos[j][2]);
+  for (let i = 0; i < chars.length; i++)
+    for (let j = i + 1; j < chars.length; j++)
+      if (dist(i, j) <= GROUP_LINK) gid[root(j)] = root(i);
+  const groups = new Map();
+  for (let i = 0; i < chars.length; i++) {
+    const r = root(i);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r).push(i);
+  }
+  if (groups.size <= 1) return { main: chars, away: [] };
+  let best = null;
+  for (const g of groups.values())
+    if (!best || g.length > best.length || (g.length === best.length && g[0] < best[0])) best = g;
+  const away = [];
+  chars.forEach((o, i) => { if (!best.includes(i)) away.push([o, Math.min(...best.map(j => dist(i, j)))]); });
+  return { main: best.map(i => chars[i]), away };
+}
+
+export const FIT_NOTE = '人太散，這個景別裝不下，建議用 ws 或分鏡';
+const aspectRatio = aspect => {
+  const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(String(aspect || '16:9'));
+  return m && Number(m[1]) > 0 && Number(m[2]) > 0 ? Number(m[1]) / Number(m[2]) : 16 / 9;
+};
+export function viewDir(key) {
+  const dx = key.p[0] - key.look[0], dz = key.p[2] - key.look[2];
+  const n = Math.hypot(dx, dz);
+  return { look: key.look, u: n > 0.05 ? [dx / n, dz / n] : null };
+}
+export function fitDist(group, T, mm, aspect, t, scale, u) {
+  const tn = Math.tan(Math.atan(Math.tan(rad(vfov(mm) / 2)) * aspectRatio(aspect)));
+  const m = 0.3 * (scale || 1);
+  let need = 0;
+  for (const o of group) {
+    const p = sampleObj(o, t || 0).p;
+    const vx = p[0] - T[0], vz = p[2] - T[2];
+    if (!u) { const r = Math.hypot(vx, vz); need = Math.max(need, r + (r + m) / tn); }
+    else need = Math.max(need, vx * u[0] + vz * u[1] + (Math.abs(vx * u[1] - vz * u[0]) + m) / tn);
+  }
+  return need;
+}
+export function frameFit(cam, T, group, aspect, scale, u) {
+  if (group.length < 2) return { dMin: 0, note: '' };
+  const f0 = framing(cam, T, scale);
+  const need = fitDist(group, T, f0.mm, aspect, 0, scale, u);
+  if (need <= f0.d) return { dMin: 0, note: '' };
+  return { dMin: Math.min(need, 2 * f0.d), note: need > 2 * f0.d ? FIT_NOTE : '' };
+}
+
 export function subjectTarget(scene, t, size, opts) {
   const tt = t || 0;
   const aim = AIM[size] || 0.8;
-  const pick = scene.objs.filter(o => o.kind === 'char');
+  let pick = scene.objs.filter(o => o.kind === 'char');
+  if (opts && opts.frameGroup && pick.length > 1) pick = mainGroup(pick, tt).main;
   const list = pick.length ? pick : scene.objs.filter(o => o.kind === 'prop');
   if (!list.length) return [0, 1.2, 0];
   const acc = [0, 0, 0];
@@ -472,7 +543,7 @@ export function subjectTarget(scene, t, size, opts) {
   list.forEach(o => {
     const sm = sampleObj(o, tt), p = sm.p;
     if (poseAim && o.kind === 'char' && o.pose) {
-      const q = poseAimPt(o, sm, aim);
+      const q = poseAimPt(o, sm, aim, tt);
       for (let i = 0; i < 3; i++) acc[i] += q[i];
       return;
     }
@@ -717,6 +788,7 @@ export const sceneBytes = s => new TextEncoder().encode(JSON.stringify(s)).lengt
 
 export const CLEAR_STEP = 1 / 12;
 export const CLEAR_TOL = 0.02;
+export const OCCL_MIN = 2;
 const CLEAR_PASS = ['floor', 'ramp'];
 const CLEAR_SET = ['wall', 'box', 'cyl'];
 const CLEAR_KIND = { wall: '牆', box: '方塊', cyl: '圓柱', prop: '道具', char: '角色' };
@@ -743,9 +815,9 @@ function hull2(pts) {
   return lo.slice(0, -1).concat(hi.slice(0, -1));
 }
 const partBox = q => [q.size[0] / 2, q.size[1] / 2, q.size[2] / 2, q.at.slice(), (q.rot || [0, 0, 0]).some(v => v) ? q.rot.slice() : null];
-function clearBoxes(o) {
+function clearBoxes(o, t) {
   const [w, h, d] = o.size;
-  if (o.kind === 'char' && o.pose) return posedParts(h, o.pose, o.hip, o.rest).map(partBox);
+  if (o.kind === 'char' && o.pose) return posedAt(o, t || 0).map(partBox);
   if (o.kind === 'prop' && o.parts) return o.parts.map(partBox);
   if (o.kind === 'char') {
     const f = figureParts(h);
@@ -764,7 +836,7 @@ function prism(box, pose) {
     });
     const xs = poly.map(q => q[0]), zs = poly.map(q => q[1]);
     return { poly, y: [p[1] + (cy - hh) * s[1], p[1] + (cy + hh) * s[1]],
-             bb: [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)] };
+             bb: [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)], box, pose, rot: false };
   }
   const R = eulerM(pose.r);
   const L = lr ? eulerM(lr) : null;
@@ -777,7 +849,39 @@ function prism(box, pose) {
   }
   const poly = hull2(xz);
   const xs = poly.map(q => q[0]), zs = poly.map(q => q[1]);
-  return { poly, y: [Math.min(...ys), Math.max(...ys)], bb: [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)] };
+  return { poly, y: [Math.min(...ys), Math.max(...ys)], bb: [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)], box, pose, rot: true };
+}
+function obb3(pr) {
+  if (!pr.obb) {
+    const [hw, hh, hd, c, lr] = pr.box, { s, p, r } = pr.pose;
+    const R = eulerM(r);
+    let M = R;
+    if (lr) { const L = eulerM(lr); M = [0, 1, 2].map(i => [0, 1, 2].map(j => R[i][0] * L[0][j] + R[i][1] * L[1][j] + R[i][2] * L[2][j])); }
+    const v = [0, 1, 2].map(i => c[i] * s[i]);
+    const C = [0, 1, 2].map(i => R[i][0] * v[0] + R[i][1] * v[1] + R[i][2] * v[2] + p[i]);
+    pr.obb = [C, [0, 1, 2].map(j => [M[0][j], M[1][j], M[2][j]]), [hw * s[0], hh * s[1], hd * s[2]]];
+  }
+  return pr.obb;
+}
+function sat3([ca, aa, ha], [cb, ab, hb]) {
+  const d = [0, 1, 2].map(i => cb[i] - ca[i]);
+  const axes = aa.concat(ab);
+  for (const x of aa) for (const y of ab) axes.push([x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]);
+  let best = Infinity;
+  for (let L of axes) {
+    const n = Math.sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+    if (n < 1e-9) continue;
+    L = [L[0] / n, L[1] / n, L[2] / n];
+    let ra = 0, rb = 0;
+    for (let i = 0; i < 3; i++) {
+      ra += ha[i] * Math.abs(aa[i][0] * L[0] + aa[i][1] * L[1] + aa[i][2] * L[2]);
+      rb += hb[i] * Math.abs(ab[i][0] * L[0] + ab[i][1] * L[1] + ab[i][2] * L[2]);
+    }
+    const ov = ra + rb - Math.abs(d[0] * L[0] + d[1] * L[1] + d[2] * L[2]);
+    if (ov <= 0) return 0;
+    best = Math.min(best, ov);
+  }
+  return best === Infinity ? 0 : best;
 }
 function sat2(a, b) {
   let depth = Infinity;
@@ -799,17 +903,74 @@ function sat2(a, b) {
 }
 const clearUnion = P => [Math.min(...P.map(q => q.bb[0])), Math.max(...P.map(q => q.bb[1])),
                          Math.min(...P.map(q => q.bb[2])), Math.max(...P.map(q => q.bb[3]))];
-const clearShape = (o, pose) => { const P = clearBoxes(o).map(b => prism(b, pose)); return [P, clearUnion(P)]; };
-function clearDepth([A, ua], [B, ub]) {
+const clearShape = (o, pose, t) => { const P = clearBoxes(o, t).map(b => prism(b, pose)); return [P, clearUnion(P)]; };
+function clearDepth([A, ua], [B, ub], obb) {
   if (ua[1] <= ub[0] || ub[1] <= ua[0] || ua[3] <= ub[2] || ub[3] <= ua[2]) return 0;
   let best = 0;
   for (const a of A) for (const b of B) {
     if (a.bb[1] <= b.bb[0] || b.bb[1] <= a.bb[0] || a.bb[3] <= b.bb[2] || b.bb[3] <= a.bb[2]) continue;
     const dy = Math.min(a.y[1], b.y[1]) - Math.max(a.y[0], b.y[0]);
     if (dy <= 0) continue;
-    best = Math.max(best, Math.min(dy, sat2(a.poly, b.poly)));
+    best = Math.max(best, obb && (a.rot || b.rot) ? sat3(obb3(a), obb3(b)) : Math.min(dy, sat2(a.poly, b.poly)));
   }
   return best;
+}
+function clip3(a, d, pr) {
+  const [y0, y1] = pr.y;
+  let t0, t1;
+  if (Math.abs(d[1]) < 1e-12) {
+    if (!(y0 < a[1] && a[1] < y1)) return null;
+    t0 = 0; t1 = 1;
+  } else {
+    const u = (y0 - a[1]) / d[1], v = (y1 - a[1]) / d[1];
+    t0 = Math.max(0, Math.min(u, v)); t1 = Math.min(1, Math.max(u, v));
+  }
+  const poly = pr.poly, n = poly.length;
+  if (n < 3) return null;
+  let area = 0;
+  for (let i = 0; i < n; i++) area += poly[i][0] * poly[(i + 1) % n][1] - poly[(i + 1) % n][0] * poly[i][1];
+  const sg = area > 0 ? 1 : -1;
+  let inside = y0 < a[1] && a[1] < y1;
+  for (let i = 0; i < n; i++) {
+    const [x1, z1] = poly[i], [x2, z2] = poly[(i + 1) % n];
+    const ex = x2 - x1, ez = z2 - z1;
+    const f0 = sg * (ex * (a[2] - z1) - ez * (a[0] - x1)), f1 = sg * (ex * d[2] - ez * d[0]);
+    if (f0 <= 0) inside = false;
+    if (Math.abs(f1) < 1e-12) { if (f0 < 0) return null; }
+    else if (f1 > 0) t0 = Math.max(t0, -f0 / f1);
+    else t1 = Math.min(t1, -f0 / f1);
+  }
+  if (inside || t1 <= t0) return null;
+  return [t0, t1];
+}
+function segBB(a, d, bb) {
+  let t0 = 0, t1 = 1;
+  for (const [p0, dd, lo, hi] of [[a[0], d[0], bb[0], bb[1]], [a[2], d[2], bb[2], bb[3]]]) {
+    if (Math.abs(dd) < 1e-12) { if (p0 < lo || p0 > hi) return false; continue; }
+    let u = (lo - p0) / dd, v = (hi - p0) / dd;
+    if (u > v) [u, v] = [v, u];
+    t0 = Math.max(t0, u); t1 = Math.min(t1, v);
+    if (t1 < t0) return false;
+  }
+  return true;
+}
+function occluder(c, q, me, objs, cur) {
+  const a = c.p, d = [q[0] - a[0], q[1] - a[1], q[2] - a[2]];
+  const ln = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+  const ylo = Math.min(a[1], q[1]), yhi = Math.max(a[1], q[1]);
+  const x0 = Math.min(a[0], q[0]), x1 = Math.max(a[0], q[0]), z0 = Math.min(a[2], q[2]), z1 = Math.max(a[2], q[2]);
+  let best = Infinity, who = null;
+  for (const o of objs) {
+    if (o.id === me) continue;
+    const [P, u] = cur[o.id];
+    if (u[1] < x0 || x1 < u[0] || u[3] < z0 || z1 < u[2] || !segBB(a, d, u)) continue;
+    for (const pr of P) {
+      if (pr.y[1] < ylo || pr.y[0] > yhi || !segBB(a, d, pr.bb)) continue;
+      const seg = clip3(a, d, pr);
+      if (seg && (seg[1] - seg[0]) * ln > CLEAR_TOL && seg[0] < best) { best = seg[0]; who = o.id; }
+    }
+  }
+  return who;
 }
 export function projectPt(c, q, aspect) {
   const f = unit3(sub3(c.look, c.p));
@@ -836,6 +997,8 @@ export function clearMessage(it) {
   const a = jr(it.from * 10) / 10, b = jr(it.to * 10) / 10;
   const span = b > a ? `${a.toFixed(1)}–${b.toFixed(1)} 秒` : `${a.toFixed(1)} 秒`;
   if (it.kind === 'off_frame') return `「${it.a_name}」在 ${span} 不在畫面裡`;
+  if (it.kind === 'ui_zone') return `「${it.a_name}」在 ${span} 臉落在${it.b_name}，直式平台會蓋住`;
+  if (it.kind === 'occluded') return `「${it.a_name}」在 ${span} 被「${it.b_name}」擋住臉`;
   return `「${it.a_name}」和「${it.b_name}」在 ${span} 重疊（最深 ${it.depth_cm} 公分）`;
 }
 export const FREE_STEP = 0.3, FREE_RINGS = 15;
@@ -845,7 +1008,7 @@ export function freeSpot(scene, o, start) {
   const shapes = [];
   for (const x of others) {
     const ts = [0].concat((x.keys || []).map(k => k.t));
-    for (const t of ts) shapes.push(clearShape(x, sampleObj(x, t)));
+    for (const t of ts) shapes.push(clearShape(x, sampleObj(x, t), t));
   }
   const fits = (px, pz) => {
     const me = clearShape(o, { p: [px, start[1], pz], r: o.base.r, s: o.base.s });
@@ -864,15 +1027,25 @@ export function freeSpot(scene, o, start) {
   return start.slice();
 }
 
-export function clearance(scene) {
+export const SAFE_ZONES = [['bottom', '底部字幕區', -1, 1, -1, -0.6], ['right', '右側按鈕欄', 0.72, 1, -0.6, 0.4]];
+export function zoneOf(xy) {
+  const z = SAFE_ZONES.find(([, , x0, x1, y0, y1]) => xy[0] >= x0 && xy[0] <= x1 && xy[1] >= y0 && xy[1] <= y1);
+  return z ? z[0] : null;
+}
+export function clearance(scene, opts) {
+  const occl = !!(opts && opts.occlusion === true);
+  const safe = !!(opts && opts.safe === true) && (scene.aspect || '16:9') === '9:16';
+  const obb = !!(opts && opts.obb === true);
+  const runs = new Map();
   const objs = (scene.objs || []).filter(o => !CLEAR_PASS.includes(o.kind));
   const pairs = [];
   objs.forEach((a, i) => objs.slice(i + 1).forEach(b => {
     if (CLEAR_SET.includes(a.kind) && CLEAR_SET.includes(b.kind)) return;
     for (const [x, y] of [[a, b], [b, a]]) if (x.kind === 'char' && x.sit_on === y.id && !y.parts) return;
+    for (const [x, y] of [[a, b], [b, a]]) if (y.hold && y.hold.id === x.id) return;
     pairs.push(clearRank(b) < clearRank(a) ? [b, a] : [a, b]);
   }));
-  const moving = new Set(objs.filter(o => o.keys && o.keys.length).map(o => o.id));
+  const moving = new Set(objs.filter(o => (o.keys && o.keys.length) || o.pose_keys).map(o => o.id));
   const cam = scene.cam && scene.cam.base ? scene.cam : null;
   const aspect = scene.aspect || '16:9';
   const dur = Number(scene.dur || 5);
@@ -880,18 +1053,22 @@ export function clearance(scene) {
   const ts = [];
   for (let i = 0; i <= n; i++) ts.push(Math.round(Math.min(dur, i * CLEAR_STEP) * 1e4) / 1e4);
   const stat = {}, open = new Map(), issues = [];
-  const close = (key, tEnd) => { const it = open.get(key); open.delete(key); it.to = tEnd; issues.push(it); };
+  const close = (key, tEnd) => {
+    const it = open.get(key); open.delete(key); it.to = tEnd;
+    if (it.kind !== 'occluded' || (runs.get(key) || 0) >= OCCL_MIN) issues.push(it);
+    runs.delete(key);
+  };
   let prev = 0;
   for (const t of ts) {
     const cur = {};
     for (const o of objs) {
-      if (moving.has(o.id)) cur[o.id] = clearShape(o, sampleObj(o, t));
+      if (moving.has(o.id)) cur[o.id] = clearShape(o, sampleObj(o, t), t);
       else cur[o.id] = stat[o.id] || (stat[o.id] = clearShape(o, sampleObj(o, 0)));
     }
     const hit = new Map();
     for (const [a, b] of pairs) {
       if (!moving.has(a.id) && !moving.has(b.id) && t > 0) continue;
-      const d = clearDepth(cur[a.id], cur[b.id]);
+      const d = clearDepth(cur[a.id], cur[b.id], obb);
       if (d > CLEAR_TOL) hit.set(`overlap|${a.id}|${b.id}`, d);
     }
     if (cam) {
@@ -902,12 +1079,20 @@ export function clearance(scene) {
         const h = o.size[1] * s.s[1];
         let pts;
         if (o.pose) {
-          const ps = posedParts(o.size[1], o.pose, o.hip, o.rest), R = eulerM(s.r);
+          const ps = posedAt(o, t), R = eulerM(s.r);
           pts = ['pelvis', 'head'].map(nm => { const a = ps.find(q => q.name === nm).at;
             return [0, 1, 2].map(i => R[i][0] * (a[0] * s.s[0]) + R[i][1] * (a[1] * s.s[1]) + R[i][2] * (a[2] * s.s[2]) + s.p[i]); });
         } else pts = [[s.p[0], s.p[1] + h * 0.24, s.p[2]], [s.p[0], s.p[1] + h * 0.93, s.p[2]]];
-        const inside = pts.some(q => { const xy = projectPt(c, q, aspect); return xy && Math.abs(xy[0]) <= 1 && Math.abs(xy[1]) <= 1; });
-        if (!inside) hit.set(`off_frame|${o.id}|`, 0);
+        const xys = pts.map(q => projectPt(c, q, aspect));
+        const ins = xys.map(xy => !!(xy && Math.abs(xy[0]) <= 1 && Math.abs(xy[1]) <= 1));
+        if (safe && ins[1]) { const z = zoneOf(xys[1]); if (z) hit.set(`ui_zone|${o.id}|${z}`, 0); }
+        if (!ins.some(v => v)) hit.set(`off_frame|${o.id}|`, 0);
+        else if (occl) {
+          if (ins[1]) {
+            const who = occluder(c, pts[1], o.id, objs, cur);
+            if (who !== null) hit.set(`occluded|${o.id}|${who}`, 0);
+          }
+        }
       }
     }
     for (const key of [...open.keys()]) {
@@ -915,6 +1100,7 @@ export function clearance(scene) {
       if (!hit.has(key) && !(k === 'overlap' && !moving.has(a) && !moving.has(b))) close(key, prev);
     }
     for (const [key, d] of hit) {
+      if (key.startsWith('occluded|')) runs.set(key, (runs.get(key) || 0) + 1);
       if (open.has(key)) { const it = open.get(key); it.depth_cm = Math.max(it.depth_cm, jr(d * 100)); }
       else { const [k, a, b] = key.split('|'); open.set(key, { kind: k, a, b, from: t, to: t, depth_cm: jr(d * 100) }); }
     }
@@ -924,8 +1110,8 @@ export function clearance(scene) {
   const byId = Object.fromEntries(objs.map(o => [o.id, o]));
   for (const it of issues) {
     it.a_name = clearLabel(byId[it.a]);
-    it.b_name = it.b ? clearLabel(byId[it.b]) : '';
-    if (it.kind === 'off_frame') delete it.depth_cm;
+    it.b_name = it.kind === 'ui_zone' ? SAFE_ZONES.find(z => z[0] === it.b)[1] : it.b ? clearLabel(byId[it.b]) : '';
+    if (it.kind === 'off_frame' || it.kind === 'occluded' || it.kind === 'ui_zone') delete it.depth_cm;
     it.text = clearMessage(it);
   }
   const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
@@ -972,8 +1158,153 @@ export function restArms(H, hipY, rest) {
   const a = Math.acos(c) * (180.0 / Math.PI);
   return [a, 90 - a];
 }
-export function posedParts(height, pose, hip, rest) {
-  const H = Math.max(0.3, Number(height) || 1.72);
+export const POSE_TRANS = 0.5;
+const keyParts = (o, k) => posedParts(o.size[1], k.pose, k.hip, k.rest);
+export function posedAt(o, t, objs) {
+  const ps = posedBase(o, t);
+  return o.look && objs ? lookAt(o, t, ps, objs) : ps;
+}
+export const LOOK_YAW = 70, LOOK_PITCH = 40;
+export function lookPoint(tg, t) {
+  const [p, R, sc] = poseRoot(tg, t);
+  let a = tg.kind === 'char' && tg.pose ? posedBase(tg, t).find(q => q.name === 'head').at.slice()
+    : [0, tg.size[1] * (tg.kind === 'char' ? 0.93 : 0.5), 0];
+  a = a.map((v, i) => v * sc[i]);
+  return [0, 1, 2].map(i => p[i] + R[i][0] * a[0] + R[i][1] * a[1] + R[i][2] * a[2]);
+}
+const deg = r => r * 180 / Math.PI;
+const clampL = (v, m) => Math.max(-m, Math.min(m, v));
+const r4 = v => Math.round(v * 1e4) / 1e4 + 0;
+function peul3(R) {
+  const ry = Math.asin(Math.max(-1, Math.min(1, R[0][2])));
+  let rx, rz;
+  if (Math.abs(R[0][2]) < 0.9999999) { rx = Math.atan2(-R[1][2], R[2][2]); rz = Math.atan2(-R[0][1], R[0][0]); }
+  else { rx = Math.atan2(R[2][1], R[1][1]); rz = 0; }
+  return [rx, ry, rz].map(v => r4(deg(v)));
+}
+function lookAt(o, t, ps, objs) {
+  const tg = objs.find(x => x.id === o.look && x !== o), hd = ps.find(q => q.name === 'head');
+  if (!tg || !hd) return ps;
+  const Rh = eulerM(hd.rot);
+  if (Rh[1][1] < 0.5) return ps;
+  const T = lookPoint(tg, t), [p, R, sc] = poseRoot(o, t);
+  const d = [0, 1, 2].map(i => T[i] - p[i]);
+  const loc = [0, 1, 2].map(c => (R[0][c] * d[0] + R[1][c] * d[1] + R[2][c] * d[2]) / (sc[c] || 1));
+  const h = hd.size[1];
+  const neck = [0, 1, 2].map(i => hd.at[i] - Rh[i][1] * h / 2);
+  const v = [0, 1, 2].map(i => loc[i] - hd.at[i]);
+  const yaw = clampL(deg(Math.atan2(v[0], v[2])), LOOK_YAW);
+  const pitch = clampL(deg(Math.atan2(v[1], Math.hypot(v[0], v[2]))), LOOK_PITCH);
+  const p0 = deg(Math.asin(Math.max(-1, Math.min(1, Rh[1][2]))));
+  const L = pmul(eulerM([0, yaw, 0]), eulerM([-(pitch - p0), 0, 0]));
+  const rel = papp(L, [0, 1, 2].map(i => hd.at[i] - neck[i]));
+  return ps.map(q => q.name === 'head' ? Object.assign({}, q, { at: r5([0, 1, 2].map(i => neck[i] + rel[i])), rot: peul3(pmul(L, Rh)) }) : q);
+}
+function posedBase(o, t) {
+  const ks = o.pose_keys;
+  if (!ks || !ks.length) return posedParts(o.size[1], o.pose || 'stand', o.hip, o.rest);
+  let i = 0;
+  while (i < ks.length - 1 && ks[i + 1].t <= t) i++;
+  const lk = lockedAt(o, ks, i, t);
+  if (lk) return lk;
+  if (i >= ks.length - 1) return keyParts(o, ks[ks.length - 1]);
+  const tb = ks[i + 1].t, ta = Math.max(ks[i].t, tb - POSE_TRANS);
+  if (t <= ta) return keyParts(o, ks[i]);
+  let u = (t - ta) / (tb - ta);
+  u = u * u * (3 - 2 * u);
+  const H = Math.max(0.3, Number(o.size[1]) || 1.72), ka = ks[i], kb = ks[i + 1];
+  const [Aa, ha, ba] = posePlan(H, ka.pose, ka.hip, ka.rest), [Ab, hb, bb] = posePlan(H, kb.pose, kb.hip, kb.rest);
+  const lerpU = (a, b) => a + (b - a) * u;
+  const A = {};
+  for (const j of [...new Set(Object.keys(Aa).concat(Object.keys(Ab)))].sort()) A[j] = lerpU(Aa[j] || 0, Ab[j] || 0);
+  const oa = poseOffsets(ka.pose, poseRaw(H, Aa, ha, ba)), ob = poseOffsets(kb.pose, poseRaw(H, Ab, hb, bb));
+  return posePlace(poseRaw(H, A, lerpU(ha, hb), lerpU(ba, bb)), lerpU(oa[0], ob[0]), lerpU(oa[1], ob[1]));
+}
+const POSE_PLANT = ['stand', 'point'];
+const pss = u => u * u * (3 - 2 * u);
+const poseTa = (ks, j) => Math.max(ks[j - 1].t, ks[j].t - POSE_TRANS);
+function poseKeyPlan(H, k) {
+  const [A, h, b] = posePlan(H, k.pose, k.hip, k.rest);
+  return [A, h, b, poseOffsets(k.pose, poseRaw(H, A, h, b))];
+}
+function poseState(ks, i, t, H) {
+  if (i < ks.length - 1) {
+    const tb = ks[i + 1].t, ta = poseTa(ks, i + 1);
+    if (t > ta) {
+      const [Aa, ha, ba, oa] = poseKeyPlan(H, ks[i]), [Ab, hb, bb, ob] = poseKeyPlan(H, ks[i + 1]);
+      const u = pss((t - ta) / (tb - ta)), lerpU = (a, b) => a + (b - a) * u;
+      const A = {};
+      for (const j of [...new Set(Object.keys(Aa).concat(Object.keys(Ab)))].sort()) A[j] = lerpU(Aa[j] || 0, Ab[j] || 0);
+      return [A, lerpU(ha, hb), lerpU(ba, bb), lerpU(oa[0], ob[0]), lerpU(oa[1], ob[1])];
+    }
+  }
+  const [A, h, b, off] = poseKeyPlan(H, ks[i]);
+  return [A, h, b, off[0], off[1]];
+}
+function poseRoot(o, t) {
+  const s = sampleObj(o, t);
+  return [s.p, eulerM(s.r), s.s];
+}
+function feetWorld(o, k, t) {
+  const [p, R, sc] = poseRoot(o, t), out = {};
+  for (const q of keyParts(o, k)) {
+    if (!q.name.endsWith('_shin')) continue;
+    const d = papp(prx(-q.rot[0]), [0, -q.size[1] / 2, 0]);
+    const w = papp(R, [0, 1, 2].map(n => (q.at[n] + d[n]) * sc[n]));
+    out[q.name[0]] = [0, 1, 2].map(n => w[n] + p[n]);
+  }
+  return out;
+}
+function lockTarget(o, ks, i, t) {
+  const n = ks.length;
+  let j;
+  if (i + 1 < n && ks[i + 1].lock && ks[i + 1].pose === 'sit' && t > poseTa(ks, i + 1)) j = i + 1;
+  else if (ks[i].lock && ks[i].pose === 'sit' && i > 0) j = i;
+  else return null;
+  const tj = ks[j].t;
+  const fSit = feetWorld(o, ks[j], tj);
+  const plantIn = POSE_PLANT.includes(ks[j - 1].pose), plantOut = j + 1 < n && POSE_PLANT.includes(ks[j + 1].pose);
+  const fIn = plantIn ? feetWorld(o, ks[j - 1], poseTa(ks, j)) : fSit;
+  const fOut = j + 1 >= n ? null : plantOut ? feetWorld(o, ks[j + 1], ks[j + 1].t) : feetWorld(o, ks[j], poseTa(ks, j + 1));
+  const mix = (a, b, u, y) => Object.fromEntries(['l', 'r'].map(s => [s, [a[s][0] + (b[s][0] - a[s][0]) * u, y[s], a[s][2] + (b[s][2] - a[s][2]) * u]]));
+  const rise = (a, b, u) => Object.fromEntries(['l', 'r'].map(s => [s, a[s][1] + (b[s][1] - a[s][1]) * u]));
+  if (t <= tj) {
+    if (!plantIn) return null;
+    const ta = poseTa(ks, j);
+    return mix(fIn, fIn, 0, rise(fIn, fSit, pss((t - ta) / (tj - ta))));
+  }
+  if (j + 1 < n && t > poseTa(ks, j + 1)) {
+    if (!plantOut) return null;
+    const ta = poseTa(ks, j + 1);
+    return mix(fOut, fOut, 0, rise(fSit, fOut, pss((t - ta) / (ks[j + 1].t - ta))));
+  }
+  if (!fOut) return mix(fIn, fIn, 0, rise(fSit, fSit, 0));
+  const taOut = poseTa(ks, j + 1);
+  const u = taOut > tj ? pss(Math.min(1, (t - tj) / (taOut - tj))) : 1;
+  return mix(fIn, fOut, u, rise(fSit, fSit, 0));
+}
+export function legIk(L1, L2, vy, vz) {
+  const d = Math.min(L1 + L2, Math.max(Math.abs(L1 - L2) + 1e-9, Math.hypot(vy, vz)));
+  const phi = Math.atan2(vz, -vy);
+  const al = Math.acos(Math.max(-1, Math.min(1, (L1 * L1 + d * d - L2 * L2) / (2 * L1 * d))));
+  const be = Math.acos(Math.max(-1, Math.min(1, (L1 * L1 + L2 * L2 - d * d) / (2 * L1 * L2))));
+  return [(phi + al) * 180 / Math.PI, -(180 - be * 180 / Math.PI)];
+}
+function lockedAt(o, ks, i, t) {
+  const F = lockTarget(o, ks, i, t);
+  if (!F) return null;
+  const H = Math.max(0.3, Number(o.size[1]) || 1.72);
+  const [A0, hipY, baseY, dy, dz] = poseState(ks, i, t, H);
+  const [p, R, sc] = poseRoot(o, t), A = Object.assign({}, A0);
+  const L1 = PSEG.thigh[1] * H, L2 = PSEG.shin[1] * H;
+  for (const side of ['l', 'r']) {
+    const w = [0, 1, 2].map(n => F[side][n] - p[n]);
+    const loc = [0, 1, 2].map(n => (R[0][n] * w[0] + R[1][n] * w[1] + R[2][n] * w[2]) / sc[n]);
+    [A[side + '_thigh'], A[side + '_shin']] = legIk(L1, L2, loc[1] - dy - hipY, loc[2] - dz);
+  }
+  return posePlace(poseRaw(H, A, hipY, baseY), dy, dz);
+}
+function posePlan(H, pose, hip, rest) {
   let A = PANG[pose] || {};
   const leg = PSEG.thigh[1] + PSEG.shin[1];
   const hipY = pose === 'sit' ? (hip == null ? defaultHip(H) : Number(hip)) : leg * H;
@@ -981,8 +1312,25 @@ export function posedParts(height, pose, hip, rest) {
     const arms = restArms(H, hipY, Number(rest));
     if (arms) A = Object.assign({}, A, { l_uarm: arms[0], r_uarm: arms[0], l_farm: arms[1], r_farm: arms[1] });
   }
+  return [A, hipY, pose === 'lie' ? PSEG.chest[2] / 2 * H : 0];
+}
+function poseOffsets(pose, out) {
+  const [lo, hi] = poseBounds(out);
+  return [pose !== 'sit' ? -lo[1] : 0, pose === 'lie' ? -(lo[2] + hi[2]) / 2 : 0];
+}
+function posePlace(out, dy, dz) {
+  for (const q of out) q.at = r5([q.at[0], q.at[1] + dy, q.at[2] + dz]);
+  return out;
+}
+export function posedParts(height, pose, hip, rest) {
+  const H = Math.max(0.3, Number(height) || 1.72);
+  const [A, hipY, baseY] = posePlan(H, pose, hip, rest);
+  const out = poseRaw(H, A, hipY, baseY);
+  return posePlace(out, ...poseOffsets(pose, out));
+}
+function poseRaw(H, A, hipY, baseY) {
   const root = prx(A.root || 0);
-  const base = [0, pose === 'lie' ? PSEG.chest[2] / 2 * H : 0, 0];
+  const base = [0, baseY, 0];
   const atRoot = v => { const w = papp(root, v); return [w[0] + base[0], w[1] + base[1], w[2] + base[2]]; };
   const out = [];
   const seg = (name, kind, top, R) => {
@@ -993,7 +1341,7 @@ export function posedParts(height, pose, hip, rest) {
     const end = papp(R, [0, -h, 0]);
     return [0, 1, 2].map(i => top[i] + end[i]);
   };
-  const hip0 = [0, pose !== 'lie' ? hipY : leg * H, 0];
+  const hip0 = [0, hipY, 0];
   const Rt = prx(-(A.torso || 0));
   const pelH = PSEG.pelvis[1] * H, chH = PSEG.chest[1] * H, g = PGAP * H;
   const up = d => papp(Rt, [0, d, 0]);
@@ -1014,11 +1362,40 @@ export function posedParts(height, pose, hip, rest) {
     const elbow = seg(side + '_uarm', 'uarm', sh, R2);
     seg(side + '_farm', 'farm', elbow, pmul(R2, prx(A[side + '_farm'] || 0)));
   }
-  const [lo, hi] = poseBounds(out);
-  const dy = pose !== 'sit' ? -lo[1] : 0;
-  const dz = pose === 'lie' ? -(lo[2] + hi[2]) / 2 : 0;
-  for (const q of out) q.at = r5([q.at[0], q.at[1] + dy, q.at[2] + dz]);
   return out;
+}
+
+export const HOLD_RATE = 6;
+export function handLocal(c, hand, t) {
+  const f = posedAt(c, t || 0).find(q => q.name === (hand === 'l' ? 'l' : 'r') + '_farm');
+  const a = rad(f.rot[0]), h = f.size[1] / 2;
+  return [f.at[0], f.at[1] - h * Math.cos(a), f.at[2] - h * Math.sin(a)];
+}
+export function bakeHolds(scene) {
+  const objs = scene.objs || [];
+  const dur = Number(scene.dur || 5);
+  for (const o of objs) {
+    const c = o.hold && objs.find(q => q.id === o.hold.id);
+    if (!c || c.kind !== 'char' || o.kind !== 'prop') continue;
+    const half = o.size[1] * o.base.s[1] / 2, sc = o.base.s.slice();
+    const at = t => {
+      const s = sampleObj(c, t), R = eulerM(s.r), loc = handLocal(c, o.hold.hand, t);
+      const w = [0, 1, 2].map(i => R[i][0] * (loc[0] * s.s[0]) + R[i][1] * (loc[1] * s.s[1]) + R[i][2] * (loc[2] * s.s[2]) + s.p[i]);
+      return [r5([w[0], w[1] - half, w[2]]), [0, Math.round(s.r[1] * 1e4) / 1e4 + 0, 0]];
+    };
+    const [p, r] = at(0);
+    o.base = { p, r, s: sc };
+    o.keys = [];
+    if ((c.keys && c.keys.length) || c.pose_keys) {
+      const end = Math.min(dur, Math.max(...(c.keys || []).concat(c.pose_keys || []).map(k => Number(k.t))));
+      const n = Math.max(1, Math.min(MAX_KEYS - 1, Math.floor(end * HOLD_RATE + 0.5)));
+      for (let i = 0; i <= n; i++) {
+        const t = r3(end * i / n), [kp, kr] = at(t);
+        o.keys.push({ t, p: kp, r: kr, s: sc.slice(), e: 'lin' });
+      }
+    }
+  }
+  return scene;
 }
 
 export const SEAT_CM = { chair: 45, sofa: 42, bed: 50, box: 30 };
@@ -1061,4 +1438,363 @@ export function sitOn(o, pose, t) {
   if (pose === 'sit') out.hip = r3(surf + PSEG.thigh[2] / 2 * Math.max(0.3, o.size[1]));
   else p[1] = r3(pose === 'lie' ? surf : topOf(t));
   return out;
+}
+
+export const FIX_KINDS = ['occluded', 'ui_zone'];
+export const FIX_SIZES = ['ecu', 'cu', 'mcu', 'ms', 'ws', 'ews'];
+export const FIX_STEPS_CM = [10, 20, 30, 50];
+const FIX_SIZE_NAMES = { ecu: '大特寫', cu: '特寫', mcu: '近景', ms: '中景', ws: '全景', ews: '大全景' };
+export function fixCandidates(scene, it, plan) {
+  const p = plan && typeof plan === 'object' ? plan : {};
+  const out = [];
+  const rig = 'rig' in p;
+  const move = p.move || 'static';
+  if (!rig && move !== 'static' && p.speed !== 'slow') out.push({ kind: 'cam', text: '運鏡放慢', plan: { speed: 'slow' } });
+  if (!rig && it.kind === 'occluded' && (p.angle || 'eye') === 'eye') out.push({ kind: 'cam', text: '改成高角度，從上面越過前面的人', plan: { angle: 'high' } });
+  const size = p.size || 'ms';
+  const si = FIX_SIZES.indexOf(size);
+  if (si >= 0 && si < FIX_SIZES.length - 1) { const w = FIX_SIZES[si + 1]; out.push({ kind: 'cam', text: '景別放寬成' + FIX_SIZE_NAMES[w], plan: { size: w } }); }
+  const byId = new Map((scene.objs || []).map(o => [o.id, o]));
+  const who = [[it.a, it.a_name]].concat(it.kind === 'occluded' ? [[it.b, it.b_name]] : []);
+  for (const [id, name] of who) {
+    const o = byId.get(id);
+    if (!o || !['char', 'prop'].includes(o.kind) || o.sit_on) continue;
+    for (const cm of FIX_STEPS_CM) {
+      for (const d of [[cm / 100, 0], [-cm / 100, 0], [0, cm / 100], [0, -cm / 100]]) {
+        out.push({ kind: 'move', id, d, text: `把「${name}」挪開 ${cm} 公分` });
+      }
+    }
+  }
+  return out;
+}
+export function applyFix(scene, fix, regen, plan) {
+  const s = JSON.parse(JSON.stringify(scene));
+  if (fix.kind === 'cam') return regen(s, Object.assign({}, plan || {}, fix.plan));
+  const [dx, dz] = fix.d;
+  (s.objs || []).forEach(o => {
+    if (o.id !== fix.id) return;
+    [o.base].concat((o.keys || []).filter(k => k.p)).forEach(q => { q.p = [q.p[0] + dx, q.p[1], q.p[2] + dz]; });
+  });
+  return s;
+}
+const fixKey = i => JSON.stringify([i.kind, i.a, i.b]);
+export function fixSuggest(scene, issues, check, regen, plan, limit) {
+  const lim = limit || 40;
+  const base = new Set(check(scene).map(fixKey));
+  const out = [];
+  let tried = 0;
+  for (const it of issues) {
+    if (!FIX_KINDS.includes(it.kind)) continue;
+    for (const c of fixCandidates(scene, it, plan)) {
+      if (tried >= lim) return out;
+      tried++;
+      const got = new Set(check(applyFix(scene, c, regen, plan)).map(fixKey));
+      if (!got.has(fixKey(it)) && [...got].every(k => base.has(k))) { out.push(Object.assign({}, c, { for: it.text })); break; }
+    }
+  }
+  return out;
+}
+
+export const BOARD_COLS = 4, BOARD_LONG = 240, BOARD_GAP = 16, BOARD_LABEL_H = 34, BOARD_MIN_ARROW = 4;
+const BOARD_SKIP = ['floor', 'ramp'];
+const BOARD_SIZE_NAMES = { ecu: '大特寫', cu: '特寫', mcu: '近景', ms: '中景', ws: '全景', ews: '大全景' };
+export const SHOT_FPS = 24;
+export const SHOT_COLUMNS = ['no', 'key', 'start', 'end', 'start_f', 'end_f', 'frames', 'dur', 'size', 'angle', 'move', 'rig', 'chars', 'warnings'];
+const pyRound = x => { const f = Math.floor(x), d = x - f; return d > 0.5 ? f + 1 : d < 0.5 ? f : (f % 2 === 0 ? f : f + 1); };
+export const shotFrame = sec => pyRound(sec * SHOT_FPS);
+export function timecode(f) {
+  const n = Math.trunc(f), ff = n % SHOT_FPS, s = (n - ff) / SHOT_FPS;
+  const p2 = v => String(v).padStart(2, '0');
+  return p2(Math.floor(s / 3600)) + ':' + p2(Math.floor(s / 60) % 60) + ':' + p2(s % 60) + ':' + p2(ff);
+}
+export function headPt(o, t) {
+  const s = sampleObj(o, t);
+  if (!o.pose) return [s.p[0], s.p[1] + o.size[1] * 0.93, s.p[2]];
+  const a = posedParts(o.size[1], o.pose, o.hip, o.rest).find(q => q.name === 'head').at, M = eulerM(s.r);
+  return [0, 1, 2].map(i => M[i][0] * a[0] * s.s[0] + M[i][1] * a[1] * s.s[1] + M[i][2] * a[2] * s.s[2] + s.p[i]);
+}
+export function charsIn(scene, t) {
+  const cam = sampleCam(scene.cam, t);
+  return scene.objs.filter(o => o.kind === 'char' && o.name).filter(o => {
+    const xy = projectPt(cam, headPt(o, t), scene.aspect);
+    return xy && Math.abs(xy[0]) <= 1 && Math.abs(xy[1]) <= 1;
+  }).map(o => o.name);
+}
+const csvCell = v => { const s = String(v); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+export const SHOT_COLUMNS_ZH = { no: '鏡號', key: '鏡頭', start: '開始時間碼', end: '結束時間碼', start_f: '開始格', end_f: '結束格', frames: '格數',
+  dur: '長度（秒）', size: '景別', angle: '角度', move: '運鏡', rig: '機位類型', chars: '入鏡角色', warnings: '提醒數' };
+export function shotCsv(rows, names) {
+  const flt = v => (Number.isInteger(v) ? v + '.0' : String(v));
+  const zh = (c, v) => (names && names[c] && Object.prototype.hasOwnProperty.call(names[c], v) ? names[c][v] : v);
+  const head = names ? SHOT_COLUMNS.map(c => SHOT_COLUMNS_ZH[c]) : SHOT_COLUMNS;
+  return [head].concat(rows.map(r => SHOT_COLUMNS.map(c => (c === 'chars' ? r[c].join('、') : c === 'dur' ? flt(r[c]) : zh(c, r[c])))))
+    .map(l => l.map(csvCell).join(',')).join('\n') + '\n';
+}
+export function edlText(shotsOut, title) {
+  const lines = ['TITLE: ' + (title || 'PREVIS'), 'FCM: NON-DROP FRAME', ''];
+  shotsOut.forEach((s, i) => {
+    const a = timecode(shotFrame(s.from)), b = timecode(shotFrame(s.to));
+    lines.push(String(i + 1).padStart(3, '0') + '  ' + 'AX'.padEnd(8) + ' V     C        ' + [a, b, a, b].join(' '));
+    lines.push('* FROM CLIP NAME: ' + String(s.key).split(/\s+/).filter(Boolean).join(' '));
+    lines.push('');
+  });
+  return lines.join('\n');
+}
+export function boardPanelPx(aspect) {
+  const m = String(aspect || '16:9').split(':');
+  let r = Number(m[0]) / Number(m[1]);
+  if (!Number.isFinite(r) || m.length !== 2) r = 16 / 9;
+  return r >= 1 ? [BOARD_LONG, pyRound(BOARD_LONG / r)] : [pyRound(BOARD_LONG * r), BOARD_LONG];
+}
+const toPx = (xy, w, h) => [(xy[0] + 1) / 2 * w, (1 - xy[1]) / 2 * h];
+const fx = (v, d) => {
+  const x = Math.abs(v), full = x.toFixed(Math.min(100, d + 70));
+  let a = x.toFixed(d);
+  if (/^50*$/.test(full.slice(full.indexOf('.') + 1 + d))) {
+    const k = 10 ** d, f = Math.floor(x * k);
+    a = ((f % 2 === 0 ? f : f + 1) / k).toFixed(d);
+  }
+  return (v < 0 || Object.is(v, -0)) ? '-' + a : a;
+};
+const esc = (s, attr) => { let t = String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); return attr ? t.replace(/"/g, '&quot;') : t; };
+function boxesWorld(o, t) {
+  const s = sampleObj(o, t), R = eulerM(s.r);
+  return clearBoxes(o, t).map(([hx, hy, hz, c, rot]) => {
+    const Q = rot ? eulerM(rot) : null, box = [];
+    for (const dx of [-hx, hx]) for (const dy of [-hy, hy]) for (const dz of [-hz, hz]) {
+      const v = Q ? [0, 1, 2].map(i => Q[i][0] * dx + Q[i][1] * dy + Q[i][2] * dz) : [dx, dy, dz];
+      const loc = [0, 1, 2].map(i => (c[i] + v[i]) * s.s[i]);
+      box.push([0, 1, 2].map(i => R[i][0] * loc[0] + R[i][1] * loc[1] + R[i][2] * loc[2] + s.p[i]));
+    }
+    return box;
+  });
+}
+function boardOutline(o, cam, t, aspect, w, h) {
+  const out = [];
+  for (const box of boxesWorld(o, t)) {
+    const pts = [];
+    let ok = true;
+    for (const q of box) { const xy = projectPt(cam, q, aspect); if (!xy) { ok = false; break; } pts.push(toPx(xy, w, h)); }
+    if (!ok) continue;
+    const hull = hull2(pts);
+    if (hull.length >= 3) out.push(hull);
+  }
+  return out;
+}
+function unprojectPt(cam, xy, depth, aspect) {
+  const p = cam.p, look = cam.look;
+  const f = unit3(sub3(look, p));
+  const rl = Math.hypot(-f[2], f[0]) || 1;
+  const r = [-f[2] / rl, 0, f[0] / rl];
+  const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+  const tv = Math.tan(rad(vfov(cam.mm)) / 2);
+  const m = /^(\d+):(\d+)$/.exec(String(aspect || '16:9'));
+  const asp = m && Number(m[2]) ? Number(m[1]) / Number(m[2]) : 16 / 9;
+  const x1 = xy[0] * tv * asp, y1 = xy[1] * tv, ro = rad(cam.roll || 0);
+  const x = x1 * Math.cos(ro) - y1 * Math.sin(ro), y = x1 * Math.sin(ro) + y1 * Math.cos(ro);
+  return [0, 1, 2].map(i => p[i] + depth * (f[i] + x * r[i] + y * u[i]));
+}
+function frameQuad(ref, cam, aspect, w, h) {
+  const depth = Math.sqrt([0, 1, 2].reduce((a, i) => a + (cam.look[i] - cam.p[i]) ** 2, 0));
+  const out = [];
+  for (const c of [[-1, 1], [1, 1], [1, -1], [-1, -1]]) {
+    const xy = projectPt(ref, unprojectPt(cam, c, depth, aspect), aspect);
+    if (!xy) return null;
+    out.push(toPx(xy, w, h));
+  }
+  return out;
+}
+const bPoly = (pts, style) => '<polygon points="' + pts.map(p => fx(p[0], 1) + ',' + fx(p[1], 1)).join(' ') + '" ' + style + '/>';
+function bArrow(a, b, color, attr, width) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], n = Math.hypot(dx, dy) || 1, ux = dx / n, uy = dy / n, k = Math.min(7, n / 2);
+  const tip = [b, [b[0] - k * ux + k * 0.5 * uy, b[1] - k * uy - k * 0.5 * ux], [b[0] - k * ux - k * 0.5 * uy, b[1] - k * uy + k * 0.5 * ux]];
+  return `<g ${attr} data-x1="${fx(a[0], 2)}" data-y1="${fx(a[1], 2)}" data-x2="${fx(b[0], 2)}" data-y2="${fx(b[1], 2)}">` +
+    `<line x1="${fx(a[0], 1)}" y1="${fx(a[1], 1)}" x2="${fx(b[0], 1)}" y2="${fx(b[1], 1)}" stroke="${color}" stroke-width="${width || 1.6}"/>` +
+    bPoly(tip, `fill="${color}" stroke="none"`) + '</g>';
+}
+function boardArrows(shot, aspect, w, h) {
+  const sc = shot.scene, dur = Number(shot.to) - Number(shot.from);
+  const ref = sampleCam(sc.cam, dur / 2), parts = [];
+  const c0 = sampleCam(sc.cam, 0), c1 = sampleCam(sc.cam, dur);
+  if (JSON.stringify(c0) !== JSON.stringify(c1)) {
+    const q0 = frameQuad(ref, c0, aspect, w, h), q1 = frameQuad(ref, c1, aspect, w, h);
+    [[q0, 'start', 'fill="none" stroke="#2563eb" stroke-width="1.2" stroke-dasharray="5 3"'],
+     [q1, 'end', 'fill="none" stroke="#2563eb" stroke-width="1.6"']].forEach(([q, which, st]) => { if (q) parts.push(bPoly(q, st + ` data-cam="${which}"`)); });
+    if (q0 && q1) {
+      const m0 = [q0.reduce((a, p) => a + p[0], 0) / 4, q0.reduce((a, p) => a + p[1], 0) / 4];
+      const m1 = [q1.reduce((a, p) => a + p[0], 0) / 4, q1.reduce((a, p) => a + p[1], 0) / 4];
+      if (Math.hypot(m1[0] - m0[0], m1[1] - m0[1]) >= BOARD_MIN_ARROW) parts.push(bArrow(m0, m1, '#2563eb', 'data-cam="move"'));
+    }
+  }
+  for (const o of sc.objs) {
+    if (o.kind !== 'char') continue;
+    let a = projectPt(ref, headPt(o, 0), aspect), b = projectPt(ref, headPt(o, dur), aspect);
+    if (!a || !b) continue;
+    a = toPx(a, w, h); b = toPx(b, w, h);
+    if (Math.hypot(b[0] - a[0], b[1] - a[1]) < BOARD_MIN_ARROW) continue;
+    parts.push(bArrow(a, b, '#dc2626', `data-arrow="${esc(o.name || o.id, true)}"`));
+  }
+  return parts.join('');
+}
+function boardPanel(shot, aspect, w, h) {
+  const sc = shot.scene, dur = Number(shot.to) - Number(shot.from);
+  const objs = sc.objs.filter(o => !BOARD_SKIP.includes(o.kind)), parts = [];
+  const faint = 'fill="none" stroke="#94a3b8" stroke-opacity="0.45" stroke-dasharray="3 3"';
+  for (const [t, style] of [[0, faint], [dur, faint], [dur / 2, null]]) {
+    const cam = sampleCam(sc.cam, t);
+    for (const o of objs) {
+      const col = esc(o.color || '#64748b', true);
+      const st = style || (o.kind === 'char' ? `fill="${col}" fill-opacity="0.12" stroke="${col}" stroke-width="1.4"` : 'fill="none" stroke="#475569" stroke-width="1"');
+      boardOutline(o, cam, t, aspect, w, h).forEach(hull => parts.push(bPoly(hull, st)));
+    }
+  }
+  const cam = sampleCam(sc.cam, dur / 2);
+  for (const o of objs) {
+    if (o.kind !== 'char') continue;
+    const xy = projectPt(cam, headPt(o, dur / 2), aspect);
+    if (!xy) continue;
+    const [x, y] = toPx(xy, w, h);
+    parts.push(`<circle cx="${fx(x, 2)}" cy="${fx(y, 2)}" r="3.5" fill="${esc(o.color || '#64748b')}" data-key="${esc(shot.key, true)}" data-name="${esc(o.name || o.id, true)}"/>`);
+  }
+  return parts.join('');
+}
+export function boardLabel(row, moveZh) {
+  const size = BOARD_SIZE_NAMES[row.size] || row.size;
+  const mv = moveZh && Object.prototype.hasOwnProperty.call(moveZh, row.move) ? moveZh[row.move] : row.move;
+  return [row.no + '　' + row.key, size + ' · ' + mv + ' · ' + fx(row.dur, 1) + ' 秒'];
+}
+export function boardSvg(shotsOut, aspect, rows, moveZh) {
+  const [w, h] = boardPanelPx(aspect);
+  const n = shotsOut.length, cols = Math.min(BOARD_COLS, Math.max(1, n)), nrows = Math.floor((n + cols - 1) / cols);
+  const W = cols * w + (cols + 1) * BOARD_GAP, H = nrows * (h + BOARD_LABEL_H) + (nrows + 1) * BOARD_GAP;
+  const out = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="sans-serif" font-size="12">`,
+               `<rect width="${W}" height="${H}" fill="#ffffff"/>`];
+  shotsOut.forEach((shot, i) => {
+    const x0 = BOARD_GAP + (i % cols) * (w + BOARD_GAP), y0 = BOARD_GAP + Math.floor(i / cols) * (h + BOARD_LABEL_H + BOARD_GAP);
+    out.push(`<g transform="translate(${x0} ${y0})" data-panel="${esc(shot.key, true)}">`);
+    out.push(`<clipPath id="pv${i}"><rect width="${w}" height="${h}"/></clipPath>`);
+    out.push(`<rect width="${w}" height="${h}" fill="#f8fafc" stroke="#0f172a" stroke-width="1.2"/>`);
+    out.push(`<g clip-path="url(#pv${i})">${boardPanel(shot, aspect, w, h)}${boardArrows(shot, aspect, w, h)}</g>`);
+    const [a, b] = boardLabel(rows[i], moveZh);
+    out.push(`<text x="2" y="${h + 15}" fill="#0f172a" font-weight="600">${esc(a)}</text>`);
+    out.push(`<text x="2" y="${h + 30}" fill="#334155" font-size="11">${esc(b)}</text>`);
+    out.push('</g>');
+  });
+  out.push('</svg>');
+  return out.join('');
+}
+
+const PLAN_COLORS = { char: '#d9822b', prop: '#6b7280', wall: '#374151', box: '#4b5563', cyl: '#4b5563', ramp: '#9ca3af' };
+const PLAN_MARGIN = 50, PLAN_FACE = 0.45;
+const pyR1 = v => { const r = Number(fx(v, 1)); return r; };
+const gfmt = v => (Object.is(v, -0) ? '-0' : String(Number(v.toPrecision(6))));
+const pc = v => gfmt(pyR1(v * 100));
+const pPts = poly => poly.map(([x, z]) => pc(x) + ',' + pc(z)).join(' ');
+function qattr(s) {
+  const d = esc(s).replace(/\n/g, '&#10;').replace(/\r/g, '&#13;').replace(/\t/g, '&#9;');
+  if (!d.includes('"')) return '"' + d + '"';
+  return d.includes("'") ? '"' + d.replace(/"/g, '&quot;') + '"' : "'" + d + "'";
+}
+const planTimes = dur => {
+  const n = Math.max(1, jr(Number(dur) / CLEAR_STEP)), ts = [];
+  for (let i = 0; i <= n; i++) ts.push(Math.round(Math.min(Number(dur), i * CLEAR_STEP) * 1e4) / 1e4);
+  return ts;
+};
+function fovEdges(cam, t, aspect, length) {
+  const c = sampleCam(cam, t), p = c.p;
+  let fx0 = c.look[0] - p[0], fz0 = c.look[2] - p[2];
+  const n = Math.hypot(fx0, fz0) || 1; fx0 /= n; fz0 /= n;
+  const h = Math.atan(Math.tan(rad(vfov(c.mm)) / 2) * aspectRatio(aspect));
+  return [[p[0], p[2]], [-1, 1].map(s => { const a = s * h; return [p[0] + (fx0 * Math.cos(a) - fz0 * Math.sin(a)) * length, p[2] + (fx0 * Math.sin(a) + fz0 * Math.cos(a)) * length]; })];
+}
+export function floorPlanSvg(scene, t) {
+  const tt = Number(t) || 0;
+  const objs = (scene.objs || []).filter(o => o.kind !== 'floor');
+  const ts = planTimes(scene.dur || 5), shapes = [], xs = [], zs = [];
+  const grow = pts => pts.forEach(([x, z]) => { xs.push(x); zs.push(z); });
+  for (const o of objs) {
+    const polys = clearShape(o, sampleObj(o, tt), tt)[0].map(p => p.poly);
+    polys.forEach(grow);
+    const trail = o.keys && o.keys.length ? ts.map(u => { const q = sampleObj(o, u).p; return [q[0], q[2]]; }) : [];
+    grow(trail);
+    shapes.push([o, polys, trail]);
+  }
+  const cam = scene.cam && scene.cam.base ? scene.cam : null;
+  let fov = null, cpath = [];
+  if (cam) {
+    const c0 = sampleCam(cam, tt);
+    const ds = xs.map((x, i) => Math.hypot(x - c0.p[0], zs[i] - c0.p[2]));
+    const far = ds.length ? Math.max(...ds) : 3;
+    fov = fovEdges(cam, tt, scene.aspect || '16:9', Math.max(1, far + 0.3));
+    cpath = cam.keys && cam.keys.length ? ts.map(u => { const q = sampleCam(cam, u).p; return [q[0], q[2]]; }) : [];
+    grow([fov[0]].concat(fov[1], cpath));
+  }
+  if (!xs.length) { xs.push(0); zs.push(0); }
+  const x0 = Math.min(...xs) * 100 - PLAN_MARGIN, z0 = Math.min(...zs) * 100 - PLAN_MARGIN;
+  const w = Math.max(...xs) * 100 - x0 + PLAN_MARGIN, h = Math.max(...zs) * 100 - z0 + PLAN_MARGIN;
+  const out = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${gfmt(pyR1(x0))} ${gfmt(pyR1(z0))} ${gfmt(pyR1(w))} ${gfmt(pyR1(h))}" data-unit="cm">`];
+  out.push('<g data-role="objs" stroke="#111827" stroke-width="1.5">');
+  for (const [o, polys] of shapes) {
+    const name = clearLabel(o);
+    out.push(`<g data-id=${qattr(o.id)} data-kind=${qattr(o.kind)} fill=${qattr(PLAN_COLORS[o.kind] || '#6b7280')} fill-opacity="0.55"><title>${esc(name)}</title>`);
+    polys.forEach(poly => out.push(`<polygon points="${pPts(poly)}"/>`));
+    if (o.kind === 'char') {
+      const s = sampleObj(o, tt), b = rad(s.r[1]);
+      const tip = [s.p[0] + Math.sin(b) * PLAN_FACE, s.p[2] + Math.cos(b) * PLAN_FACE];
+      out.push(`<line data-role="face" x1="${pc(s.p[0])}" y1="${pc(s.p[2])}" x2="${pc(tip[0])}" y2="${pc(tip[1])}" stroke-width="3"/>`);
+    }
+    const bx = polys.flatMap(p => p.map(q => q[0])), bz = polys.flatMap(p => p.map(q => q[1]));
+    if (!bx.length) bx.push(0);
+    if (!bz.length) bz.push(0);
+    out.push(`<text x="${pc((Math.min(...bx) + Math.max(...bx)) / 2)}" y="${pc(Math.min(...bz) - 0.06)}" font-size="14" text-anchor="middle" stroke="none" fill="#111827">${esc(name)}</text>`);
+    out.push('</g>');
+  }
+  out.push('</g><g data-role="paths" fill="none" stroke-dasharray="6 4" stroke-width="2">');
+  for (const [o, , trail] of shapes) if (trail.length) out.push(`<polyline data-id=${qattr(o.id)} stroke=${qattr(PLAN_COLORS[o.kind] || '#6b7280')} points="${pPts(trail)}"/>`);
+  out.push('</g>');
+  if (fov) {
+    const [[cx, cz], [l, r]] = fov;
+    out.push('<g data-role="camera" stroke="#2563eb" stroke-width="1.5"><title>攝影機</title>');
+    out.push(`<polygon data-role="fov" fill="#2563eb" fill-opacity="0.08" points="${pPts([[cx, cz], l, r])}"/>`);
+    if (cpath.length) out.push(`<polyline data-role="cam_path" fill="none" stroke-dasharray="4 3" points="${pPts(cpath)}"/>`);
+    out.push(`<circle data-role="cam" cx="${pc(cx)}" cy="${pc(cz)}" r="12" fill="#2563eb"/>`);
+    out.push('</g>');
+  }
+  out.push('</svg>');
+  return out.join('');
+}
+const ELEV_VIEWS = { front: [1, 0], side: [0, -1] };
+export function elevationSvg(scene, view, t) {
+  const tt = Number(t) || 0, [ax, az] = ELEV_VIEWS[view] || ELEV_VIEWS.front, vw = ELEV_VIEWS[view] ? view : 'front';
+  const objs = (scene.objs || []).filter(o => o.kind !== 'floor');
+  const items = [], us = [0], ys = [0];
+  for (const o of objs) {
+    const rects = clearShape(o, sampleObj(o, tt), tt)[0].map(p => {
+      const proj = p.poly.map(([x, z]) => x * ax + z * az), a = Math.min(...proj), b = Math.max(...proj);
+      us.push(a, b); ys.push(p.y[0], p.y[1]);
+      return [a, b, p.y[0], p.y[1]];
+    });
+    items.push([o, rects]);
+  }
+  const cam = scene.cam || {};
+  let cp = null;
+  if (cam.base) { const c = sampleCam(cam, tt); cp = [c.p[0] * ax + c.p[2] * az, c.p[1]]; us.push(cp[0]); ys.push(cp[1]); }
+  const u0 = Math.min(...us) * 100 - PLAN_MARGIN, u1 = Math.max(...us) * 100 + PLAN_MARGIN;
+  const top = Math.max(...ys) * 100 + PLAN_MARGIN, bottom = -Math.min(...ys) * 100 + PLAN_MARGIN;
+  const out = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${gfmt(pyR1(u0))} ${gfmt(pyR1(-top))} ${gfmt(pyR1(u1 - u0))} ${gfmt(pyR1(top + bottom))}" data-unit="cm" data-view=${qattr(vw)}>`];
+  out.push(`<line data-role="ground" x1="${gfmt(pyR1(u0))}" y1="0" x2="${gfmt(pyR1(u1))}" y2="0" stroke="#9ca3af" stroke-width="2"/>`);
+  out.push('<g data-role="objs" stroke="#111827" stroke-width="1.5">');
+  for (const [o, rects] of items) {
+    if (!rects.length) continue;
+    const hi = Math.max(...rects.map(r => r[3])), name = clearLabel(o);
+    out.push(`<g data-id=${qattr(o.id)} data-kind=${qattr(o.kind)} data-top="${pc(hi)}" fill=${qattr(PLAN_COLORS[o.kind] || '#6b7280')} fill-opacity="0.55"><title>${esc(name)}</title>`);
+    rects.forEach(([a, b, y0, y1]) => out.push(`<rect x="${pc(a)}" y="${pc(-y1)}" width="${pc(b - a)}" height="${pc(y1 - y0)}"/>`));
+    const mid = (Math.min(...rects.map(r => r[0])) + Math.max(...rects.map(r => r[1]))) / 2;
+    out.push(`<text x="${pc(mid)}" y="${pc(-hi - 0.04)}" font-size="14" text-anchor="middle" stroke="none" fill="#111827">${esc(name)} ${pc(hi)} 公分</text>`);
+    out.push('</g>');
+  }
+  out.push('</g>');
+  if (cp) out.push(`<g data-role="camera" stroke="#2563eb"><title>攝影機</title><circle data-role="cam" cx="${pc(cp[0])}" cy="${pc(-cp[1])}" r="10" fill="#2563eb" data-height="${pc(cp[1])}"/></g>`);
+  out.push('</svg>');
+  return out.join('');
 }
