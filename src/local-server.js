@@ -10,7 +10,8 @@ function resolveRuntime({ isPackaged, resourcesPath, env, platform, appRoot, arc
       ? path.join(resourcesPath, 'python', 'python.exe')
       : path.join(resourcesPath, 'python', 'bin', 'python3');
     return { python: py, server: path.join(resourcesPath, 'local-server', 'local', 'studio_local.py'),
-      ffmpegDir: path.join(resourcesPath, 'ffmpeg') };
+      ffmpegDir: path.join(resourcesPath, 'ffmpeg'),
+      caFile: platform === 'win32' ? path.join(resourcesPath, 'python', 'cacert.pem') : null };
   }
   const dir = env.IAMDIRECTOR_LOCAL_SERVER_DIR;
   if (!dir) throw new Error('開發模式要設 IAMDIRECTOR_LOCAL_SERVER_DIR（指向 iamdirector repo）');
@@ -57,9 +58,13 @@ function pickFlags(saved) {
 
 // IMAGE_RECOVER (off|shadow|on): the server defaults to off; the desktop app ships shadow
 // (log-only) unless the user's environment sets it.
-function serverEnv(parent, flags) {
+// SSL_CERT_FILE: Windows only. There CPython loads the system store and this file together, so a fresh
+// Windows with few roots still connects. On Mac/Linux it would replace the system paths (and a company's
+// own CA), so it is never set there.
+function serverEnv(parent, flags, { platform = process.platform, caFile = null } = {}) {
   const env = { PATH: parent.PATH || '', LANG: 'en_US.UTF-8', PYTHONIOENCODING: 'utf-8',
     IMAGE_RECOVER: parent.IMAGE_RECOVER || 'shadow' };
+  if (platform === 'win32' && caFile) env.SSL_CERT_FILE = caFile;
   const on = pickFlags(flags);
   for (const k of SERVER_FLAGS) if (on[k]) env[k] = 'on';
   return env;
@@ -84,7 +89,7 @@ function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh26
   if (runtime.ffmpegDir) args.push('--ffmpeg-dir', runtime.ffmpegDir);
   const child = spawn(runtime.python, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: serverEnv(process.env, flags),
+    env: serverEnv(process.env, flags, { caFile: runtime.caFile }),
     windowsHide: true,
   });
   let buf = '';

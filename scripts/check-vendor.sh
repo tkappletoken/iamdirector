@@ -6,6 +6,7 @@ fail() { echo "::error::$*"; exit 1; }
 
 PY="$V/python-$ARCH/bin/python3"; [ "$OS" = win ] && PY="$V/python-$ARCH/python.exe"
 [ -f "$PY" ] || fail "缺 Python：$PY"
+grep -q "BEGIN CERTIFICATE" "$V/python-$ARCH/cacert.pem" 2>/dev/null || fail "缺根憑證：$V/python-$ARCH/cacert.pem"
 [ -f "$V/local-server/local/studio_local.py" ] || fail "缺本機伺服器"
 [ -s "$V/local-server/SOURCE_COMMIT" ] || fail "缺 local-server/SOURCE_COMMIT"
 echo "本機伺服器來自 iamdirector $(cat "$V/local-server/SOURCE_COMMIT")"

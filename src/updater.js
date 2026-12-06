@@ -105,7 +105,7 @@ async function promptRestart(version) {
       : '要現在重新啟動套用嗎？',
     buttons: ['重新啟動', '稍後'], defaultId: 0, cancelId: 1,
   });
-  if (r.response === 0) setImmediate(() => updater.quitAndInstall());
+  if (r.response === 0) setImmediate(() => updater.quitAndInstall(true, true));   // silent installer, reopen the app (no NSIS wizard on Windows)
 }
 
 function check(isManual) {

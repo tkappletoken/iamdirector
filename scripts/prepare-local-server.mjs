@@ -24,10 +24,34 @@ const TRIPLE = {
   linux: { arm64: 'aarch64-unknown-linux-gnu', x64: 'x86_64-unknown-linux-gnu' },
 };
 
+// Root CAs for the bundled Python on Windows (a fresh Windows has few roots in its store until something
+// fetches them, so the first HTTPS call fails). Data file only: certifi's cacert.pem at a fixed version,
+// checked against its sha256 (same bytes as certifi/cacert.pem in the PyPI wheel). Python still imports
+// nothing outside the standard library; the shell points SSL_CERT_FILE at it on Windows only.
+const CERTIFI_VER = '2026.11.20';
+const CERTIFI_SHA256 = 'bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1';
+
 const PRUNE = ['test', 'idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'lib2to3', 'pydoc_data', 'unittest/test'];
 
 function sha256(file) {
   return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+async function fetchCacert() {
+  const file = path.join(CACHE, `certifi-${CERTIFI_VER}-cacert.pem`);
+  fs.mkdirSync(CACHE, { recursive: true });
+  if (!fs.existsSync(file)) {
+    const url = `https://raw.githubusercontent.com/certifi/python-certifi/${CERTIFI_VER}/certifi/cacert.pem`;
+    const res = await fetch(url, { redirect: 'follow' });
+    if (!res.ok) throw new Error(`下載失敗 ${res.status}：cacert.pem ${CERTIFI_VER}`);
+    fs.writeFileSync(file + '.part', Buffer.from(await res.arrayBuffer()));
+    fs.renameSync(file + '.part', file);
+  }
+  if (sha256(file) !== CERTIFI_SHA256) {
+    fs.rmSync(file, { force: true });
+    throw new Error(`雜湊不符，已刪除：cacert.pem ${CERTIFI_VER}`);
+  }
+  return file;
 }
 
 async function fetchPython(platform, arch) {
@@ -55,6 +79,7 @@ async function fetchPython(platform, arch) {
   const lib = path.join(out, 'lib', 'python3.12');
   for (const p of PRUNE) fs.rmSync(path.join(lib, p), { recursive: true, force: true });
   fs.rmSync(path.join(out, 'include'), { recursive: true, force: true });
+  fs.copyFileSync(await fetchCacert(), path.join(out, 'cacert.pem'));
   return out;
 }
 
