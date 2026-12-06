@@ -16,6 +16,11 @@ MAX_NOTES = 10
 MAX_NOTE = 200
 MAX_VOICE = 80
 REF_OK = re.compile(r"^(asset://|https?://|data:image/)", re.I)
+AUDIO_REF_OK = re.compile(r"^(asset://|https?://)", re.I)
+GENDERS = ("女", "男", "其他")
+BUILDS = ("纖瘦", "勻稱", "結實", "壯碩", "微胖")
+MAX_TONE = 80
+CN_COUNT = {2: "兩", 3: "三", 4: "四", 5: "五"}
 
 class CastError(ValueError):
     def __init__(self, code):
@@ -25,6 +30,96 @@ class CastError(ValueError):
 def mode():
     v = os.environ.get("STUDIO_CAST_REFS", "").strip().lower()
     return v if v in MODES else "legacy"
+
+def profile_on():
+    return os.environ.get("STUDIO_CAST_PROFILE", "off").strip().lower() == "on"
+
+def _int_in(v, lo, hi):
+    if isinstance(v, bool):
+        return None
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        return None
+    return n if lo <= n <= hi else None
+
+def clean_profile(raw):
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    if raw.get("gender") in GENDERS:
+        out["gender"] = raw["gender"]
+    age = _int_in(raw.get("age"), 1, 120)
+    if age is not None:
+        out["age"] = age
+    height = _int_in(raw.get("height"), 50, 250)
+    if height is not None:
+        out["height"] = height
+    if raw.get("build") in BUILDS:
+        out["build"] = raw["build"]
+    if isinstance(raw.get("tone"), str) and raw["tone"].strip():
+        out["tone"] = re.sub(r"\s+", " ", raw["tone"]).strip()[:MAX_TONE]
+    return out or None
+
+def describe(profile):
+    p = profile or {}
+    parts = []
+    if p.get("gender"):
+        parts.append(p["gender"])
+    if p.get("age"):
+        parts.append("%d 歲" % p["age"])
+    if p.get("height"):
+        parts.append("身高約 %d 公分" % p["height"])
+    if p.get("build"):
+        parts.append(p["build"])
+    return "（%s）" % "，".join(parts) if parts else ""
+
+def profiled(cards):
+    out = []
+    for c in cards:
+        tail = describe(c.get("profile")) if _kind(c) == "char" else ""
+        out.append(dict(c, desc=((c.get("desc") or "").strip() or c["name"]) + tail) if tail else c)
+    return out
+
+def height_note(used):
+    seen, rows = set(), []
+    for c in used:
+        h = (c.get("profile") or {}).get("height")
+        if _kind(c) == "char" and h and c["name"] not in seen:
+            seen.add(c["name"])
+            rows.append((h, c["name"]))
+    if len(rows) < 2:
+        return ""
+    rows.sort(key=lambda x: -x[0])
+    pairs = []
+    for (ha, a), (hb, b) in zip(rows, rows[1:]):
+        pairs.append("%s和%s差不多高" % (a, b) if ha == hb else "%s比%s高約 %d 公分" % (a, b, ha - hb))
+    return "%s人同框：%s。" % (CN_COUNT.get(len(rows), str(len(rows))), "，".join(pairs))
+
+def with_height_note(text, used):
+    note = height_note(used)
+    if not note:
+        return text
+    t = (text or "").rstrip()
+    return (t + ("" if not t or re.search(r"[。.!！?？]$", t) else "。") + note) if t else note
+
+def audio_cap(model):
+    lim = studio_tools.reference_limits(model)
+    if lim.get("audio"):
+        return lim["audio"]
+    m = (model or "").lower()
+    return 3 if "minimax-h3" in m and not m.startswith("gmi/") else 0
+
+def voice_refs(used, model, have=()):
+    cap = audio_cap(model) - sum(1 for x in have if isinstance(x, dict) and x.get("type") == "audio")
+    out, seen = [], {x.get("url") for x in have if isinstance(x, dict)}
+    for c in used:
+        vs = c.get("voice_sample") if _kind(c) == "char" else None
+        if cap <= len(out) or not vs or vs["ref"] in seen:
+            continue
+        seen.add(vs["ref"])
+        out.append({"type": "audio", "url": vs["ref"], "role": "reference_audio"})
+    return out
 
 def _kind(c):
     return c.get("kind") if c.get("kind") in SHEET_ORDER else "char"
@@ -55,6 +150,15 @@ def clean_cards(raw):
                  if isinstance(n, str) and n.strip()] if isinstance(c.get("notes"), list) else []
         if notes:
             card["notes"] = notes[-MAX_NOTES:]
+        if profile_on():
+            prof = clean_profile(c.get("profile"))
+            if prof:
+                card["profile"] = prof
+            vs = c.get("voice_sample")
+            if isinstance(vs, dict) and isinstance(vs.get("ref"), str) and AUDIO_REF_OK.match(vs["ref"].strip()):
+                card["voice_sample"] = {"ref": vs["ref"].strip()}
+            if c.get("rights") is True:
+                card["rights"] = True
         out.append(card)
     return out
 
@@ -91,10 +195,15 @@ def refs_of(used):
 
 def apply(body, cards, shot=None, force=()):
     n = shot if isinstance(shot, int) and not isinstance(shot, bool) and shot >= 1 else 1
+    prof = profile_on()
+    if prof:
+        cards = profiled(cards)
     text, used = expand(body.get("prompt"), cards)
     for c in cards:
         if c["name"] in force and c not in used:
             used.append(c)
+    if prof:
+        text = with_height_note(text, used)
     segs = [text]
     for c in cards:
         if (c.get("kind") == "outfit" and c.get("of") and c not in used and in_range(c.get("range"), n)
@@ -114,6 +223,12 @@ def apply(body, cards, shot=None, force=()):
                 segs.append("Style: " + d)
     out = dict(body, prompt=re.sub(r"\s{2,}", " ", " ".join(s for s in segs if s)).strip())
     refs = refs_of(used)
+    if prof and not body.get("frame_images"):
+        old = [x for x in body.get("input_references") or [] if isinstance(x, dict)]
+        aud = voice_refs(used, body.get("model"), old + refs)
+        lim = studio_tools.reference_limits(body.get("model"))
+        if aud and (lim.get("audio_only") is not False or refs or any(x.get("type") in ("image", "video", None) for x in old)):
+            refs = refs + aud
     if refs and not body.get("frame_images"):
         old = [x for x in body.get("input_references") or [] if isinstance(x, dict)]
         have = {x.get("url") for x in old}
@@ -124,7 +239,115 @@ def apply(body, cards, shot=None, force=()):
                 add.append(r)
         if add:
             out["input_references"] = old + add
+    if refs and labels_on() and not body.get("frame_images"):
+        mine = [{"url": r["ref"], "who": c["name"], "kind": _kind(c)} for c in used for r in c.get("refs") or [] if r.get("ref")]
+        if mine:
+            out[LABEL_FIELD] = [x for x in body.get(LABEL_FIELD) or [] if isinstance(x, dict)] + mine
     return out, [c["name"] for c in used]
+
+LABEL_FIELD = "ref_labels"
+LABEL_KINDS = SHEET_ORDER + ("motion", "previs")
+MAX_LABELS = 30
+
+def labels_on():
+    return os.environ.get("STUDIO_REF_LABELS", "off").strip().lower() == "on"
+
+def _label_phrase(kind, who, nums):
+    tag = "、".join(nums)
+    if kind == "previs":
+        return tag + " 只參考人物站的位置"
+    if kind == "motion":
+        return tag + " 只參考動作"
+    if kind == "style":
+        return tag + " 只參考畫面風格"
+    if not who:
+        return ""
+    if kind == "outfit":
+        return tag + " 是" + who + "的服裝"
+    if kind == "scene":
+        return tag + " 是場景" + who
+    if kind == "prop":
+        return tag + " 是道具" + who
+    return tag + " 是" + who
+
+def label_line(refs, labels):
+    by_url = {}
+    for x in labels or []:
+        if not isinstance(x, dict) or not isinstance(x.get("url"), str) or x.get("kind") not in LABEL_KINDS:
+            continue
+        who = x.get("who") if isinstance(x.get("who"), str) else ""
+        by_url.setdefault(x["url"], (x["kind"], re.sub(r"\s+", " ", who).strip()[:MAX_NAME]))
+        if len(by_url) >= MAX_LABELS:
+            break
+    count = {"image": 0, "video": 0}
+    groups = []
+    for r in refs or []:
+        if not isinstance(r, dict):
+            continue
+        t = r.get("type") if r.get("type") in count else ("video" if str(r.get("role") or "").endswith("_video")
+                                                          else "image" if str(r.get("role") or "").endswith("_image") else None)
+        if t is None:
+            continue
+        count[t] += 1
+        hit = by_url.get(r.get("url"))
+        if not hit:
+            continue
+        num = ("圖片" if t == "image" else "影片") + str(count[t])
+        if groups and groups[-1][0] == hit and groups[-1][2] == t:
+            groups[-1][1].append(num)
+        else:
+            groups.append((hit, [num], t))
+    parts = [p for p in (_label_phrase(k, w, nums) for (k, w), nums, _t in groups) if p]
+    return "，".join(parts) + "。" if parts else ""
+
+def with_ref_labels(body):
+    if not isinstance(body, dict) or LABEL_FIELD not in body:
+        return body
+    body = dict(body)
+    labels = body.pop(LABEL_FIELD)
+    if not labels_on() or not isinstance(labels, list) or body.get("frame_images"):
+        return body
+    line = label_line(body.get("input_references"), labels)
+    prompt = body.get("prompt")
+    if line and isinstance(prompt, str) and prompt.strip():
+        body["prompt"] = line + prompt
+    return body
+
+RIGHTS_CODE = "cast_rights_required"
+
+def rights_error(names):
+    who = "、".join("@" + n for n in names)
+    return {"error": "%s 還沒確認使用權，用到%s的鏡頭不能送出。" % (who, "他" if len(names) == 1 else "他們"),
+            "code": RIGHTS_CODE, "names": list(names)}
+
+def rights_check(body, load):
+    if not isinstance(body, dict):
+        return body, None
+    body = dict(body)
+    check = body.pop("cast_check", None)
+    if not profile_on():
+        return body, None
+    spec = body.get("cast")
+    names = [x.strip() for x in check if isinstance(x, str) and x.strip()] if isinstance(check, list) else []
+    given = []
+    if isinstance(spec, list) and spec and all(isinstance(x, str) for x in spec):
+        names += [x.strip() for x in spec if x.strip()]
+    elif isinstance(spec, list):
+        given = [c for c in spec if isinstance(c, dict)]
+    if not names and spec is not True and not given:
+        return body, None
+    try:
+        cards = clean_cards(given) if given else clean_cards(_load(load))
+    except CastError:
+        return body, {"error": "角色庫讀不到，稍後再試。", "code": RIGHTS_CODE, "names": []}
+    if spec is True:
+        names += [c["name"] for c in expand(body.get("prompt"), cards)[1]]
+    want = set(names) if not given else {c["name"] for c in cards}
+    miss = []
+    for c in cards:
+        if c["name"] in want and _kind(c) == "char" and not c.get("rights") and c["name"] not in miss:
+            miss.append(c["name"])
+    return body, (rights_error(miss) if miss else None)
 
 def _cards_for(spec, load):
     if spec is True:

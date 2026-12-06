@@ -10,7 +10,9 @@ from pathlib import Path
 from ..core import (STILL_RUNNING_HINT, ApiError, ValidationError, Workbench, is_confirmation,
                     poll_post_process, poll_video)
 from .activity import Feed, describe
+from . import lean
 from ..core.api import AUDIO_STYLES, PP_POLL_MAX_TRIES, PP_POLL_SLOW
+from ..core import audio_prompt, motion_templates
 from ..core import model_caps
 try:
     from ..cli import ledger
@@ -109,6 +111,11 @@ class Registry:
         self.spent += p
 
     def list_tools(self):
+        if lean.on():
+            return lean.entry_tools(self, Tool)
+        return list(self._tools.values())
+
+    def all_tools(self):
         return list(self._tools.values())
 
     def names(self):
@@ -116,6 +123,10 @@ class Registry:
 
     def call(self, name, arguments=None):
         t = self._tools.get(name)
+        if t is None and name in lean.ENTRY and lean.on():
+            e = next((x for x in lean.entry_tools(self, Tool) if x.name == name), None)
+            if e is not None:
+                return e.handler(arguments or {})
         if t is None:
             out = self._refuse(name)
             self.feed.record(name, ok=False, note=out["error"])
@@ -476,11 +487,11 @@ class Registry:
             "**只報價，不扣款、不建工作**。同時建一張卡片（流水帳）：回 quote_id、金額、付款方、approval.id。"
             "approval.status 是 approved（預設：不用等人，只有使用者設的單支／每日上限會擋，超過直接回錯誤）就"
             "直接用 submit_approved 送出；只有 pending 時才要把 approve_url 交給使用者等他按"
-            "（伺服器開了舊的核准卡模式才會出現）。" + _SHOT_INPUTS_DOC,
+            "（伺服器開了舊的核准卡模式才會出現）。" + _SHOT_INPUTS_DOC + _audio_doc() + _motion_doc(),
             _obj(dict({"model": {"type": "string"}, "prompt": {"type": "string"},
                        "seconds": {"type": "integer"}, "resolution": {"type": "string"},
                        "aspect_ratio": {"type": "string"}, "negative_prompt": {"type": "string"},
-                       "generate_audio": {"type": "boolean"}}, **_SHOT_INPUTS),
+                       "generate_audio": {"type": "boolean"}}, **_SHOT_INPUTS, **_audio_props()),
                  ["model", "prompt"]),
             lambda a: wb.approval_quote(_shot_payload(a)))
 
@@ -511,15 +522,54 @@ class Registry:
 
         add("video_quote",
             "**免費**取得一張官方確認單：解析後的參數、要花幾點、餘額夠不夠、有效期限。"
-            "不建工作、不扣款。要真的送出，把回傳的 quote_id 交給 video_confirm。" + _SHOT_INPUTS_DOC,
+            "不建工作、不扣款。要真的送出，把回傳的 quote_id 交給 video_confirm。" + _SHOT_INPUTS_DOC + _audio_doc() + _motion_doc(),
             _obj({"model": {"type": "string"}, "prompt": {"type": "string"},
                   "seconds": {"type": "integer"},
                   "resolution": {"type": "string"},
                   "aspect_ratio": {"type": "string"},
                   "negative_prompt": {"type": "string"},
-                  "generate_audio": {"type": "boolean"}, **_SHOT_INPUTS},
+                  "generate_audio": {"type": "boolean"}, **_SHOT_INPUTS, **_audio_props()},
                  ["model", "prompt"]),
             lambda a: self._h_quote(_shot_payload(a)))
+
+        if _video_edit_on(self.local):
+            add("video_edit_plan",
+                "**免費**：把一句白話（例如「把手上的火換成可樂，再讓鏡頭繞人物一圈」）拆成幾段改片，"
+                "每段標出類別（angle 改鏡位、effect 特效或換物件、outfit 換裝、scene 換場景）。不打上游、不花錢。",
+                _obj({"text": {"type": "string"}}, ["text"]),
+                lambda a: wb.video_edit_plan(a["text"]))
+            add("video_edit",
+                "改一段已經生成的影片，不整段重生。source 是那段影片的 asset://（長度由伺服器從檔案量，量不到就不報價；source_seconds 可不帶，帶了只拿來比對），"
+                "instruction 寫一段改法（kind 可省，照 video_edit_plan 的類別）。預設先出 480p 草稿；"
+                "滿意再帶 resolution=1080p 出正式版。改鏡位可帶 look_images（定裝圖 asset://，最多 4 張）。"
+                "**花錢，只靠硬上限**：伺服器先報價，上限＝報價×1.5（max_points 可以更低），報價超過上限就不送出；"
+                "預扣與結算都不超過上限。quote_only=true 只回價格與上限、不花錢。"
+                "kind=segment 是壞段替換：只補生壞掉的那幾秒，帶原鏡的 model、prompt、first_frame（壞段前一格，"
+                "asset:// 或 data:image）、可選 last_frame（壞段後一格）、bad_seconds（壞段長度）、seconds（要生幾秒，≥ 壞段長度）。",
+                _obj({"source": {"type": "string"}, "source_seconds": {"type": "number"},
+                      "instruction": {"type": "string"},
+                      "kind": {"type": "string", "enum": ["angle", "effect", "outfit", "scene", "segment"]},
+                      "model": {"type": "string"}, "prompt": {"type": "string"},
+                      "first_frame": {"type": "string"}, "last_frame": {"type": "string"},
+                      "bad_seconds": {"type": "number"}, "seconds": {"type": "integer"},
+                      "resolution": {"type": "string", "enum": ["480p", "720p", "1080p"]},
+                      "look_images": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+                      "locked": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+                      "aspect_ratio": {"type": "string"}, "seed": {"type": "integer"},
+                      "max_points": {"type": "number"}, "quote_only": {"type": "boolean"}}),
+                self._h_video_edit, spends=True)
+
+        if motion_templates.enabled():
+            add("motion_templates",
+                "列出內建的動作參考模板（灰模動作片：走路、跑步、轉身…，本站渲染、不花錢）。"
+                "要用哪一支，就在 quote／video_quote 的 input_references 放 "
+                "{type: \"video\", url: \"motion-template://<id>\", role: \"reference_video\"}，伺服器送出前換成真的檔案；"
+                "只取動作與走位，外觀照提示詞與參考圖。只有收參考影片的模型能用（目前 Seedance 2.0／2.5），"
+                "給 model 時每一支會附 usable 與原因。",
+                _obj({"model": {"type": "string"}}),
+                lambda a: {"templates": [dict(t, usable=not motion_templates.video_ref_why(a.get("model")),
+                                              why=motion_templates.video_ref_why(a.get("model")))
+                                         if a.get("model") else t for t in motion_templates.listing()]})
 
         if gate_on("lipsync_shot"):
             add("lipsync_shot",
@@ -1110,6 +1160,32 @@ class Registry:
             _obj({"project_id": {"type": "string"}, "shot": {"type": ["integer", "string"]}, "to": {"type": "integer", "minimum": 1},
                   "expect_order": {"type": "array", "items": {"type": "string"}}}, ["project_id", "shot", "to", "expect_order"]),
             lambda a: _shot_conflict(lambda: wb.shot_move(a["project_id"], a["shot"], a["to"], a["expect_order"])))
+        if gate_on("project_tx"):
+            add("project_tx",
+                "改 KV 或分鏡前後的還原點（交易式還原）。op：checkpoint＝把 keys（KV 鍵）或 project_id（那部作品的分鏡）"
+                "現在的樣子記成 label 這個還原點；rollback＝把 label 那個還原點寫回去（寫回本身也能再 undo）；"
+                "undo＝把 key 退回上 steps 個版本（預設 1，可以連退）；list＝列還原點，給 key 時也列它的版本。"
+                "開著時每次覆蓋或刪除 KV 前都會自動留一份舊版本（每個鍵 10 份）。大改之前先 checkpoint。免費。",
+                _obj({"op": {"type": "string", "enum": ["checkpoint", "rollback", "undo", "list"]},
+                      "label": {"type": "string"}, "keys": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
+                      "project_id": {"type": "string"}, "key": {"type": "string"},
+                      "steps": {"type": "integer", "minimum": 1, "maximum": 10}}, ["op"]),
+                lambda a: wb.agent_tx(dict(a)))
+        if gate_on("scene_spec"):
+            add("scene_spec",
+                "寫 3D 預演的場景描述檔或鏡頭描述檔之前先讀：回規格（JSON Schema）。topic：index（目錄、上限、最小範例，預設）、"
+                "scene、shots、camera（運鏡 id 與預演做不到的）、props（道具與佈景的預設尺寸）。"
+                "給 check＝描述檔時改成用送出時同一份驗證先驗一次，回 ok 或帶位置的錯誤。只算不寫、免費。",
+                _obj({"topic": {"type": "string", "enum": ["index", "scene", "shots", "camera", "props"]},
+                      "check": {"type": "object"}}),
+                lambda a: wb.scene_spec(a.get("topic"), a.get("check")))
+        if gate_on("previs_build"):
+            add("previs_build",
+                "一次建好 3D 預演場景：給 desc＝場景描述檔（規格先用 scene_spec 拿），會驗、排攝影機路徑、查碰撞與出畫，"
+                "回 scene 與 warnings（哪兩樣東西在幾秒重疊、誰出畫）。給 save＝這一鏡的預演鍵（previs-<專案>-<鏡頭 id>）就存進去，"
+                "預演編輯器打開那一鏡就看得到。不花錢。",
+                _obj({"desc": {"type": "object"}, "save": {"type": "string"}}, ["desc"]),
+                lambda a: wb.previs_build(a.get("desc"), a.get("save")))
         add("export_request",
             "請導演匯出剪輯軌成 mp4。**Agent 不直接送匯出**：工作台會打開匯出面板、列出授權警告"
             "（第三方素材、沒標可商用的），由人看過再按送出（r2-13）。回這一筆動態的 id。",
@@ -1604,6 +1680,20 @@ class Registry:
             pts = (sheet.get("estimate") or {}).get("points")
             self._quoted[qid] = pts if isinstance(pts, (int, float)) else None
         return sheet
+
+    def _h_video_edit(self, a):
+        a = dict(a)
+        if a.get("quote_only"):
+            return self.wb.video_edit(a)
+        q = self.wb.video_edit(dict(a, quote_only=True))
+        if not isinstance(q, dict) or q.get("error") or q.get("cap_points") is None:
+            return q
+        self._charge(float(q["cap_points"]), "video_edit")
+        r = self.wb.video_edit(dict(a, quoted_points=q["points"]))
+        if isinstance(r, dict) and r.get("id"):
+            self.ledger.record_job(r["id"], "video", self.session, {"via": "video_edit"})
+            self.ledger.record_spend("video", self.session, ref=r["id"])
+        return r
 
     def _h_confirm(self, a):
         self._charge(self._price_of(a["quote_id"]), "video_confirm")
@@ -2145,8 +2235,31 @@ def _parse_shots(wb, a):
         raise ValidationError("text（腳本）與 story（故事）給一個")
     return wb.parse_shots(a.get("text"), a.get("model"), story=a.get("story"))
 
+def _audio_props():
+    if not audio_prompt.enabled():
+        return {}
+    return {"dialogue": {"type": "string"}, "sfx": {"type": "string"}, "music": {"type": "string"}}
+
+def _motion_doc():
+    if not motion_templates.enabled():
+        return ""
+    return ("動作參考：input_references 可以放內建模板 {type: \"video\", url: \"motion-template://walk\", role: \"reference_video\"}"
+            "（motion_templates 列出全部），只有收參考影片的模型能用。")
+
+def _audio_doc():
+    if not audio_prompt.enabled():
+        return ""
+    return ("有聲提示詞：generate_audio=true 時可以另外給 dialogue（對白）、sfx（音效）、music（配樂），"
+            "會一欄一行接在 prompt 後面（Dialogue:／Sound effects:／Music:）；三個都空就跟沒給一樣。沒開 generate_audio 卻給了會回錯。")
+
 def _shot_payload(a):
     body = dict(a)
+    if audio_prompt.enabled():
+        f = {k: body.pop(k, None) for k, _ in audio_prompt.FIELDS}
+        if any(v not in (None, "") for v in f.values()):
+            if body.get("generate_audio") is not True:
+                raise ValidationError("dialogue／sfx／music 要搭配 generate_audio=true（沒有音軌的影片用不到）")
+            body["prompt"] = audio_prompt.compose(body.get("prompt") or "", **f)
     first = body.pop("first_frame", None) or body.pop("image_url", None)
     body.pop("image_url", None)
     last = body.pop("last_frame", None)
@@ -2163,6 +2276,10 @@ _GATED_TOOLS = {"voice_line": "STUDIO_VOICE_LINE", "lipsync_shot": "STUDIO_LIPSY
                 "dub_lipsync_shot": "STUDIO_TTS_FIRST",
                 "previs_blocking_sync": "STUDIO_LOCAL_BLOCKING_SYNC",
                 "chat_post": "STUDIO_UI_V2_CHAT", "chat_inbox": "STUDIO_UI_V2_CHAT",
+                "video_edit": "STUDIO_VIDEO_EDIT", "video_edit_plan": "STUDIO_VIDEO_EDIT",
+                "project_tx": "STUDIO_AGENT_TX",
+                "scene_spec": "STUDIO_SCENE_SPEC",
+                "previs_build": "STUDIO_PREVIS_BUILD",
                 "provider_draft": "STUDIO_PROVIDER_MODULES", "provider_probe": "STUDIO_PROVIDER_MODULES",
                 "provider_save": "STUDIO_PROVIDER_MODULES", "provider_export": "STUDIO_PROVIDER_MODULES",
                 "provider_import": "STUDIO_PROVIDER_MODULES",
@@ -2209,6 +2326,11 @@ def _audio_seconds(raw):
         total += samples / rate
         i += samples // 8 * br // rate + pad
     return round(total, 3) if total else None
+
+def _video_edit_on(local):
+    name = "STUDIO_VIDEO_EDIT" if local else "STUDIO_VIDEO_EDIT_WEB"
+    on = lambda n: os.environ.get(n, "off").strip().lower() == "on"
+    return on(name) or on("STUDIO_SEGMENT_FIX")
 
 def _web_concat_on():
     return os.environ.get("STUDIO_WEB_CONCAT", "").strip().lower() in ("1", "on", "true")
@@ -2297,6 +2419,7 @@ def needs_human(r):
     return None
 
 _SPENDING_NAMES = ("video_confirm", "submit_approved", "image_generate", "audio_confirm", "post_process",
+                   "video_edit",
                    "shots_confirm", "character_angles", "storyboard_ai",
                    "voice_line",
                    "dub_lipsync_shot",

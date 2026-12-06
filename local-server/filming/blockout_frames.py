@@ -11,6 +11,13 @@ def mode(env=None):
     v = str(env.get("STUDIO_BLOCKOUT_FRAMES") or "").strip().lower()
     return v if v in MODES else "legacy"
 
+def draft_on(env=None):
+    env = os.environ if env is None else env
+    return str(env.get("STUDIO_PREVIS_DRAFT") or "").strip().lower() == "on"
+
+def use_draft(env=None):
+    return mode(env) == "shadow" and draft_on(env)
+
 def lock_threshold(env=None):
     env = os.environ if env is None else env
     if str(env.get("STUDIO_LOCK_QC") or "").strip().lower() != "gate":
@@ -31,7 +38,8 @@ def prepare(scene, workdir, env=None, render=None, caps=None, ffprobe=None):
     out = {"mode": m, "first_frame": None, "upload": None, "check": None, "fallback": None}
     if m == "legacy":
         return out
-    render = render or blender.render
+    if render is None:
+        render = (lambda sc, wd: blender.render(sc, wd, draft=True)) if use_draft(env) else blender.render
     try:
         r = render(scene, workdir)
     except Exception as e:

@@ -4,6 +4,8 @@ import re
 import struct
 import subprocess
 
+from . import clearance
+
 FPS = 24
 DUR_MIN, DUR_MAX = 2, 15
 MAX_UPLOAD = 20 * 1024 * 1024
@@ -63,7 +65,12 @@ def spec(scene, caps=None):
         bind[kind] = b
         if st == "untested":
             warnings.append("%s_untested" % kind)
-    return {"size": size, "fps": FPS, "dur": dur, "outputs": outputs, "bind": bind, "warnings": warnings}
+    out = {"size": size, "fps": FPS, "dur": dur, "outputs": outputs, "bind": bind, "warnings": warnings}
+    if clearance.enabled() and isinstance(scene.get("objs"), list):
+        out["clearance"] = clearance.check(scene)["issues"]
+        if out["clearance"]:
+            warnings.append("clearance")
+    return out
 
 def _png_size(path):
     with open(path, "rb") as fh:

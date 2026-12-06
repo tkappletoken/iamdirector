@@ -4,7 +4,7 @@ import os
 import shutil
 import subprocess
 
-from . import blockout, camera_path, shots
+from . import blockout, camera_path, lights, pose, prop_shapes, shots
 
 FPS = 24
 APP = "/Applications/Blender.app/Contents/MacOS/Blender"
@@ -36,9 +36,17 @@ def to_b(p):
 def _rot_b(r):
     return [math.radians(r[0]), math.radians(-r[2]), math.radians(r[1])]
 
+def _mesh_part(p, color):
+    pos, _n, idx = prop_shapes.mesh(p)
+    return {"shape": "ramp", "verts": [to_b(v) for v in pos], "faces": [idx[i:i + 3] for i in range(0, len(idx), 3)], "color": color}
+
 def _parts(o):
     w, h, d = o["size"]
     k = o["kind"]
+    if k == "prop" and o.get("parts"):
+        return [_mesh_part(p, p.get("color")) for p in o["parts"]]
+    if k == "char" and o.get("pose"):
+        return [_mesh_part(p, None) for p in pose.parts(h, o["pose"], o.get("hip"), o.get("rest"))]
     if k == "char":
         return [{"shape": "box", "size": [pw, pd, ph], "z": y} for _n, (pw, ph, pd), y in figure_parts(h)]
     if k == "floor":
@@ -53,7 +61,9 @@ def _parts(o):
         return [{"shape": "ramp", "verts": vs, "faces": [[0, 1, 2], [3, 5, 4], [0, 3, 4, 1], [1, 4, 5, 2], [0, 2, 5, 3]]}]
     return [{"shape": "box", "size": [w, d, h], "z": h / 2}]
 
-def prepare(scene):
+DRAFT = {"pct": 50, "step": 2, "eevee_samples": 4}
+
+def prepare(scene, draft=False):
     if "plan" in scene.get("cam", {}) and not scene["cam"].get("keys"):
         scene = camera_path.apply(scene)[0]
     size = blockout.export_size(scene.get("aspect"))
@@ -76,8 +86,16 @@ def prepare(scene):
         for tr in o["track"][:1]:
             for c in (cam[0], cam[-1]):
                 far = max(far, math.dist(tr["loc"], c["loc"]))
-    return {"w": size["w"], "h": size["h"], "fps": FPS, "frames": frames, "objs": objs, "cam": cam,
-            "depth": {"near": 0.1, "far": round(far * 1.5, 3)}}
+    out = {"w": size["w"], "h": size["h"], "fps": FPS, "frames": frames, "objs": objs, "cam": cam,
+           "depth": {"near": 0.1, "far": round(far * 1.5, 3)}}
+    if scene.get("lights"):
+        L = lights.resolve(lights.normalize(scene["lights"]))
+        out["lights"] = {"suns": [dict(l, dir=to_b(l["dir"])) for l in L["lights"]], "ambient": L["ambient"]}
+    if (scene["cam"].get("plan") or {}).get("dof") or scene["cam"].get("dof"):
+        out["dof"] = {"fstop": 2.8, "focus": [round(math.dist(c["loc"], c["look"]), 4) for c in cam]}
+    if draft:
+        out["draft"] = dict(DRAFT)
+    return out
 
 BPY = r'''
 import bpy, json, math, os, sys
@@ -100,6 +118,15 @@ def material(hexv):
     m = bpy.data.materials.new("m" + hexv)
     rgb = [lin(int(hexv[i:i + 2], 16) / 255) for i in (1, 3, 5)]
     m.diffuse_color = rgb + [1.0]
+    if D.get("lights"):                   # A9：Eevee 讀節點樹的 Base Color（Workbench 照舊讀 diffuse_color，沒有燈光的場景不碰）
+        try:
+            m.use_nodes = True
+        except (AttributeError, TypeError):
+            pass
+        for n in (m.node_tree.nodes if m.node_tree else []):
+            if n.type == "BSDF_PRINCIPLED":
+                n.inputs["Base Color"].default_value = rgb + [1.0]
+                n.inputs["Roughness"].default_value = 0.85
     return m
 
 def keyframe(ob, tr, f):
@@ -130,7 +157,7 @@ for o in D["objs"]:
             ob.scale = part["size"]
             ob.location = (0, 0, part["z"])
         sc.collection.objects.link(ob)
-        ob.data.materials.append(mat)
+        ob.data.materials.append(material(part["color"]) if part.get("color") else mat)
         ob.parent = root
     for i, tr in enumerate(o["track"]):
         keyframe(root, tr, i + 1)
@@ -151,16 +178,53 @@ for i, c in enumerate(D["cam"]):
     cam.keyframe_insert("location", frame=f)
     cam.keyframe_insert("rotation_quaternion", frame=f)
     cd.keyframe_insert("lens", frame=f)
+    if D.get("dof"):
+        cd.dof.use_dof, cd.dof.aperture_fstop = True, D["dof"]["fstop"]
+        cd.dof.focus_distance = D["dof"]["focus"][i]
+        cd.dof.keyframe_insert("focus_distance", frame=f)
 
 # 灰模畫面：Workbench（不要光影、只要形狀與分色）
 sc.render.engine = "BLENDER_WORKBENCH"
 sh = sc.display.shading
 sh.light, sh.color_type = "STUDIO", "MATERIAL"
+if D.get("dof"):
+    sh.use_dof = True                     # Workbench 的景深要另外打開（照攝影機的 dof 設定）
 world = bpy.data.worlds.new("w")
 sc.world = world
 world.color = (0.08, 0.09, 0.1)
+if D.get("lights"):
+    # 燈光預設（A9）：Eevee＋太陽燈，環境光＝世界顏色×強度；方向＝從主體指向燈（太陽燈的 -Z 朝向主體）
+    for eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+        try:
+            sc.render.engine = eng
+            break
+        except TypeError:
+            continue
+    for k, L in enumerate(D["lights"]["suns"]):
+        ld = bpy.data.lights.new("sun%d" % k, "SUN")
+        ld.energy = L["energy"]
+        ld.color = [lin(int(L["color"][i:i + 2], 16) / 255) for i in (1, 3, 5)]
+        lo = bpy.data.objects.new("sun%d" % k, ld)
+        sc.collection.objects.link(lo)
+        lo.rotation_mode = "QUATERNION"
+        lo.rotation_quaternion = Vector(L["dir"]).to_track_quat("Z", "Y")
+    A = D["lights"]["ambient"]
+    world.color = [lin(int(A["color"][i:i + 2], 16) / 255) * A["energy"] for i in (1, 3, 5)]
+if D.get("draft"):
+    # 草稿（A11）：一半解析度、隔一格渲染（最後一格另外補）、Eevee 少取樣；放大與補格交給 render() 的 ffmpeg
+    sc.render.resolution_percentage = D["draft"]["pct"]
+    sc.frame_step = D["draft"]["step"]
+    for k in ("eevee",):
+        try:
+            getattr(sc, k).taa_render_samples = D["draft"]["eevee_samples"]
+        except AttributeError:
+            pass
 sc.render.filepath = os.path.join(OUT, "frames", "f_####")
 bpy.ops.render.render(animation=True)
+if D.get("draft") and (D["frames"] - 1) % D["draft"]["step"]:
+    sc.frame_set(D["frames"])
+    sc.render.filepath = os.path.join(OUT, "frames", "f_%04d.png" % D["frames"])
+    bpy.ops.render.render(write_still=True)
 
 # 深度圖：Eevee＋材質覆寫（顏色＝攝影機距離，近白遠黑），不用合成器
 for eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
@@ -202,11 +266,11 @@ def h264_encoder(ffmpeg):
                          stdin=subprocess.DEVNULL).stdout
     return "libx264" if " libx264 " in enc else "h264_videotoolbox" if "h264_videotoolbox" in enc else None
 
-def render(scene, outdir, blender=None, ffmpeg="ffmpeg", timeout=900, on_start=None):
+def render(scene, outdir, blender=None, ffmpeg="ffmpeg", timeout=900, on_start=None, draft=False):
     blender = blender or find()
     if not blender:
         raise BlenderError("找不到 Blender")
-    data = prepare(scene)
+    data = prepare(scene, draft=draft)
     os.makedirs(outdir, exist_ok=True)
     sp, dp, lp = (os.path.join(outdir, n) for n in ("blockout_bpy.py", "scene.json", "blender.log"))
     with open(sp, "w", encoding="utf-8") as fh:
@@ -231,16 +295,43 @@ def render(scene, outdir, blender=None, ffmpeg="ffmpeg", timeout=900, on_start=N
     first, last = os.path.join(fr, "f_0001.png"), os.path.join(fr, "f_%04d.png" % data["frames"])
     files = {"first_frame": os.path.join(outdir, "first_frame.png"), "last_frame": os.path.join(outdir, "last_frame.png"),
              "depth": os.path.join(outdir, "depth.png"), "ref_video": os.path.join(outdir, "ref_video.mp4")}
-    shutil.copyfile(first, files["first_frame"])
-    shutil.copyfile(last, files["last_frame"])
     enc = h264_encoder(ffmpeg)
     if not enc:
         raise BlenderError("ffmpeg 沒有 H.264 編碼器")
-    r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-framerate", str(FPS), "-i",
-                        os.path.join(fr, "f_%04d.png"), "-c:v", enc, "-pix_fmt", "yuv420p", files["ref_video"]],
-                       capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-    if r.returncode:
+    if draft:
+        _draft_finish(data, fr, files, ffmpeg, enc, timeout)
+        r = None
+    else:
+        shutil.copyfile(first, files["first_frame"])
+        shutil.copyfile(last, files["last_frame"])
+        r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-framerate", str(FPS), "-i",
+                            os.path.join(fr, "f_%04d.png"), "-c:v", enc, "-pix_fmt", "yuv420p", files["ref_video"]],
+                           capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    if r is not None and r.returncode:
         raise BlenderError("灰模片編碼失敗：%s" % r.stderr[-300:])
     with open(os.path.join(outdir, "done.json"), encoding="utf-8") as fh:
         done = json.load(fh)
     return {"files": files, "pid": p.pid, "blender": done.get("blender"), "log": lp}
+
+def _draft_finish(data, fr, files, ffmpeg, enc, timeout):
+    w, h, n, step = data["w"], data["h"], data["frames"], data["draft"]["step"]
+    seq = os.path.join(fr, "seq")
+    os.makedirs(seq, exist_ok=True)
+    done = list(range(1, n + 1, step))
+    for k, f in enumerate(done):
+        os.link(os.path.join(fr, "f_%04d.png" % f), os.path.join(seq, "s_%04d.png" % (k + 1)))
+    up = "scale=%d:%d:flags=bicubic" % (w, h)
+
+    def ff(args, what):
+        r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y"] + args, capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+        if r.returncode:
+            raise BlenderError("草稿%s失敗：%s" % (what, r.stderr[-300:]))
+    ff(["-i", os.path.join(fr, "f_0001.png"), "-vf", up, files["first_frame"]], "首幀放大")
+    ff(["-i", os.path.join(fr, "f_%04d.png" % n), "-vf", up, files["last_frame"]], "尾幀放大")
+    tmp = files["depth"] + ".half.png"
+    os.replace(files["depth"], tmp)
+    ff(["-i", tmp, "-vf", up, files["depth"]], "深度圖放大")
+    os.remove(tmp)
+    ff(["-framerate", "%g" % (FPS / step), "-i", os.path.join(seq, "s_%04d.png"),
+        "-vf", up + ",fps=%d" % FPS, "-frames:v", str(n), "-c:v", enc, "-pix_fmt", "yuv420p", files["ref_video"]], "灰模片編碼")

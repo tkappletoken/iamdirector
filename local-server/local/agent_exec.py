@@ -536,6 +536,8 @@ def _render_bg(data_dir, run, scenes, *, env, render, caps, ffprobe, ffmpeg):
                 kw = {"on_start": pids.append}
                 if render is None:
                     kw["ffmpeg"] = ffmpeg or "ffmpeg"
+                    if blockout_frames.use_draft(env):
+                        kw["draft"] = True
                 return (render or blender.render)(scene, outdir, **kw)
             prep = blockout_frames.preparer(wd, env, rfn, caps, ffprobe)
             for key in sorted(scenes):

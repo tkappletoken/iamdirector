@@ -45,6 +45,9 @@ def sha256_file(path):
     return h.hexdigest()
 import approvals
 import cast_refs
+import sfx_library
+import post_fx
+import video_edit
 import templates
 import twist
 import page_strip
@@ -52,15 +55,50 @@ import qc
 import sqlite_store
 import storyboard
 import studio_store
+import agent_tx
+import scene_spec
+import text_prop
 import film_settings
 import chat_thread
 import work_frames
 import provider_registry
 import studio_tools
+import line_timing
+import scene_angles
 import takes
 import gen_retry
+import job_timings
 import upstream
 from upstream import ConsoleError, Cred, retry_field, with_hint
+
+MOTION_DIR = os.path.join(ROOT, "motion_templates")
+
+def _mt():
+    cli = os.path.join(ROOT, "cli")
+    if cli not in sys.path:
+        sys.path.insert(0, cli)
+    from appletoken.core import motion_templates
+    return motion_templates
+
+def _pc():
+    cli = os.path.join(ROOT, "cli")
+    if cli not in sys.path:
+        sys.path.insert(0, cli)
+    from appletoken.core import prompt_clean
+    return prompt_clean
+
+def _motion_resolve(body):
+    mt = _mt()
+
+    def url_for(tid):
+        path = os.path.join(MOTION_DIR, tid + ".mp4")
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            raise mt.MotionError(503, "這個版本的 App 沒附動作模板「%s」" % tid)
+        return "data:video/mp4;base64," + base64.b64encode(raw).decode("ascii")
+    return mt.resolve(body, url_for)
 
 DEFAULT_BASE = "https://appletoken.app/v2"
 TIMEOUT = 15
@@ -117,6 +155,7 @@ SHA_SRC = re.compile(r"^/api/(?:audio/content|local/media)\?sha=([0-9a-f]{64})$"
 CONFIRM_BUDGET = 100
 MODELS_TTL = 60.0
 SB_QUOTE_TTL = 1800
+TEXT_PROP_POST = ("/api/text-prop/quote", "/api/text-prop")
 QUOTE_TTL = 3600
 BODY_MAX = 512 * 1024
 AUDIO_DATA = re.compile(r"^data:audio/(webm|ogg|wav|x-wav|wave)(?:;codecs=[A-Za-z0-9.,\"-]{1,40})?;base64,([A-Za-z0-9+/=]+)$")
@@ -157,6 +196,7 @@ LOCAL_API = (
     "/api/confirm-status", "/api/charges", "/api/image-generate",
     "/api/image", "/api/transcribe",
     "/api/check-refs",
+    "/api/post_fx/suggest",
     "/api/concat",
     "/api/assets", "/api/assets/support", "/api/assets/content",
     "/api/assets/update", "/api/check-asset", "/api/qc/rating",
@@ -173,11 +213,15 @@ LOCAL_API = (
     "/api/works/quote", "/api/works/export", "/api/twist",
     "/api/works/get", "/api/works/clone",
     "/api/works/shot-edit", "/api/works/shot-move",
+    "/api/agent-tx",
+    "/api/scene-spec",
+    "/api/text-prop/quote", "/api/text-prop",
     "/api/local/engine",
     "/api/local/concat-engine",
     "/api/blocks", "/api/pipeline/preview",
     "/api/dir-controls", "/api/dir-controls/preview",
     "/api/previs-rig",
+    "/api/previs-glb",
     "/api/works/shot-dirctl",
     "/api/works/shot-blocking", "/api/previs-from-dc",
     "/api/local/agent-scope",
@@ -192,6 +236,7 @@ LOCAL_API = (
     "/api/local/chat",
     "/api/local/ui-desc", "/api/local/ui-profiles",
     "/api/local/mcp-direct",
+    "/api/sfx/file", "/api/sfx/place", "/api/sfx/beats",
     "/api/local/providers",
 )
 
@@ -222,6 +267,8 @@ AGENT_ALLOWED |= {("GET", "/api/local/agent-qc")}
 AGENT_ALLOWED |= {("GET", "/api/dir-controls"), ("POST", "/api/dir-controls/preview"), ("POST", "/api/previs-rig"),
                   ("POST", "/api/works/shot-dirctl")}
 AGENT_ALLOWED |= {("POST", "/api/works/shot-blocking")}
+AGENT_ALLOWED |= {("POST", p) for p in video_edit.ROUTES}
+AGENT_ALLOWED |= {("POST", "/api/scene-spec")}
 AGENT_ALLOWED |= {("POST", "/api/concat"), ("GET", "/api/assets"), ("POST", "/api/assets"), ("GET", "/api/assets/support"),
                   ("POST", "/api/projects/create"), ("POST", "/api/projects/rename"), ("POST", "/api/projects/items"),
                   ("POST", "/api/captions"), ("POST", "/api/assets/update"), ("POST", "/api/check-asset"),
@@ -291,6 +338,7 @@ def seam_ssim(st, video_of, prev_job, job):
 AGENT_LOOP_OFF = "Filming Agent 主迴圈沒有開（設定 agent_loop.json 或 STUDIO_LOCAL_AGENT_LOOP=on）"
 AGENT_RUN = re.compile(r"^agr_[0-9a-f]{24}$")
 AGENT_SCOPES = ("basic", "full")
+AGENT_TX_ROUTE = ("POST", "/api/agent-tx")
 AGENT_FULL = {
     ("POST", "/api/storyboard/quote"), ("POST", "/api/storyboard"),
     ("POST", "/api/audio/speech"), ("POST", "/api/audio/music"), ("GET", "/api/audio/music-status"),
@@ -298,6 +346,7 @@ AGENT_FULL = {
     ("POST", "/api/image-generate"), ("POST", "/api/image"), ("POST", "/api/qc"),
     ("POST", "/api/qc/rate"),
     ("POST", "/api/works/shot-edit"), ("POST", "/api/works/shot-move"),
+    ("POST", "/api/agent-tx"),
 }
 AGENT_SWITCHES = ("/api/local/agent-loop", "/api/local/mcp-direct", "/api/local/agent-qc", "/api/local/frame-relay",
                   "/api/local/agent-scope", "/api/local/engine", "/api/local/concat-engine", "/api/local/ui-profiles",
@@ -308,10 +357,11 @@ SPEND_TTL = 30 * 60
 MCP_PACKAGE_FILES = (
     "cli/appletoken/__init__.py",
     "cli/appletoken/core/__init__.py", "cli/appletoken/core/api.py", "cli/appletoken/core/errors.py",
-    "cli/appletoken/core/model_caps.py",
+    "cli/appletoken/core/model_caps.py", "cli/appletoken/core/audio_prompt.py", "cli/appletoken/core/motion_templates.py",
     "cli/appletoken/core/http.py", "cli/appletoken/core/poll.py", "cli/appletoken/core/preflight.py",
     "cli/appletoken/core/redact.py", "cli/appletoken/core/session.py",
     "cli/appletoken/mcp/__init__.py", "cli/appletoken/mcp/activity.py", "cli/appletoken/mcp/tools.py",
+    "cli/appletoken/mcp/lean.py",
 )
 AGENT_TOKEN_PREFIX = "iadl_"
 _AGENT_NO_CONFIRM = "本機的 Agent 不能直接確認：這張報價已經附了核准卡，使用者核准後用 submit_approved 送出"
@@ -330,6 +380,7 @@ def _shot_index(board, shot):
                 return i
     return None
 PREVIS_RIG_OFF = "3D 預演的對準角色已關閉（STUDIO_LOCAL_PREVIS_RIG=off）"
+PREVIS_GLB_OFF = "3D 預演下載 .glb 還沒開"
 BLOCKING_SYNC_OFF = "預演站位換算成導演控制還沒開（STUDIO_LOCAL_BLOCKING_SYNC=on 才有，預設關）"
 _PREVIS_KEY = re.compile(r"^[a-z0-9_-]{1,32}$")
 _PREVIS_SID = re.compile(r"^[a-z0-9]{4,}$")
@@ -351,6 +402,8 @@ MISSING = {
     "/api/upload": "本機素材改用下方的「素材」", "/api/uploads": "本機素材改用下方的「素材」",
     "/api/rates": "費率由 AppleToken 決定", "/api/timing": "測試站自用的生成耗時統計，本機不收集",
     "/api/image-task": "本機生圖不需要輪詢",
+    "/api/line-timing": "這個功能還沒開放",
+    "/api/scene-angles": "這個功能還沒開放",
     "/api/assets/mirror": "本機模式只有你自己的金鑰，不需要複製素材",
     "/api/archive": "雲端封存只在網頁版（作品存在你這台電腦，備份用「同步到雲端」）",
     "/api/youtube/status": _LOGIN, "/api/youtube/connect": _LOGIN, "/api/youtube/disconnect": _LOGIN,
@@ -449,6 +502,7 @@ class State:
         self.dirctl_lock = threading.Lock()
         self.mcp_path = os.path.join(data_dir, MCP_FILE)
         self.sb = {}
+        self.sp = {}
         self.desktop = None
         self._page = None
         self.audio = {}
@@ -842,7 +896,7 @@ class State:
     def agent_scope_info(self):
         env = os.environ.get("STUDIO_LOCAL_AGENT_SCOPE", "").strip().lower() or None
         return {"scope": self.agent_scope_now(), "setting": self.agent_scope_setting(), "env": env,
-                "choices": list(AGENT_SCOPES), "full_adds": sorted("%s %s" % x for x in AGENT_FULL)}
+                "choices": list(AGENT_SCOPES), "full_adds": sorted("%s %s" % x for x in AGENT_FULL if x != AGENT_TX_ROUTE or agent_tx.on())}
 
     def set_key(self, key):
         with self.lock:
@@ -1146,10 +1200,13 @@ class Handler(BaseHTTPRequestHandler):
             self.who = "agent"
         else:
             return self._plain(401, "missing local token")
-        allowed = AGENT_ALLOWED | AGENT_FULL if st.agent_scope_now() == "full" else AGENT_ALLOWED
+        full = AGENT_FULL if agent_tx.on() else AGENT_FULL - {AGENT_TX_ROUTE}
+        allowed = AGENT_ALLOWED | full if st.agent_scope_now() == "full" else AGENT_ALLOWED
+        if not scene_spec.on():
+            allowed = allowed - {("POST", "/api/scene-spec")}
         want = (self.command if self.command != "HEAD" else "GET", path)
         if want not in allowed:
-            if want in AGENT_FULL:
+            if want in full:
                 return self._json(403, {"error": "這一項要到設定開「Agent 可用全部功能」才能用（目前是基本範圍）",
                                         "agent_scope": "basic"})
             return self._json(403, {"error": "本機的 Agent 只能報價、查詢、建作品和送出已核准的卡；"
@@ -1297,7 +1354,8 @@ class Handler(BaseHTTPRequestHandler):
             "email": "", "name": "本機", "login_source": "local", "local": True,
             "has_password": False, "subscription_open": False, "points_enabled": False,
             "api_base": st.base, "api_is_public": st.base == DEFAULT_BASE,
-            "api": list(LOCAL_API), "missing": dict(MISSING),
+            "api": [p for p in LOCAL_API if (p not in sfx_library.API or sfx_library.on()) and (p != "/api/agent-tx" or agent_tx.on())
+                    and (p != "/api/scene-spec" or scene_spec.on()) and (p not in TEXT_PROP_POST or text_prop.on())], "missing": dict(MISSING),
             "cast_refs": cast_refs.mode(),
         }
         if os.environ.get("STUDIO_LOCAL_MOTION_PICK", "on").strip().lower() != "off":
@@ -1314,6 +1372,40 @@ class Handler(BaseHTTPRequestHandler):
             manifest["key_autosave"] = True
         if os.environ.get("SPINE_AUTO_QUOTE", "off").strip().lower() == "on":
             manifest["spine_auto_quote"] = True
+        for env, key in (("STUDIO_MOTION_REF", "motion_ref"), ("STUDIO_AUDIO_PROMPT_FIELDS", "audio_prompt_fields"),
+                         ("STUDIO_ETA_HINT", "eta_hint")):
+            if os.environ.get(env, "off").strip().lower() == "on":
+                manifest[key] = True
+        if cast_refs.labels_on():
+            manifest["ref_labels"] = True
+        if text_prop.on():
+            manifest["text_prop_ai"] = True
+        if cast_refs.profile_on():
+            manifest["cast_profile"] = True
+        if sfx_library.on():
+            manifest["sfx"] = sfx_library.catalog()
+        if video_edit.routes_on(web=False):
+            manifest["api"] += list(video_edit.ROUTES)
+        if video_edit.local_on():
+            manifest["video_edit"] = True
+        if video_edit.segfix_on():
+            manifest["segment_fix"] = True
+        if manifest.get("motion_ref"):
+            manifest["motion_templates"] = _mt().listing()
+        if storyboard.script_first_on():
+            manifest["script_first"] = True
+        if _pc().mode() == "on":
+            manifest["prompt_clean"] = True
+        if line_timing.mode() == "on":
+            manifest["missing"].pop("/api/line-timing", None)
+            manifest["api"].append("/api/line-timing")
+            manifest["line_timing"] = True
+        if scene_angles.mode() == "on":
+            manifest["missing"].pop("/api/scene-angles", None)
+            manifest["api"].append("/api/scene-angles")
+            manifest["scene_angles"] = True
+        if post_fx.enabled():
+            manifest["post_fx"] = True
         web = os.environ.get("STUDIO_PUBLIC_ORIGIN", "").strip().rstrip("/")
         if re.match(r"^https?://[A-Za-z0-9.:-]+$", web):
             manifest["web_origin"] = web
@@ -1462,6 +1554,7 @@ class Handler(BaseHTTPRequestHandler):
                     s = st.call("/videos/" + vid)
                     if isinstance(s, dict) and s.get("status") == "completed":
                         self._land_later(vid)
+                        self._eta(lambda c, _u: job_timings.note_local_done(c, vid, s))
                     retry = self._gen_retry_hook(vid, s)
                     if retry is not None:
                         s = dict(s, retry=retry)
@@ -1520,6 +1613,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._store_get(q)
         if path == "/api/audio/content":
             return self._audio_content(one("sha"))
+        if path == "/api/sfx/file" and sfx_library.on():
+            try:
+                raw, mime, _it = sfx_library.read(one("id"))
+            except sfx_library.SfxError as e:
+                return self._json(e.code, {"error": e.msg})
+            return self._send(200, raw, mime)
         if path == "/api/local/work-bundle":
             return self._work_bundle(one("project_id"))
         if path == "/api/local/media":
@@ -1587,6 +1686,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._dirctl_preview(body)
         if path == "/api/previs-rig":
             return self._previs_rig(body)
+        if path in video_edit.ROUTES and video_edit.routes_on(web=False):
+            return self._video_edit(path, body)
+        if path == "/api/previs-glb":
+            return self._previs_glb(body)
         if path == "/api/works/shot-dirctl":
             return self._shot_dirctl(body)
         if path == "/api/works/shot-blocking":
@@ -1754,6 +1857,20 @@ class Handler(BaseHTTPRequestHandler):
                 if any(per):
                     return self._work_create_framed(body.get("name"), shots, per)
             return self._store(studio_store.create_work, body.get("name"), shots)
+        if path == "/api/agent-tx" and agent_tx.on():
+            may = None if self._human() else (lambda k: k.startswith("sb_"))
+            return self._store(agent_tx.api, body, may)
+        if path == "/api/scene-spec" and scene_spec.on():
+            if scene_spec.build_on() and "build" in body and body.get("save") is not None:
+                if not self._human() and self.state.agent_scope_now() != "full":
+                    return self._json(403, {"error": "這一項要到設定開「Agent 可用全部功能」才能用（目前是基本範圍）",
+                                            "agent_scope": "basic"})
+                try:
+                    scene_spec.save_key(body)
+                except scene_spec.SpecError as e:
+                    return self._json(e.code, {"error": {"code": e.kind, "message": e.message}})
+                return self._store(lambda c, u: scene_spec.api(body, save=lambda k, v: studio_store.kv_put(c, u, k, v))[1])
+            return self._json(*scene_spec.api(body))
         if path in ("/api/works/shot-edit", "/api/works/shot-move"):
             pid = str(body.get("project_id") or "")
             try:
@@ -1813,6 +1930,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._cast_image(body)
         if path == "/api/concat":
             return self._concat(body)
+        if path == "/api/post_fx/suggest":
+            if not post_fx.enabled():
+                return self._json(404, {"error": "這個功能還沒開放"})
+            try:
+                return self._json(200, post_fx.payload(body))
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
         if path == "/api/check-refs":
             refs = body.get("input_references")
             return self._json(200, studio_tools.check_references(body.get("model"), refs if isinstance(refs, list) else []))
@@ -1824,14 +1948,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._storyboard_quote(body)
         if path == "/api/storyboard":
             return self._storyboard(body)
+        if path in TEXT_PROP_POST and text_prop.on():
+            if not self._human():
+                return self._json(403, {"error": "這一項只給你本人在預演編輯器裡用"})
+            return self._text_prop_quote(body) if path == "/api/text-prop/quote" else self._text_prop(body)
         if path == "/api/audio/speech":
             return self._audio(body, "tts")
         if path == "/api/audio/music":
             return self._audio(body, "music")
+        if path in ("/api/sfx/place", "/api/sfx/beats") and sfx_library.on():
+            try:
+                if path == "/api/sfx/beats":
+                    return self._json(200, sfx_library.beats(body.get("onsets"), body.get("fps")))
+                raw, mime, it = sfx_library.read(body.get("id"))
+            except sfx_library.SfxError as e:
+                return self._json(e.code, {"error": e.msg})
+            return self._json(200, {"id": it["id"], "name": it["name"], "seconds": it["seconds"],
+                                    "audio": self._store_audio(raw, mime)})
         if path == "/api/export":
             return self._export_start(body)
         if path == "/api/local/work-import":
             return self._work_import(body)
+        if path == "/api/line-timing" and line_timing.mode() == "on":
+            return self._json(*line_timing.analyze(body))
+        if path == "/api/scene-angles" and scene_angles.mode() == "on":
+            return self._json(*scene_angles.plan(body))
         if path == "/api/parse-shots":
             text = body.get("text") or ""
             if not text and isinstance(body.get("story"), str):
@@ -2043,8 +2184,10 @@ class Handler(BaseHTTPRequestHandler):
     def _cast_prepare(self, body):
         if body.get("cast") is None and "cast_shot" not in body and "controls" not in body:
             return body, None, None
-        return cast_refs.prepare(body, lambda: self.state.db.run(
-            lambda c, u: studio_store.kv_get(c, u, cast_refs.STORE_KEY))["value"])
+        return cast_refs.prepare(body, self._cast_load)
+
+    def _cast_load(self):
+        return self.state.db.run(lambda c, u: studio_store.kv_get(c, u, cast_refs.STORE_KEY))["value"]
 
     def _cast_shadow(self, shadow, got, path):
         try:
@@ -2059,7 +2202,17 @@ class Handler(BaseHTTPRequestHandler):
         body.pop("payer", None)
         if upstream.bad_seconds(body):
             return self._json(400, {"error": upstream.SECONDS_HINT})
+        body, rights_err = cast_refs.rights_check(body, self._cast_load)
+        if rights_err:
+            return self._json(400, rights_err)
         body, shadow, cast_info = self._cast_prepare(body)
+        try:
+            body = _motion_resolve(body)
+        except Exception as e:
+            if not hasattr(e, "msg"):
+                raise
+            return self._json(e.code, {"error": e.msg})
+        body = cast_refs.with_ref_labels(body)
         try:
             r = self.state.call("/quote", payload=body)
         except ConsoleError as e:
@@ -2077,7 +2230,21 @@ class Handler(BaseHTTPRequestHandler):
             if shadow is not None:
                 cast_info["shadow"] = self._cast_shadow(shadow, r, "/quote")
             out["cast_refs"] = cast_info
+        if out.get("est_seconds") is None:
+            est = self._eta(lambda c, _u: job_timings.estimate(c, body, local=True))
+            if est:
+                out["est_seconds"] = est["est_seconds"]
+                out["time_basis"] = job_timings.basis(est)
         return self._json(200, out)
+
+    def _eta(self, fn):
+        if os.environ.get("STUDIO_ETA_HINT", "off").strip().lower() != "on":
+            return None
+        try:
+            return self.state.db.run(fn)
+        except Exception as e:
+            sys.stderr.write("[timings] %s\n" % type(e).__name__)
+            return None
 
     def _generate(self, body):
         st = self.state
@@ -2096,7 +2263,18 @@ class Handler(BaseHTTPRequestHandler):
             want_card = True
         if upstream.bad_seconds(body):
             return self._json(400, {"error": upstream.SECONDS_HINT})
+        body, rights_err = cast_refs.rights_check(body, self._cast_load)
+        if rights_err:
+            return self._json(400, rights_err)
         body, shadow, cast_info = self._cast_prepare(body)
+        try:
+            body = _motion_resolve(body)
+        except Exception as e:
+            if not hasattr(e, "msg"):
+                raise
+            return self._json(e.code, {"error": e.msg})
+        body = cast_refs.with_ref_labels(body)
+        body, clean_info = _pc().prepare(body)
         want_sheet = bool(body.get("require_confirmation"))
         try:
             sheet = st.call("/videos/generations", payload=dict(body, require_confirmation=True),
@@ -2128,6 +2306,8 @@ class Handler(BaseHTTPRequestHandler):
             out = dict(sheet, payer="own_key", provider=src or "appletoken")
             if cast_info is not None:
                 out["cast_refs"] = cast_info
+            if clean_info is not None:
+                out["prompt_clean"] = clean_info
             if want_card:
                 out["approval"] = self._card_for_quote(qid, cost, open_ended, body, sheet, src=src)
                 if self._direct_refused(out["approval"]):
@@ -2140,6 +2320,84 @@ class Handler(BaseHTTPRequestHandler):
                                        "從你自己的 AppleToken 額度照實際扣。")
             return self._json(200, out)
         return self._confirm(qid, True)
+
+    def _video_edit(self, path, body):
+        if path == "/api/video-edit/plan":
+            try:
+                return self._json(200, video_edit.plan(body.get("text")))
+            except video_edit.EditError as e:
+                return self._json(e.code, {"error": e.msg})
+        st = self.state
+        kinds = video_edit.kinds_on(web=False)
+        measured = None
+        aid = video_edit.needs_source(body) if set(video_edit.KINDS) & kinds else None
+        if aid is not None and ASSET_ID.match(aid):
+            try:
+                secs = video_edit.mp4_seconds(self._original(aid)[0])
+            except (ConsoleError, OSError) as e:
+                sys.stderr.write("[video-edit] 量原片秒數失敗 %s：%s\n" % (aid, type(e).__name__))
+                secs = None
+            measured = (secs, "original") if secs else None
+        srule = None
+        seg = video_edit.segment_model(body) if video_edit.SEGMENT in kinds else None
+        if seg:
+            try:
+                listing, _stale = st.models_cached()
+            except ConsoleError:
+                listing = None
+            srule = studio_tools.seconds_rule(seg[0], video_edit.catalog_row(listing, seg[0]), frames=seg[1])
+        try:
+            payload, info = video_edit.build(body, catalog=None, kinds=kinds, measured=measured, segment_rule=srule,
+                                             frames_fn=templates._model_caps().frames_payload if seg else None)
+            max_points = video_edit._dec(body.get("max_points"))
+            quoted = video_edit._dec(body.get("quoted_points"))
+        except video_edit.EditError as e:
+            return self._json(e.code, {"error": e.msg})
+        try:
+            sheet = st.call("/videos/generations", payload=dict(payload, require_confirmation=True),
+                            timeout=GENERATE_TIMEOUT)
+        except ConsoleError as e:
+            return self._err(e)
+        if not (isinstance(sheet, dict) and sheet.get("quote_id") and isinstance(sheet.get("estimate"), dict)):
+            out = dict(sheet) if isinstance(sheet, dict) else {"data": sheet}
+            return self._json(502, dict(out, error="拿不到報價，沒有送出"))
+        qid = str(sheet["quote_id"])
+        pts = sheet["estimate"].get("points")
+        with st.lock:
+            st.quotes[qid] = {"open_ended": True, "status": "quoted", "t": time.monotonic()}
+
+        def cancel():
+            with st.lock:
+                q = st.quotes.get(qid)
+                if q:
+                    q["status"] = "cancelled"
+            try:
+                st.call("/videos/generations", payload={"quote_id": qid, "confirm": False},
+                        timeout=min(GENERATE_TIMEOUT, CONFIRM_BUDGET))
+            except ConsoleError as e:
+                sys.stderr.write("[video-edit] 取消報價失敗 %s：%s\n" % (qid, e.code))
+        try:
+            cap = video_edit.cap_for(pts, max_points, quoted)
+            points = video_edit.check_cap(pts, cap)
+        except video_edit.EditError as e:
+            cancel()
+            return self._json(e.code, {"error": e.msg, "points": str(pts) if pts is not None else None,
+                                       "edit": info, "sent": False})
+        out = {"edit": info, "points": str(points), "cap_points": str(cap), "payer": "own_key"}
+        if body.get("quote_only"):
+            cancel()
+            return self._json(200, dict(out, quoted=True))
+        sent = {}
+
+        def capture(code, obj, set_cookie=None):
+            sent["code"], sent["obj"] = code, obj
+        self._json = capture
+        try:
+            self._confirm(qid, True)
+        finally:
+            del self._json
+        r = sent.get("obj") if isinstance(sent.get("obj"), dict) else {"data": sent.get("obj")}
+        return self._json(sent.get("code", 500), dict(r, **out))
 
     def _confirm(self, qid, confirm):
         st = self.state
@@ -2628,6 +2886,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(501, {"error": PREVIS_RIG_OFF})
         import shot_controls
         return self._json(*shot_controls.previs_rig(body))
+
+    def _previs_glb(self, body):
+        if os.environ.get("STUDIO_PREVIS_GLB", "off").strip().lower() != "on":
+            return self._json(501, {"error": PREVIS_GLB_OFF})
+        from filming import scene_glb
+        code, out = scene_glb.respond(body)
+        if code != 200:
+            return self._json(code, out)
+        return self._send(200, out, "model/gltf-binary", {"Content-Disposition": 'attachment; filename="previs.glb"'})
 
     def _uiprofiles(self, method, body, query):
         st = self.state
@@ -4381,7 +4648,7 @@ class Handler(BaseHTTPRequestHandler):
                 c = qc.charged_of(resp)
                 if c is not None:
                     cost = (cost or 0) + c
-                shots = storyboard.parse_shots(resp, q)
+                shots = storyboard.parse_result(resp, q)
                 if shots:
                     break
         except ConsoleError as e:
@@ -4393,12 +4660,96 @@ class Handler(BaseHTTPRequestHandler):
         if not shots:
             with st.lock:
                 s["status"] = "failed"
-            return self._json(502, {"error": "AI 這次沒有拆出可用的分鏡（試了兩次）；用的是你自己的金鑰，"
+            return self._json(502, {"error": "AI 這次沒有" + storyboard.fail_what(q) + "（試了兩次）；用的是你自己的金鑰，"
                                              "AppleToken 可能已照用量收費，請換個說法再試",
                                     "payer": "own_key", "invalid_output": True})
         result = {"object": "storyboard.result", "quote_id": qid, "payer": "own_key",
-                  "model": storyboard.model_of(q), "shots": shots, "count": len(shots),
-                  "total_seconds": sum(x.get("seconds") or 0 for x in shots if isinstance(x, dict))}
+                  "model": storyboard.model_of(q), **storyboard.result_fields(shots, q)}
+        if usage:
+            result["usage"] = usage
+        if cost is not None:
+            result["upstream_cost"] = str(cost)
+        with st.lock:
+            s.update(status="done", result=result)
+        return self._json(200, result)
+
+    def _text_prop_quote(self, body):
+        st = self.state
+        try:
+            q = text_prop.check_quote(body)
+        except text_prop.TPError as e:
+            return self._json(e.code, {"error": e.message})
+        if not st.key():
+            return self._json(409, NO_KEY)
+        cap = typ = None
+        try:
+            listing, _ = st.models_cached()
+            prices = qc.unit_prices(qc.find_entry(listing, text_prop.MODEL))
+            cap, typ = text_prop.price_cap(prices, q), text_prop.typical_cost(prices, q)
+        except ConsoleError:
+            pass
+        ref = text_prop.new_ref()
+        with st.lock:
+            now = time.monotonic()
+            for k in [k for k, v in st.sp.items() if now - v["t"] > SB_QUOTE_TTL * 2]:
+                st.sp.pop(k, None)
+            st.sp[ref] = {"q": q, "t": now, "status": "quoted", "result": None}
+        return self._json(200, {
+            "object": "text_prop.confirmation", "status": "needs_confirmation", "quote_id": ref,
+            "payer": "own_key", "expires_in": SB_QUOTE_TTL,
+            "estimate": {"upstream_cost_max": str(cap) if cap is not None else None,
+                         "upstream_cost_typical": str(typ) if typ is not None else None}})
+
+    def _text_prop(self, body):
+        st = self.state
+        qid = body.get("quote_id")
+        if not isinstance(qid, str) or not text_prop.QUOTE_ID.match(qid):
+            return self._json(400, {"error": "這張報價不對，請重新報價"})
+        with st.lock:
+            s = st.sp.get(qid)
+            if s is None:
+                return self._json(409, {"error": "找不到這張報價，請重新報價"})
+            if s["status"] == "done":
+                return self._json(200, dict(s["result"], cached=True))
+            if not body.get("confirm"):
+                s["status"] = "cancelled"
+                return self._json(200, {"status": "cancelled", "quote_id": qid})
+            if time.monotonic() - s["t"] > SB_QUOTE_TTL:
+                return self._json(409, {"error": "這張報價已逾時，請重新報價"})
+            if s["status"] != "quoted":
+                return self._json(409, {"error": "這張報價已經送出過了"})
+            s["status"] = "running"
+        q = s["q"]
+        if not st.key():
+            with st.lock:
+                s["status"] = "quoted"
+            return self._json(409, NO_KEY)
+        prop, usage, cost = None, {}, None
+        try:
+            for _ in range(2):
+                resp = st.call("/chat/completions", payload=text_prop.chat_payload(q), timeout=GENERATE_TIMEOUT)
+                u = resp.get("usage") if isinstance(resp, dict) and isinstance(resp.get("usage"), dict) else {}
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    if isinstance(u.get(k), int):
+                        usage[k] = usage.get(k, 0) + u[k]
+                c = qc.charged_of(resp)
+                if c is not None:
+                    cost = (cost or 0) + c
+                prop = text_prop.parse_prop(resp, q)
+                if prop:
+                    break
+        except ConsoleError as e:
+            with st.lock:
+                s["status"] = "quoted"
+            if e.timed_out:
+                return self._json(504, {"error": "逾時了，請再試一次", "payer": "own_key", "timed_out": True})
+            return self._err(e, payer="own_key")
+        if not prop:
+            with st.lock:
+                s["status"] = "failed"
+            return self._json(502, {"error": "這次沒做出來（試了兩次）；用的是你自己的金鑰，可能已照用量收費，換個說法再試",
+                                    "payer": "own_key", "invalid_output": True})
+        result = {"object": "text_prop.result", "quote_id": qid, "payer": "own_key", "prop": prop}
         if usage:
             result["usage"] = usage
         if cost is not None:
@@ -4633,7 +4984,8 @@ class Handler(BaseHTTPRequestHandler):
         if seam_applied:
             out["film_settings"] = seam_applied
         try:
-            note = export_spec.pipeline_note(req, st.engine_now(), container, os.path.join(ROOT, "fonts"))
+            note = export_spec.pipeline_note(req, post_fx.engine_for(req.get("pipeline"), st.engine_now()), container,
+                                             os.path.join(ROOT, "fonts"))
         except Exception as e:
             note = {"pipeline_ignored": "unchecked", "pipeline_error": type(e).__name__} if req.get("pipeline") else None
         if note:
@@ -4771,7 +5123,7 @@ class Handler(BaseHTTPRequestHandler):
                                                 fontsdir=fontsdir if fontsdir and os.path.isdir(fontsdir) else None,
                                                 container=container,
                                                 caption_fontsdir=os.path.join(ROOT, "fonts"),
-                                                engine=st.engine_now())
+                                                engine=post_fx.engine_for(req.get("pipeline"), st.engine_now()))
                 finally:
                     shutil.rmtree(work, ignore_errors=True)
             keep = ("state", "error", "duration", "bytes", "srt", "size", "warnings", "models", "captions_burned", "qc")
