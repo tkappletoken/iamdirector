@@ -64,8 +64,32 @@ def _pos(v):
         return None
     return f if f > 0 and not isinstance(v, bool) else None
 
-def seconds_rule(model, constraints=None):
-    c = constraints if isinstance(constraints, dict) else {}
+_SECONDS_KEYS = (("allowed_seconds", "allowedSeconds"), ("min_seconds", "minSeconds"),
+                 ("max_seconds", "maxSeconds"), ("default_seconds", "defaultSeconds"))
+
+def seconds_constraints(constraints, frames=None):
+    def keys(o):
+        o = o if isinstance(o, dict) else {}
+        out = {}
+        for snake, camel in _SECONDS_KEYS:
+            v = o.get(snake) if o.get(snake) is not None else o.get(camel)
+            if v is not None:
+                out[snake] = v
+        return out
+    raw = constraints if isinstance(constraints, dict) else {}
+    c = keys(raw)
+    modes = raw.get("modes") if isinstance(raw.get("modes"), dict) else {}
+    sub = keys(modes.get("first_last_frame" if frames and frames >= 2 else "first_frame")) if frames else {}
+    if sub.get("allowed_seconds"):
+        return dict(sub)
+    if sub.get("min_seconds") is not None or sub.get("max_seconds") is not None:
+        out = dict(c, **sub)
+        out.pop("allowed_seconds", None)
+        return out
+    return c
+
+def seconds_rule(model, constraints=None, frames=None):
+    c = seconds_constraints(constraints, frames)
     allow = sorted({int(x) if float(x).is_integer() else x for x in (_pos(v) for v in (c.get("allowed_seconds") or []))
                     if x is not None}) if isinstance(c.get("allowed_seconds"), list) else []
     mn, mx, df = _pos(c.get("min_seconds")), _pos(c.get("max_seconds")), _pos(c.get("default_seconds"))

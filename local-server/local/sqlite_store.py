@@ -35,6 +35,21 @@ CREATE TABLE IF NOT EXISTS studio_kv (
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   PRIMARY KEY (tenant_id, key)
 );
+-- KV 版本與還原點（跟正式站 041_kv_versions 同名同欄位；SQL 在根目錄 agent_tx.py，兩邊共用）
+CREATE TABLE IF NOT EXISTS studio_kv_versions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  existed INTEGER NOT NULL,
+  value JSONB,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  origin TEXT NOT NULL CHECK (origin IN ('write', 'delete', 'checkpoint', 'rollback')),
+  label TEXT,
+  batch TEXT,
+  undone INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS studio_kv_versions_key_idx ON studio_kv_versions (tenant_id, key, id);
 -- 核准卡與花費上限（P1，跟正式站 034_approvals 同名同欄位；SQL 在根目錄 approvals.py，兩邊共用）
 CREATE TABLE IF NOT EXISTS approval_cards (
   id TEXT PRIMARY KEY,
@@ -73,6 +88,15 @@ CREATE TABLE IF NOT EXISTS local_quotes (
   payload JSONB NOT NULL,
   upstream_cost TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+-- 每件影片的實際耗時（影片分析 P3，開關 STUDIO_ETA_HINT；跟正式站 038_job_timings 同用途，SQL 在根目錄 job_timings.py）
+CREATE TABLE IF NOT EXISTS local_timings (
+  job_id TEXT PRIMARY KEY,
+  model TEXT NOT NULL,
+  resolution TEXT,
+  seconds INTEGER,
+  elapsed_seconds INTEGER NOT NULL,
+  completed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 -- 每鏡候選與定稿、長片接力（M3，跟正式站 036_shot_takes 同名同欄位；SQL 在根目錄 takes.py，兩邊共用）
 CREATE TABLE IF NOT EXISTS shot_takes (

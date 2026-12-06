@@ -26,6 +26,23 @@ def _pos(o, t):
     p = sample(o, t)["p"]
     return p, o["size"][1]
 
+def _head_pt(o, t):
+    if not o.get("pose"):
+        p, h = _pos(o, t)
+        return [p[0], p[1] + h * HEAD, p[2]]
+    from . import clearance, pose
+    s = sample(o, t)
+    a = pose.anchor(pose.parts(o["size"][1], o["pose"], o.get("hip"), o.get("rest")), "head")
+    M = clearance._rot(s["r"])
+    return [sum(M[i][j] * a[j] * s["s"][j] for j in range(3)) + s["p"][i] for i in range(3)]
+
+def _at_head(o, t, k):
+    if not o.get("pose"):
+        p, h = _pos(o, t)
+        return [p[0], p[1] + h * k, p[2]]
+    c = _head_pt(o, t)
+    return [c[0], c[1] + o["size"][1] * (k - HEAD), c[2]]
+
 def _side(pa, pb, side, min_gap=0.2):
     dx, dz = pb[0] - pa[0], pb[2] - pa[2]
     L = math.hypot(dx, dz)
@@ -69,9 +86,7 @@ def project(cam, point, aspect="16:9"):
     return (x / (tv * _aspect(aspect)), y / tv)
 
 def head(scene, who, t=0.0):
-    o = _find(scene, who)
-    p, h = _pos(o, t)
-    return [p[0], p[1] + h * HEAD, p[2]]
+    return _head_pt(_find(scene, who), t)
 
 def ots(scene, over, at, t=0.0, size="mcu", side="front", third=1 / 3, fg=0.75):
     _check_size(size, tuple(SIZE_H))
@@ -84,12 +99,15 @@ def ots(scene, over, at, t=0.0, size="mcu", side="front", third=1 / 3, fg=0.75):
     dx, dz = pb[0] - pa[0], pb[2] - pa[2]
     L = math.hypot(dx, dz)
     u = [dx / L, dz / L]
-    target = [pb[0], pb[1] + hb * EYE, pb[2]]
-    over_head = [pa[0], pa[1] + ha * HEAD, pa[2]]
+    target = _at_head(b, t, EYE)
+    over_head = _head_pt(a, t)
     sc = camera_path.subject_scale(scene)
     back = BACK * sc
     uneven = max(ha, hb) / min(ha, hb) > HEIGHT_RATIO
-    cam_y = pa[1] + ha * 0.97
+    if a.get("pose") or b.get("pose"):
+        ya, yb = over_head[1], _head_pt(b, t)[1]
+        uneven = uneven or max(ya, yb) / max(1e-6, min(ya, yb)) > HEIGHT_RATIO
+    cam_y = _at_head(a, t, 0.97)[1]
     aspect = scene.get("aspect")
 
     def search(mm_fixed=None):
@@ -180,6 +198,8 @@ def two_shot(scene, a, b, t=0.0, size="ms", side="front", mm=35):
     sc = camera_path.subject_scale(scene)
     d = max((sep + 0.9 * sc) / 2 / math.tan(h), frame_h / 2 / math.tan(v))
     eye = max(ha, hb) * 0.75
+    if oa.get("pose") or ob.get("pose"):
+        eye = max(_head_pt(oa, t)[1], _head_pt(ob, t)[1]) / HEAD * 0.75
     cam = [mid[0] + n[0] * d, eye + 0.1 * sc, mid[1] + n[1] * d]
     look = [mid[0], eye - (0.25 if size == "ms" else 0.35) * max(ha, hb), mid[1]]
     return dict(_cam(cam, look, mm), notes=[])

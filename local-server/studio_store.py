@@ -4,6 +4,8 @@ import re
 import threading
 import time
 
+import agent_tx
+
 MAX_PROJECTS = 200
 NAME_MAX = 60
 KV_MAX_BYTES = 262144
@@ -153,6 +155,8 @@ def kv_put(conn, uid, key, value):
     n = len(blob.encode("utf-8"))
     if n > KV_MAX_BYTES:
         raise StoreError(413, "too_large", "資料 %d bytes，超過 %d bytes 上限" % (n, KV_MAX_BYTES))
+    if agent_tx.on():
+        agent_tx.before_write(conn, uid, key, value)
     with conn.cursor() as cur:
         cur.execute(
             "INSERT INTO studio_kv (tenant_id, key, value, bytes, updated_by)"
@@ -164,6 +168,8 @@ def kv_put(conn, uid, key, value):
 
 def kv_delete(conn, uid, key):
     _check_key(key)
+    if agent_tx.on():
+        agent_tx.before_write(conn, uid, key, deleting=True)
     with conn.cursor() as cur:
         cur.execute("DELETE FROM studio_kv WHERE tenant_id = %s AND key = %s", (uid, key))
         return {"key": key, "deleted": cur.rowcount > 0}
@@ -230,6 +236,8 @@ def _board_cas(conn, uid, key, old, new, current_of):
     n = len(blob.encode("utf-8"))
     if n > KV_MAX_BYTES:
         raise StoreError(413, "too_large", "資料 %d bytes，超過 %d bytes 上限" % (n, KV_MAX_BYTES))
+    if agent_tx.on():
+        agent_tx.before_write(conn, uid, key, new, old=(True, old))
     with conn.cursor() as cur:
         cur.execute("UPDATE studio_kv SET value = %s::jsonb, bytes = %s, updated_by = %s, updated_at = now()"
                     " WHERE tenant_id = %s AND key = %s AND value = %s::jsonb",

@@ -30,6 +30,10 @@ from .speed import Speed
 from .cover import Cover
 from .dub_align import DubAlign
 from . import push_in as _push_in
+from .dizzy import Dizzy
+from .blink import Blink
+from .ripple import Ripple
+from .base import POST_FX_ENV, post_fx_enabled
 
 REGISTRY = {b.id: b for b in (TwistDetect, SeamCheck, Format, ClipTrim, Fps, Fit, Transition, Concat, PadBlack, WhiteFlash, MemeCaptions, VideoFade,
                               Disclosure, Subtitles, Titles, AudioClip, AudioFade, MusicDuck, Mix, Loudness, Encode)}
@@ -41,6 +45,12 @@ if _push_in.enabled():
     REGISTRY[_push_in.PushIn.id] = _push_in.PushIn
 else:
     GATED[_push_in.PushIn.id] = _push_in.ENV
+for _b in (Dizzy, Blink, Ripple):
+    if post_fx_enabled():
+        REGISTRY[_b.id] = _b
+    else:
+        GATED[_b.id] = POST_FX_ENV
+del _b
 
 ENGINES = ("legacy", "blocks", "shadow")
 ENGINE_ENV = "POSTBLOCKS_ENGINE"
@@ -129,7 +139,15 @@ def compile_custom(pipe, files, probes, caps, workdir, **kw):
         first = e
     why = type(first).__name__
     cand = [b["use"] for b in pipe["blocks"] if b.get("on", True) and getattr(REGISTRY[b["use"]], "drop_on_fail", False)]
-    tries = [[bid] for bid in cand] + ([cand] if len(cand) > 1 else [])
+    bad = []
+    if len(cand) > 1:
+        for bid in cand:
+            alone = dict(pipe, blocks=[b for b in pipe["blocks"] if b["use"] == bid or b["use"] not in cand])
+            try:
+                compile_pipeline(alone, files, probes, caps, workdir, **kw)
+            except Exception:
+                bad.append(bid)
+    tries = [[bid] for bid in cand] + ([bad] if 1 < len(bad) < len(cand) else []) + ([cand] if len(cand) > 1 else [])
     for drop in tries:
         trial = dict(pipe, blocks=[b for b in pipe["blocks"] if b["use"] not in drop])
         try:

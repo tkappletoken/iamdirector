@@ -1,4 +1,5 @@
 import math
+import os
 
 SIZE_FRAME = {"ews": (14, 24), "ws": (5, 28), "ms": (1.7, 35), "mcu": (0.95, 50), "cu": (0.5, 85), "ecu": (0.24, 100)}
 SPEED_K = {"slow": 0.6, "steady": 1, "fast": 1.6}
@@ -26,6 +27,13 @@ def vfov(mm):
 
 def _rad(d):
     return d * math.pi / 180
+
+CAM2_FLAG = "STUDIO_PREVIS_CAM2"
+EASES = ("io", "in", "out", "lin")
+
+def cam2_on(env=None):
+    env = os.environ if env is None else env
+    return str(env.get(CAM2_FLAG, "off")).strip().lower() == "on"
 
 def _ease(u):
     return u * u * (3 - 2 * u)
@@ -85,10 +93,12 @@ def cam_path(cam, ctx):
         p = [T[0], y, T[2] + 0.01] if f["top"] else _around(T, d, az, y)
         return pose(p, look or T, mm or f["mm"], f["roll"] if roll is None else roll)
 
+    EZ = {"io": _ease, "in": lambda u: u * u, "out": lambda u: u * (2 - u), "lin": lambda u: u}.get(c.get("ease"), _ease)
+
     def sweep(fn):
         for i in range(N + 1):
             u = i / N
-            at(u, fn(_ease(u)))
+            at(u, fn(EZ(u)))
     mv = c.get("move") or "static"
     d0, y0 = f["d"], f["y"]
     if mv == "dolly_in":
@@ -153,7 +163,10 @@ def cam_path(cam, ctx):
             sweep(push)
             note = "跟拍：主體還沒有移動的關鍵幀，先做成往前推；角色打好走位之後再按一次「產生」"
     elif mv == "handheld":
-        seed = [7]
+        sd = c.get("seed")
+        seed = [sd if isinstance(sd, int) and not isinstance(sd, bool) and 1 <= sd < 2147483647 else 7]
+        sk = c.get("shake")
+        amt = sk if isinstance(sk, (int, float)) and not isinstance(sk, bool) and 0 <= sk <= 3 else 1
 
         def rnd():
             seed[0] = (seed[0] * 16807) % 2147483647
@@ -161,9 +174,9 @@ def cam_path(cam, ctx):
         M = max(4, _jround(dur * 3))
         for i in range(M + 1):
             P = _around(T, d0, 0, y0)
-            p = [P[0] + rnd() * c008, P[1] + rnd() * c005, P[2] + rnd() * c005]
-            look = [T[0] + rnd() * c006, T[1] + rnd() * c004, T[2]]
-            out.append(dict({"t": r3(dur * i / M)}, **pose(p, look, f["mm"], f["roll"] + rnd() * 1.6)))
+            p = [P[0] + rnd() * c008 * amt, P[1] + rnd() * c005 * amt, P[2] + rnd() * c005 * amt]
+            look = [T[0] + rnd() * c006 * amt, T[1] + rnd() * c004 * amt, T[2]]
+            out.append(dict({"t": r3(dur * i / M)}, **pose(p, look, f["mm"], f["roll"] + rnd() * 1.6 * amt)))
     elif mv == "dolly_zoom":
         def dz(e):
             d = d0 * (1.8 - 0.9 * e)
@@ -189,7 +202,29 @@ def cam_path(cam, ctx):
     keys = [x for i, x in enumerate(out) if i == 0 or x["t"] - out[i - 1]["t"] > 1e-4]
     return {"keys": keys, "note": note}
 
-def subject_target(scene, t, size):
+POSE_AIM_FLAG = "STUDIO_PREVIS_POSE_AIM"
+HEAD_K = 0.93
+
+def pose_aim_on(env=None):
+    env = os.environ if env is None else env
+    return str(env.get(POSE_AIM_FLAG, "off")).strip().lower() == "on"
+
+def _pose_aim(o, s, aim):
+    from . import pose
+    hd = pose.anchor(pose.parts(o["size"][1], o["pose"], o.get("hip"), o.get("rest")), "head")
+    k = aim / HEAD_K
+    v = [hd[i] * k * s["s"][i] for i in range(3)]
+    M = _rot3(s["r"])
+    return [M[i][0] * v[0] + M[i][1] * v[1] + M[i][2] * v[2] + s["p"][i] for i in range(3)]
+
+def _rot3(r):
+    a, b, c = (math.radians(v) for v in r)
+    ca, sa, cb, sb, cc, sc = math.cos(a), math.sin(a), math.cos(b), math.sin(b), math.cos(c), math.sin(c)
+    return [[cb * cc, -cb * sc, sb],
+            [ca * sc + sa * sb * cc, ca * cc - sa * sb * sc, -sa * cb],
+            [sa * sc - ca * sb * cc, sa * cc + ca * sb * sc, ca * cb]]
+
+def subject_target(scene, t, size, pose_aim=False):
     from .shots import sample
     aim = AIM.get(size, 0.8)
     pick = [o for o in scene["objs"] if o["kind"] == "char"]
@@ -198,7 +233,14 @@ def subject_target(scene, t, size):
         return [0, 1.2, 0]
     acc = [0.0, 0.0, 0.0]
     for o in lst:
-        p = sample(o, t or 0)["p"]
+        s = sample(o, t or 0)
+        p = s["p"]
+        if pose_aim and o["kind"] == "char" and o.get("pose"):
+            q = _pose_aim(o, s, aim)
+            acc[0] += q[0]
+            acc[1] += q[1]
+            acc[2] += q[2]
+            continue
         acc[0] += p[0]
         acc[2] += p[2]
         acc[1] += (o["size"][1] * aim + p[1]) if o["kind"] == "char" else (o["size"][1] * 0.6 + p[1])
@@ -216,13 +258,45 @@ def apply(scene):
         def follow(t):
             p = sample(c0, t)["p"]
             return [p[0], c0["size"][1] * 0.8 + p[1], p[2]]
-    res = cam_path(plan, {"target": subject_target(scene, 0, plan.get("size")), "dur": scene["dur"], "follow": follow,
+    res = cam_path(plan, {"target": subject_target(scene, 0, plan.get("size"), pose_aim_on()), "dur": scene["dur"], "follow": follow,
                           "scale": subject_scale(scene)})
     cam["keys"] = res["keys"] if len(res["keys"]) > 1 else []
     if res["keys"]:
         k0 = res["keys"][0]
         cam["base"] = {"p": k0["p"], "look": k0["look"], "mm": k0["mm"], "roll": k0["roll"]}
+    if plan.get("follow"):
+        cam["keys"] = follow_path(cam, scene, plan, pose_aim_on())
+        k0 = cam["keys"][0]
+        cam["base"] = {"p": k0["p"], "look": k0["look"], "mm": k0["mm"], "roll": k0["roll"]}
     return dict(scene, cam=cam), res["note"]
+
+FOLLOW_FLAG = "STUDIO_PREVIS_FOLLOW"
+FOLLOW_RATE = 6
+FOLLOW_MAX = 120
+
+def follow_on(env=None):
+    env = os.environ if env is None else env
+    return str(env.get(FOLLOW_FLAG, "off")).strip().lower() == "on"
+
+def follow_path(cam, scene, plan, pose_aim=False):
+    from .shots import sample
+    o = next(x for x in scene["objs"] if x["id"] == plan["follow"])
+    sm = plan.get("follow_smooth", 0)
+    aim = AIM.get(plan.get("size"), 0.8)
+    dur = scene["dur"]
+    n = max(2, min(FOLLOW_MAX, _jround(dur * FOLLOW_RATE)))
+    out, L = [], None
+    for i in range(n + 1):
+        t = r3(dur * i / n)
+        c = sample_cam(cam, t)
+        st = sample(o, t)
+        if pose_aim and o.get("pose"):
+            q = _pose_aim(o, st, aim)
+        else:
+            q = [st["p"][0], o["size"][1] * aim + st["p"][1], st["p"][2]]
+        L = q if L is None else [L[j] + (1 - sm) * (q[j] - L[j]) for j in range(3)]
+        out.append({"t": t, "p": [r3(v) for v in c["p"]], "look": [r3(v) for v in L], "mm": r3(c["mm"]), "roll": r3(c["roll"])})
+    return out
 
 def sample_cam(cam, t):
     from .shots import _cr, _segment

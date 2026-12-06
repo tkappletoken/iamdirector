@@ -40,8 +40,13 @@ def sample(obj, t):
     if i >= last or u == 0:
         k = ks[i]
         return {"p": list(k["p"]), "r": list(k["r"]), "s": list(k["s"])}
-    if ks[i + 1].get("e") == "io":
+    e = ks[i + 1].get("e")
+    if e == "io":
         u = _ease(u)
+    elif e == "in":
+        u = u * u
+    elif e == "out":
+        u = u * (2 - u)
 
     def at(j):
         return ks[min(max(j, 0), last)]["p"]

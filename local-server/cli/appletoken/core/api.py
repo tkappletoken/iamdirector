@@ -17,9 +17,16 @@ STORE_KEYS_MAX = 64
 USAGE_LIMIT_RE = re.compile(r"^[0-9]{1,4}$")
 PROJECT_ID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 SB_QUOTE_RE = re.compile(r"^sb_[0-9a-f]{24}$")
+SP_QUOTE_RE = re.compile(r"^sp_[0-9a-f]{24}$")
+TEXT_PROP_MAX = 60
 PROJECT_ACTIONS = ("add", "remove")
 PAYER_POINTS_ONLY_POST = ("/api/payer/key", "/api/payer/key/delete", "/api/payer/choice")
 PAYER_POINTS_ONLY_CODE = "points_only"
+CAST_CHECK_FIELD = "cast_check"
+CAST_RIGHTS_CODE = "cast_rights_required"
+REF_LABELS_FIELD = "ref_labels"
+SCENE_ANGLE_ROLES = ("front", "reverse", "left", "right", "top")
+SCENE_PANO_ROLE = "pano"
 
 WALLET_LIMIT_RE = re.compile(r"^[0-9]+$")
 WALLET_HISTORY_CLAMP = 500
@@ -195,7 +202,7 @@ class Workbench:
         return self.c.post("/api/qc", body)
 
     def storyboard_ai_quote(self, story, shots=6, style=None, video_model=None, project_id=None,
-                            payer=None, dry_run=False, director=False):
+                            payer=None, dry_run=False, director=False, script=False):
         if not isinstance(story, str) or not story.strip() or len(story.strip()) > 3000:
             raise ValidationError("story 要 1～3000 字")
         if isinstance(shots, bool) or not isinstance(shots, int) or not 1 <= shots <= 12:
@@ -216,11 +223,25 @@ class Workbench:
             body["dry_run"] = True
         if director:
             body["director"] = True
+        if script:
+            body["script"] = True
         return self.c.post("/api/storyboard/quote", body)
 
     def storyboard_ai_confirm(self, quote_id, confirm=True):
         _check(quote_id, SB_QUOTE_RE, "quote id", "^sb_[0-9a-f]{24}$")
         return self.c.post("/api/storyboard", {"quote_id": quote_id, "confirm": bool(confirm)})
+
+    def text_prop_quote(self, text, payer=None):
+        if not isinstance(text, str) or not text.strip() or len(text.strip()) > TEXT_PROP_MAX:
+            raise ValidationError("text 要 1～%d 字" % TEXT_PROP_MAX)
+        body = {"text": text.strip()}
+        if payer:
+            body["payer"] = payer
+        return self.c.post("/api/text-prop/quote", body)
+
+    def text_prop_confirm(self, quote_id, confirm=True):
+        _check(quote_id, SP_QUOTE_RE, "quote id", "^sp_[0-9a-f]{24}$")
+        return self.c.post("/api/text-prop", {"quote_id": quote_id, "confirm": bool(confirm)})
 
     def qc_rate(self, job_id, score, tags=None, comment=None):
         _check(job_id, JOB_ID_RE, "job id", "^[A-Za-z0-9_-]{1,64}$")
@@ -379,6 +400,15 @@ class Workbench:
         return self.c.post("/api/generate", {"quote_id": quote_id, "confirm": True},
                            spending=True, timeout=TIMEOUT_GENERATE)
 
+    def video_edit_plan(self, text):
+        return self.c.post("/api/video-edit/plan", {"text": text})
+
+    def video_edit(self, payload):
+        body = dict(payload)
+        _check_body(body, BODY_LIMIT_DEFAULT, "/api/video-edit")
+        return self.c.post("/api/video-edit", body, spending=not body.get("quote_only"),
+                           timeout=TIMEOUT_GENERATE)
+
     def dir_controls_get(self, full=False):
         return self.c.get("/api/dir-controls", params={"full": "1"} if full else None)
 
@@ -387,6 +417,9 @@ class Workbench:
 
     def previs_rig(self, scene, spec):
         return self.c.post("/api/previs-rig", {"scene": scene, "spec": spec})
+
+    def post_fx_suggest(self, shots):
+        return self.c.post("/api/post_fx/suggest", {"shots": shots})
 
     def work_shot_dirctl(self, body):
         return self.c.post("/api/works/shot-dirctl", body)
@@ -514,6 +547,26 @@ class Workbench:
             body["seconds"] = seconds
         _check_body(body, BODY_LIMIT_DEFAULT, "/api/works/shot-edit")
         return self.c.post("/api/works/shot-edit", body)
+
+    def agent_tx(self, body):
+        if not isinstance(body, dict) or body.get("op") not in ("checkpoint", "rollback", "undo", "list"):
+            raise ValidationError("op 只能是 checkpoint／rollback／undo／list")
+        _check_body(body, BODY_LIMIT_DEFAULT, "/api/agent-tx")
+        return self.c.post("/api/agent-tx", body)
+
+    def scene_spec(self, topic=None, check=None):
+        body = {"check": check} if check is not None else {"topic": topic or "index"}
+        _check_body(body, BODY_LIMIT_DEFAULT, "/api/scene-spec")
+        return self.c.post("/api/scene-spec", body)
+
+    def previs_build(self, desc, save=None):
+        if not isinstance(desc, dict):
+            raise ValidationError("desc 要是場景描述檔（物件）")
+        if save is not None and not (isinstance(save, str) and re.match(r"^previs(-[0-9a-z]{1,8}|-none)?-[0-9a-z]{4,}$", save) and len(save) <= 32):
+            raise ValidationError("save 要是這一鏡的預演鍵（previs-<專案>-<鏡頭 id>）")
+        body = {"build": desc, **({"save": save} if save is not None else {})}
+        _check_body(body, BODY_LIMIT_DEFAULT, "/api/scene-spec")
+        return self.c.post("/api/scene-spec", body)
 
     def shot_move(self, project_id, shot, to, expect_order):
         _check(project_id, PROJECT_ID_RE, "project id", "^[0-9a-fA-F-]{36}$")
@@ -682,6 +735,19 @@ class Workbench:
         if not re.match(r"^[0-9a-f]{64}$", str(sha or "")):
             raise ValidationError("sha 要是 64 個十六進位字元")
         return self.c.get("/api/audio/content", params={"sha": sha}, raw=True)
+
+    SFX_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+
+    def sfx_file(self, sfx_id):
+        _check(sfx_id, self.SFX_ID_RE, "音效 id", "小寫英數與 -")
+        return self.c.get("/api/sfx/file", params={"id": sfx_id}, raw=True)
+
+    def sfx_place(self, sfx_id):
+        _check(sfx_id, self.SFX_ID_RE, "音效 id", "小寫英數與 -")
+        return self.c.post("/api/sfx/place", {"id": sfx_id})
+
+    def sfx_beats(self, onsets, fps):
+        return self.c.post("/api/sfx/beats", {"onsets": list(onsets), "fps": fps})
 
     EXPORT_ID_RE = re.compile(r"^exp_[a-z0-9]{8,40}$")
 

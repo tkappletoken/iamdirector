@@ -82,7 +82,15 @@ export function normalize(raw, fallback) {
     });
     const b = o.base || {};
     out.base = { p: v3(b.p, [0, 0, 0]), r: v3(b.r, [0, 0, 0]), s: v3(b.s, [1, 1, 1]).map(x => clamp(x, 0.05, 40)) };
-    out.keys = normKeys(o.keys, k => ({ t: k.t, p: v3(k.p, out.base.p), r: v3(k.r, out.base.r), s: v3(k.s, out.base.s), e: k.e === 'io' ? 'io' : 'lin' }));
+    out.keys = normKeys(o.keys, k => ({ t: k.t, p: v3(k.p, out.base.p), r: v3(k.r, out.base.r), s: v3(k.s, out.base.s), e: ['io', 'in', 'out'].includes(k.e) ? k.e : 'lin' }));
+    const parts = out.kind === 'prop' ? normParts(o.parts) : null;
+    if (parts) out.parts = parts;
+    if (out.kind === 'char' && POSES.includes(o.pose)) {
+      out.pose = o.pose;
+      if (o.pose === 'sit' && typeof o.hip === 'number' && o.hip >= 0.05 && o.hip <= 3) out.hip = r3(o.hip);
+      if (o.pose === 'sit' && typeof o.rest === 'number' && o.rest >= 0.05 && o.rest <= 3) out.rest = r3(o.rest);
+      if (typeof o.sit_on === 'string' && o.sit_on) out.sit_on = o.sit_on.slice(0, 24);
+    }
     return out;
   }).filter(Boolean);
   const c = s.cam || {};
@@ -102,8 +110,119 @@ export function normalize(raw, fallback) {
     aspect: /^\d{1,2}:\d{1,2}$/.test(s.aspect || '') ? s.aspect : (fb.aspect || '16:9'),
     objs, cam,
     ...(typeof s.subject_height === 'number' && s.subject_height >= 0.05 && s.subject_height <= 3 ? { subject_height: r3(s.subject_height) } : {}),
+    ...(normLights(s.lights) ? { lights: normLights(s.lights) } : {}),
   };
 }
+export const LIGHT_PRESETS = {
+  day: [[['key', -35, 55, '#fff4e0', 3.0]], ['#bcd0ee', 0.6]],
+  window: [[['key', -80, 20, '#fff1d6', 2.6]], ['#7f8796', 0.22]],
+  night: [[['key', 30, 40, '#9fb4ff', 0.6]], ['#1c2438', 0.08]],
+  three_point: [[['key', -45, 35, '#ffffff', 2.6], ['fill', 50, 15, '#ffffff', 0.8], ['back', 180, 45, '#ffffff', 1.8]], ['#9aa0aa', 0.15]],
+  silhouette: [[['back', 180, 12, '#ffe6c2', 4.0]], ['#2a2a30', 0.03]],
+};
+export function normLights(l) {
+  if (!l || typeof l !== 'object' || !Object.prototype.hasOwnProperty.call(LIGHT_PRESETS, l.preset)) return null;
+  const out = { preset: l.preset };
+  if (typeof l.az === 'number' && l.az >= -360 && l.az <= 360) out.az = l.az;
+  if (typeof l.intensity === 'number' && l.intensity >= 0 && l.intensity <= 3) out.intensity = l.intensity;
+  return out;
+}
+const lr6 = v => Math.round(v * 1e6) / 1e6 + 0;
+export function resolveLights(spec) {
+  const [ls, [ac, ae]] = LIGHT_PRESETS[spec.preset];
+  const rot = spec.az || 0, k = spec.intensity != null ? spec.intensity : 1;
+  return {
+    lights: ls.map(([name, az, el, color, e]) => {
+      const a = rad(az + rot), b = rad(el);
+      return { name, dir: [lr6(Math.sin(a) * Math.cos(b)), lr6(Math.sin(b)), lr6(Math.cos(a) * Math.cos(b))], color, energy: lr6(e * k) };
+    }),
+    ambient: { color: ac, energy: lr6(ae * k) },
+  };
+}
+export const PART_SHAPES = ['box', 'cyl', 'cone', 'sphere', 'wedge', 'capsule', 'torus'];
+export const SIZED_SHAPES = ['capsule', 'torus'];
+const SHAPE_SEG = 24, SHAPE_CAP = 6, SHAPE_TUBE = 12;
+export function shapeMesh(shape, size) {
+  const pos = [], nor = [], idx = [];
+  if (shape === 'capsule') {
+    const rx = size[0] / 2, h = size[1], rz = size[2] / 2;
+    const ry = Math.min(Math.min(rx, rz), h / 2), hl = h / 2 - ry;
+    const rings = [];
+    for (const [half, y0] of [[0, hl], [1, -hl]]) {
+      for (let i = 0; i <= SHAPE_CAP; i++) {
+        const phi = (half + i / SHAPE_CAP) * Math.PI / 2;
+        rings.push([y0 + ry * Math.cos(phi), Math.sin(phi), Math.cos(phi)]);
+      }
+    }
+    rings.forEach(([y, sr, cr]) => {
+      for (let x = 0; x <= SHAPE_SEG; x++) {
+        const th = x / SHAPE_SEG * 2 * Math.PI;
+        pos.push([rx * sr * Math.sin(th), y, rz * sr * Math.cos(th)]);
+        nor.push([sr * Math.sin(th), cr, sr * Math.cos(th)]);
+      }
+    });
+    const w = SHAPE_SEG + 1;
+    for (let r = 0; r < rings.length - 1; r++) {
+      for (let x = 0; x < SHAPE_SEG; x++) {
+        const a = r * w + x, b = (r + 1) * w + x, c = (r + 1) * w + x + 1, d = r * w + x + 1;
+        if (r !== 0) idx.push(a, b, d);
+        if (r !== rings.length - 2) idx.push(b, c, d);
+      }
+    }
+  } else if (shape === 'torus') {
+    const r = size[1] / 2, ax = size[0] / 2 - r, az = size[2] / 2 - r;
+    for (let i = 0; i <= SHAPE_SEG; i++) {
+      const u = i / SHAPE_SEG * 2 * Math.PI, su = Math.sin(u), cu = Math.cos(u);
+      for (let j = 0; j <= SHAPE_TUBE; j++) {
+        const v = j / SHAPE_TUBE * 2 * Math.PI, sv = Math.sin(v), cv = Math.cos(v);
+        pos.push([(ax + r * cv) * su, r * sv, (az + r * cv) * cu]);
+        nor.push([cv * su, sv, cv * cu]);
+      }
+    }
+    const w = SHAPE_TUBE + 1;
+    for (let i = 0; i < SHAPE_SEG; i++) {
+      for (let j = 0; j < SHAPE_TUBE; j++) {
+        const a = i * w + j, b = (i + 1) * w + j, c = (i + 1) * w + j + 1, d = i * w + j + 1;
+        idx.push(a, b, d, b, c, d);
+      }
+    }
+  }
+  return { pos, nor, idx };
+}
+export const MAX_PARTS = 24;
+export function normParts(list) {
+  if (!Array.isArray(list)) return null;
+  const out = list.slice(0, MAX_PARTS).filter(p => p && PART_SHAPES.includes(p.shape)).map(p => ({
+    shape: p.shape,
+    size: v3(p.size, [0.1, 0.1, 0.1]).map(x => clamp(x, 0.005, 60)),
+    at: v3(p.at, [0, 0, 0]).map(x => clamp(x, -60, 60)),
+    rot: v3(p.rot, [0, 0, 0]).map(x => clamp(x, -360, 360)),
+    color: /^#[0-9a-f]{6}$/i.test(p.color || '') ? p.color.toLowerCase() : NEUTRAL.prop,
+  }));
+  return out.length ? out : null;
+}
+
+export const FURNITURE_PRESETS = ['table', 'cafe', 'chair'];
+export function furnitureParts(preset, size) {
+  if (!FURNITURE_PRESETS.includes(preset)) return null;
+  const r = v => Math.round(v * 1e4) / 1e4 + 0;
+  const box = (sz, at) => ({ shape: 'box', size: sz.map(r), at: at.map(r), rot: [0, 0, 0], color: NEUTRAL.prop });
+  const [w, h, d] = size.map(Number);
+  const legs = (lh, leg) => {
+    const ix = Math.min(0.04, w * 0.1) + leg / 2, iz = Math.min(0.04, d * 0.1) + leg / 2;
+    return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([sx, sz]) => box([leg, lh, leg], [sx * (w / 2 - ix), lh / 2, sz * (d / 2 - iz)]));
+  };
+  const leg = Math.min(0.05, w * 0.2, d * 0.2);
+  if (preset === 'chair') {
+    const s = Math.min(0.45, h), t = Math.min(0.04, s * 0.3);
+    const out = [box([w, t, d], [0, s - t / 2, 0])].concat(legs(s - t, leg));
+    if (h - s > 0.01) { const bd = Math.min(0.04, d * 0.2); out.push(box([w, h - s, bd], [0, s + (h - s) / 2, -(d / 2 - bd / 2)])); }
+    return out;
+  }
+  const t = Math.min(0.04, h * 0.3);
+  return [box([w, t, d], [0, h - t / 2, 0])].concat(legs(h - t, leg));
+}
+
 function normKeys(list, fix) {
   return (Array.isArray(list) ? list : []).filter(k => k && Number.isFinite(Number(k.t)))
     .slice(0, MAX_KEYS).map(k => fix(Object.assign({}, k, { t: r3(clamp(Number(k.t), 0, 30)) })))
@@ -142,7 +261,8 @@ export function sampleObj(o, t) {
   const g = segment(ks, t);
   const L = ks.length - 1;
   if (g.i >= L || g.u === 0) { const k = ks[g.i]; return { p: k.p.slice(), r: k.r.slice(), s: k.s.slice() }; }
-  const u = ks[g.i + 1].e === 'io' ? ease(g.u) : g.u;
+  const e = ks[g.i + 1].e;
+  const u = e === 'io' ? ease(g.u) : e === 'in' ? g.u * g.u : e === 'out' ? g.u * (2 - g.u) : g.u;
   return { p: splineV(ks, 'p', g.i, u), r: linV(ks[g.i].r, ks[g.i + 1].r, u), s: linV(ks[g.i].s, ks[g.i + 1].s, u) };
 }
 export function sampleCam(cam, t) {
@@ -153,6 +273,25 @@ export function sampleCam(cam, t) {
   if (g.i >= L || g.u === 0) { const k = ks[g.i]; return { p: k.p.slice(), look: k.look.slice(), mm: k.mm, roll: k.roll || 0 }; }
   const a = ks[g.i], b = ks[g.i + 1];
   return { p: splineV(ks, 'p', g.i, g.u), look: splineV(ks, 'look', g.i, g.u), mm: lerp(a.mm, b.mm, g.u), roll: lerp(a.roll || 0, b.roll || 0, g.u) };
+}
+
+export function followPath(cam, scene, plan, poseAim) {
+  const o = scene.objs.find(x => x.id === plan.follow);
+  const sm = plan.follow_smooth || 0;
+  const aim = AIM[plan.size] || 0.8;
+  const dur = scene.dur;
+  const n = Math.max(2, Math.min(120, Math.round(dur * 6)));
+  const out = [];
+  let L = null;
+  for (let i = 0; i <= n; i++) {
+    const t = r3(dur * i / n);
+    const c = sampleCam(cam, t);
+    const st = sampleObj(o, t);
+    const q = poseAim && o.pose ? poseAimPt(o, st, aim) : [st.p[0], o.size[1] * aim + st.p[1], st.p[2]];
+    L = L === null ? q : [0, 1, 2].map(j => L[j] + (1 - sm) * (q[j] - L[j]));
+    out.push({ t, p: c.p.map(r3), look: L.map(r3), mm: r3(c.mm), roll: r3(c.roll) });
+  }
+  return out;
 }
 
 export function upsertKey(keys, t, val, before, fps) {
@@ -218,7 +357,8 @@ export function camPath(cam, ctx) {
   const at = (u, pose) => out.push(Object.assign({ t: r3(u * moveEnd) }, pose));
   const pose = (p, look, mm, roll) => ({ p: p.map(r3), look: look.map(r3), mm: r3(mm), roll: r3(roll || 0) });
   const base = (az, d, y, look, mm, roll) => pose(f.top ? [T[0], y, T[2] + 0.01] : around(T, d, az, y), look || T, mm || f.mm, roll != null ? roll : f.roll);
-  const sweep = fn => { for (let i = 0; i <= N; i++) { const u = i / N; at(u, fn(ease(u), u)); } };
+  const EZ = { io: ease, in: u => u * u, out: u => u * (2 - u), lin: u => u }[c.ease] || ease;
+  const sweep = fn => { for (let i = 0; i <= N; i++) { const u = i / N; at(u, fn(EZ(u), u)); } };
   const mv = c.move || 'static';
   switch (mv) {
     case 'dolly_in': sweep(e => base(0, f.d * (1 + 0.5 * k) * (1 - e) + f.d * e, f.y)); break;
@@ -262,13 +402,14 @@ export function camPath(cam, ctx) {
       break;
     }
     case 'handheld': {
-      let seed = 7;
+      let seed = Number.isInteger(c.seed) && c.seed >= 1 && c.seed < 2147483647 ? c.seed : 7;
+      const amt = typeof c.shake === 'number' && c.shake >= 0 && c.shake <= 3 ? c.shake : 1;
       const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 - 0.5; };
       const M = Math.max(4, Math.round(dur * 3));
       for (let i = 0; i <= M; i++) {
         const P = around(T, f.d, 0, f.y);
-        out.push(Object.assign({ t: r3(dur * i / M) }, pose([P[0] + rnd() * c008, P[1] + rnd() * c005, P[2] + rnd() * c005],
-          [T[0] + rnd() * c006, T[1] + rnd() * c004, T[2]], f.mm, f.roll + rnd() * 1.6)));
+        out.push(Object.assign({ t: r3(dur * i / M) }, pose([P[0] + rnd() * c008 * amt, P[1] + rnd() * c005 * amt, P[2] + rnd() * c005 * amt],
+          [T[0] + rnd() * c006 * amt, T[1] + rnd() * c004 * amt, T[2]], f.mm, f.roll + rnd() * 1.6 * amt)));
       }
       break;
     }
@@ -313,15 +454,28 @@ function adjustKey(k, a) {
 }
 
 const AIM = { ecu: 0.93, cu: 0.92, mcu: 0.88, ms: 0.74, ws: 0.55, ews: 0.5 };
-export function subjectTarget(scene, t, size) {
+function poseAimPt(o, sm, aim) {
+  const hd = posedParts(o.size[1], o.pose, o.hip, o.rest).find(q => q.name === 'head').at;
+  const k = aim / 0.93;
+  const v = [0, 1, 2].map(i => hd[i] * k * sm.s[i]);
+  const M = eulerM(sm.r);
+  return [0, 1, 2].map(i => M[i][0] * v[0] + M[i][1] * v[1] + M[i][2] * v[2] + sm.p[i]);
+}
+export function subjectTarget(scene, t, size, opts) {
   const tt = t || 0;
   const aim = AIM[size] || 0.8;
   const pick = scene.objs.filter(o => o.kind === 'char');
   const list = pick.length ? pick : scene.objs.filter(o => o.kind === 'prop');
   if (!list.length) return [0, 1.2, 0];
   const acc = [0, 0, 0];
+  const poseAim = !!(opts && opts.poseAim);
   list.forEach(o => {
-    const p = sampleObj(o, tt).p;
+    const sm = sampleObj(o, tt), p = sm.p;
+    if (poseAim && o.kind === 'char' && o.pose) {
+      const q = poseAimPt(o, sm, aim);
+      for (let i = 0; i < 3; i++) acc[i] += q[i];
+      return;
+    }
     acc[0] += p[0]; acc[2] += p[2];
     acc[1] += o.kind === 'char' ? o.size[1] * aim + p[1] : o.size[1] * 0.6 + p[1];
   });
@@ -560,3 +714,351 @@ export const MAX_UPLOAD = 20 * 1024 * 1024;
 
 export const fmtT = t => { const s = Math.max(0, Number(t) || 0); return s.toFixed(2).padStart(5, '0') + 's'; };
 export const sceneBytes = s => new TextEncoder().encode(JSON.stringify(s)).length;
+
+export const CLEAR_STEP = 1 / 12;
+export const CLEAR_TOL = 0.02;
+const CLEAR_PASS = ['floor', 'ramp'];
+const CLEAR_SET = ['wall', 'box', 'cyl'];
+const CLEAR_KIND = { wall: '牆', box: '方塊', cyl: '圓柱', prop: '道具', char: '角色' };
+const jr = x => Math.floor(x + 0.5);
+const r6 = x => Math.round(x * 1e6) / 1e6;
+
+function eulerM(r) {
+  const [a, b, c] = r.map(rad);
+  const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), cc = Math.cos(c), sc = Math.sin(c);
+  return [[cb * cc, -cb * sc, sb],
+          [ca * sc + sa * sb * cc, ca * cc - sa * sb * sc, -sa * cb],
+          [sa * sc - ca * sb * cc, sa * cc + ca * sb * sc, ca * cb]];
+}
+function hull2(pts) {
+  const seen = new Set();
+  const ps = [];
+  for (const [x, z] of pts) { const q = [r6(x) + 0, r6(z) + 0]; const k = q.join(','); if (!seen.has(k)) { seen.add(k); ps.push(q); } }
+  ps.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (ps.length <= 2) return ps;
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], hi = [];
+  for (const p of ps) { while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (const p of ps.slice().reverse()) { while (hi.length >= 2 && cross(hi[hi.length - 2], hi[hi.length - 1], p) <= 0) hi.pop(); hi.push(p); }
+  return lo.slice(0, -1).concat(hi.slice(0, -1));
+}
+const partBox = q => [q.size[0] / 2, q.size[1] / 2, q.size[2] / 2, q.at.slice(), (q.rot || [0, 0, 0]).some(v => v) ? q.rot.slice() : null];
+function clearBoxes(o) {
+  const [w, h, d] = o.size;
+  if (o.kind === 'char' && o.pose) return posedParts(h, o.pose, o.hip, o.rest).map(partBox);
+  if (o.kind === 'prop' && o.parts) return o.parts.map(partBox);
+  if (o.kind === 'char') {
+    const f = figureParts(h);
+    return [f.lower, f.upper, f.head].map(b => [b.w / 2, b.h / 2, b.d / 2, [0, b.y, 0], null]);
+  }
+  return [[w / 2, h / 2, d / 2, [0, h / 2, 0], null]];
+}
+function prism(box, pose) {
+  const [hw, hh, hd, [cx, cy, cz], lr] = box;
+  const s = pose.s, p = pose.p;
+  if (lr === null && pose.r[0] === 0 && pose.r[2] === 0) {
+    const b = rad(pose.r[1]), c = Math.cos(b), n = Math.sin(b);
+    const poly = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]].map(([dx, dz]) => {
+      const vx = (cx + dx) * s[0], vz = (cz + dz) * s[2];
+      return [c * vx + n * vz + p[0], -n * vx + c * vz + p[2]];
+    });
+    const xs = poly.map(q => q[0]), zs = poly.map(q => q[1]);
+    return { poly, y: [p[1] + (cy - hh) * s[1], p[1] + (cy + hh) * s[1]],
+             bb: [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)] };
+  }
+  const R = eulerM(pose.r);
+  const L = lr ? eulerM(lr) : null;
+  const xz = [], ys = [];
+  for (const dx of [-hw, hw]) for (const dy of [-hh, hh]) for (const dz of [-hd, hd]) {
+    const q = L ? [0, 1, 2].map(i => L[i][0] * dx + L[i][1] * dy + L[i][2] * dz) : [dx, dy, dz];
+    const v = [(cx + q[0]) * s[0], (cy + q[1]) * s[1], (cz + q[2]) * s[2]];
+    const w = [0, 1, 2].map(i => R[i][0] * v[0] + R[i][1] * v[1] + R[i][2] * v[2] + p[i]);
+    xz.push([w[0], w[2]]); ys.push(w[1]);
+  }
+  const poly = hull2(xz);
+  const xs = poly.map(q => q[0]), zs = poly.map(q => q[1]);
+  return { poly, y: [Math.min(...ys), Math.max(...ys)], bb: [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)] };
+}
+function sat2(a, b) {
+  let depth = Infinity;
+  for (const poly of [a, b]) {
+    const n = poly.length;
+    for (let i = 0; i < n; i++) {
+      const [x1, z1] = poly[i], [x2, z2] = poly[(i + 1) % n];
+      let ax = z1 - z2, az = x2 - x1;
+      const ln = Math.hypot(ax, az);
+      if (ln < 1e-12) continue;
+      ax /= ln; az /= ln;
+      const pa = a.map(([x, z]) => x * ax + z * az), pb = b.map(([x, z]) => x * ax + z * az);
+      const ov = Math.min(Math.max(...pa), Math.max(...pb)) - Math.max(Math.min(...pa), Math.min(...pb));
+      if (ov <= 0) return 0;
+      depth = Math.min(depth, ov);
+    }
+  }
+  return depth === Infinity ? 0 : depth;
+}
+const clearUnion = P => [Math.min(...P.map(q => q.bb[0])), Math.max(...P.map(q => q.bb[1])),
+                         Math.min(...P.map(q => q.bb[2])), Math.max(...P.map(q => q.bb[3]))];
+const clearShape = (o, pose) => { const P = clearBoxes(o).map(b => prism(b, pose)); return [P, clearUnion(P)]; };
+function clearDepth([A, ua], [B, ub]) {
+  if (ua[1] <= ub[0] || ub[1] <= ua[0] || ua[3] <= ub[2] || ub[3] <= ua[2]) return 0;
+  let best = 0;
+  for (const a of A) for (const b of B) {
+    if (a.bb[1] <= b.bb[0] || b.bb[1] <= a.bb[0] || a.bb[3] <= b.bb[2] || b.bb[3] <= a.bb[2]) continue;
+    const dy = Math.min(a.y[1], b.y[1]) - Math.max(a.y[0], b.y[0]);
+    if (dy <= 0) continue;
+    best = Math.max(best, Math.min(dy, sat2(a.poly, b.poly)));
+  }
+  return best;
+}
+export function projectPt(c, q, aspect) {
+  const f = unit3(sub3(c.look, c.p));
+  const rl = Math.hypot(-f[2], f[0]) || 1;
+  const r = [-f[2] / rl, 0, f[0] / rl];
+  const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+  const d = sub3(q, c.p);
+  const z = dot3(d, f);
+  if (z <= 1e-6) return null;
+  let x = dot3(d, r) / z, y = dot3(d, u) / z;
+  const ro = rad(c.roll || 0);
+  [x, y] = [x * Math.cos(ro) + y * Math.sin(ro), -x * Math.sin(ro) + y * Math.cos(ro)];
+  const tv = Math.tan(rad(vfov(c.mm)) / 2);
+  const m = /^(\d+):(\d+)$/.exec(String(aspect || '16:9'));
+  const asp = m && Number(m[2]) ? Number(m[1]) / Number(m[2]) : 16 / 9;
+  return [x / (tv * asp), y / tv];
+}
+const clearRank = o => (o.kind === 'char' ? 0 : o.kind === 'prop' ? 1 : 2);
+function clearLabel(o) {
+  const pr = PROP_PRESETS.find(p => p[0] === o.preset);
+  return o.name || o.who || (pr && pr[1]) || CLEAR_KIND[o.kind] || o.id;
+}
+export function clearMessage(it) {
+  const a = jr(it.from * 10) / 10, b = jr(it.to * 10) / 10;
+  const span = b > a ? `${a.toFixed(1)}–${b.toFixed(1)} 秒` : `${a.toFixed(1)} 秒`;
+  if (it.kind === 'off_frame') return `「${it.a_name}」在 ${span} 不在畫面裡`;
+  return `「${it.a_name}」和「${it.b_name}」在 ${span} 重疊（最深 ${it.depth_cm} 公分）`;
+}
+export const FREE_STEP = 0.3, FREE_RINGS = 15;
+export function freeSpot(scene, o, start) {
+  const others = (scene.objs || []).filter(x => x !== o && x.id !== o.id && !CLEAR_PASS.includes(x.kind)
+    && !(CLEAR_SET.includes(x.kind) && CLEAR_SET.includes(o.kind)));
+  const shapes = [];
+  for (const x of others) {
+    const ts = [0].concat((x.keys || []).map(k => k.t));
+    for (const t of ts) shapes.push(clearShape(x, sampleObj(x, t)));
+  }
+  const fits = (px, pz) => {
+    const me = clearShape(o, { p: [px, start[1], pz], r: o.base.r, s: o.base.s });
+    return shapes.every(sh => clearDepth(me, sh) <= CLEAR_TOL);
+  };
+  const r2 = v => Math.round(v * 100) / 100 + 0;
+  if (fits(start[0], start[2])) return start.slice();
+  for (let k = 1; k <= FREE_RINGS; k++) {
+    const n = 8 * k, rr = k * FREE_STEP;
+    for (let i = 0; i < n; i++) {
+      const a = 2 * Math.PI * i / n;
+      const x = r2(start[0] + rr * Math.sin(a)), z = r2(start[2] + rr * Math.cos(a));
+      if (fits(x, z)) return [x, start[1], z];
+    }
+  }
+  return start.slice();
+}
+
+export function clearance(scene) {
+  const objs = (scene.objs || []).filter(o => !CLEAR_PASS.includes(o.kind));
+  const pairs = [];
+  objs.forEach((a, i) => objs.slice(i + 1).forEach(b => {
+    if (CLEAR_SET.includes(a.kind) && CLEAR_SET.includes(b.kind)) return;
+    for (const [x, y] of [[a, b], [b, a]]) if (x.kind === 'char' && x.sit_on === y.id && !y.parts) return;
+    pairs.push(clearRank(b) < clearRank(a) ? [b, a] : [a, b]);
+  }));
+  const moving = new Set(objs.filter(o => o.keys && o.keys.length).map(o => o.id));
+  const cam = scene.cam && scene.cam.base ? scene.cam : null;
+  const aspect = scene.aspect || '16:9';
+  const dur = Number(scene.dur || 5);
+  const n = Math.max(1, jr(dur / CLEAR_STEP));
+  const ts = [];
+  for (let i = 0; i <= n; i++) ts.push(Math.round(Math.min(dur, i * CLEAR_STEP) * 1e4) / 1e4);
+  const stat = {}, open = new Map(), issues = [];
+  const close = (key, tEnd) => { const it = open.get(key); open.delete(key); it.to = tEnd; issues.push(it); };
+  let prev = 0;
+  for (const t of ts) {
+    const cur = {};
+    for (const o of objs) {
+      if (moving.has(o.id)) cur[o.id] = clearShape(o, sampleObj(o, t));
+      else cur[o.id] = stat[o.id] || (stat[o.id] = clearShape(o, sampleObj(o, 0)));
+    }
+    const hit = new Map();
+    for (const [a, b] of pairs) {
+      if (!moving.has(a.id) && !moving.has(b.id) && t > 0) continue;
+      const d = clearDepth(cur[a.id], cur[b.id]);
+      if (d > CLEAR_TOL) hit.set(`overlap|${a.id}|${b.id}`, d);
+    }
+    if (cam) {
+      const c = sampleCam(cam, t);
+      for (const o of objs) {
+        if (o.kind !== 'char') continue;
+        const s = sampleObj(o, t);
+        const h = o.size[1] * s.s[1];
+        let pts;
+        if (o.pose) {
+          const ps = posedParts(o.size[1], o.pose, o.hip, o.rest), R = eulerM(s.r);
+          pts = ['pelvis', 'head'].map(nm => { const a = ps.find(q => q.name === nm).at;
+            return [0, 1, 2].map(i => R[i][0] * (a[0] * s.s[0]) + R[i][1] * (a[1] * s.s[1]) + R[i][2] * (a[2] * s.s[2]) + s.p[i]); });
+        } else pts = [[s.p[0], s.p[1] + h * 0.24, s.p[2]], [s.p[0], s.p[1] + h * 0.93, s.p[2]]];
+        const inside = pts.some(q => { const xy = projectPt(c, q, aspect); return xy && Math.abs(xy[0]) <= 1 && Math.abs(xy[1]) <= 1; });
+        if (!inside) hit.set(`off_frame|${o.id}|`, 0);
+      }
+    }
+    for (const key of [...open.keys()]) {
+      const [k, a, b] = key.split('|');
+      if (!hit.has(key) && !(k === 'overlap' && !moving.has(a) && !moving.has(b))) close(key, prev);
+    }
+    for (const [key, d] of hit) {
+      if (open.has(key)) { const it = open.get(key); it.depth_cm = Math.max(it.depth_cm, jr(d * 100)); }
+      else { const [k, a, b] = key.split('|'); open.set(key, { kind: k, a, b, from: t, to: t, depth_cm: jr(d * 100) }); }
+    }
+    prev = t;
+  }
+  for (const key of [...open.keys()]) close(key, ts[ts.length - 1]);
+  const byId = Object.fromEntries(objs.map(o => [o.id, o]));
+  for (const it of issues) {
+    it.a_name = clearLabel(byId[it.a]);
+    it.b_name = it.b ? clearLabel(byId[it.b]) : '';
+    if (it.kind === 'off_frame') delete it.depth_cm;
+    it.text = clearMessage(it);
+  }
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  issues.sort((x, y) => x.from - y.from || cmp(x.kind, y.kind) || cmp(x.a, y.a) || cmp(x.b, y.b));
+  return { issues, frames: ts.length };
+}
+
+export const POSES = ['stand', 'walk', 'run', 'sit', 'point', 'lie'];
+const PSEG = { pelvis: [0.22, 0.10, 0.13], chest: [0.27, 0.26, 0.15], head: [0.14, 0.14, 0.14],
+               uarm: [0.055, 0.17, 0.055], farm: [0.05, 0.16, 0.05], thigh: [0.085, 0.23, 0.09], shin: [0.07, 0.25, 0.075] };
+const LEG_X = 0.055, ARM_X = 0.165, PGAP = 0.01;
+const PANG = {
+  stand: {},
+  walk: { l_thigh: 25, l_shin: -5, r_thigh: -20, r_shin: -25, l_uarm: -20, l_farm: 10, r_uarm: 20, r_farm: 15 },
+  run: { l_thigh: 50, l_shin: -70, r_thigh: -25, r_shin: -45, l_uarm: -40, l_farm: 80, r_uarm: 45, r_farm: 80, torso: 10 },
+  sit: { l_thigh: 90, l_shin: -90, r_thigh: 90, r_shin: -90, l_uarm: 15, l_farm: 55, r_uarm: 15, r_farm: 55 },
+  point: { r_uarm: 90 },
+  lie: { root: -90 },
+};
+const r5 = v => v.map(x => Math.round(x * 1e5) / 1e5 + 0);
+const prx = deg => { const a = rad(-deg), c = Math.cos(a), s = Math.sin(a); return [[1, 0, 0], [0, c, -s], [0, s, c]]; };
+const pmul = (A, B) => [0, 1, 2].map(i => [0, 1, 2].map(j => A[i][0] * B[0][j] + A[i][1] * B[1][j] + A[i][2] * B[2][j]));
+const papp = (R, v) => [0, 1, 2].map(i => R[i][0] * v[0] + R[i][1] * v[1] + R[i][2] * v[2]);
+const peul = R => [Math.round(Math.atan2(-R[1][2], R[2][2]) * 180 / Math.PI * 1e4) / 1e4 + 0, 0, 0];
+export const defaultHip = height => PSEG.shin[1] * Math.max(0.3, Number(height) || 1.72);
+function poseBounds(ps) {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const q of ps) {
+    const R = prx(-q.rot[0]);
+    const [hw, hh, hd] = q.size.map(c => c / 2);
+    for (const dx of [-hw, hw]) for (const dy of [-hh, hh]) for (const dz of [-hd, hd]) {
+      const v = papp(R, [dx, dy, dz]);
+      for (let i = 0; i < 3; i++) { const w = v[i] + q.at[i]; lo[i] = Math.min(lo[i], w); hi[i] = Math.max(hi[i], w); }
+    }
+  }
+  return [lo, hi];
+}
+export function restArms(H, hipY, rest) {
+  const ul = PSEG.uarm[1] * H;
+  const shY = hipY + PGAP * H + PSEG.pelvis[1] * H + PSEG.chest[1] * H - 0.02 * H;
+  const c = (shY - (rest + PSEG.farm[2] * H / 2 + 0.005)) / ul;
+  if (1 < c && (c - 1) * ul <= 0.15) return [0, 90];
+  if (!(c >= 0 && c <= 1)) return null;
+  const a = Math.acos(c) * (180.0 / Math.PI);
+  return [a, 90 - a];
+}
+export function posedParts(height, pose, hip, rest) {
+  const H = Math.max(0.3, Number(height) || 1.72);
+  let A = PANG[pose] || {};
+  const leg = PSEG.thigh[1] + PSEG.shin[1];
+  const hipY = pose === 'sit' ? (hip == null ? defaultHip(H) : Number(hip)) : leg * H;
+  if (pose === 'sit' && rest != null) {
+    const arms = restArms(H, hipY, Number(rest));
+    if (arms) A = Object.assign({}, A, { l_uarm: arms[0], r_uarm: arms[0], l_farm: arms[1], r_farm: arms[1] });
+  }
+  const root = prx(A.root || 0);
+  const base = [0, pose === 'lie' ? PSEG.chest[2] / 2 * H : 0, 0];
+  const atRoot = v => { const w = papp(root, v); return [w[0] + base[0], w[1] + base[1], w[2] + base[2]]; };
+  const out = [];
+  const seg = (name, kind, top, R) => {
+    const [w, h, d] = PSEG[kind].map(c => c * H);
+    const off = papp(R, [0, -h / 2, 0]);
+    const c = [0, 1, 2].map(i => top[i] + off[i]);
+    out.push({ name, shape: 'box', size: r5([w, h, d]), at: r5(atRoot(c)), rot: peul(pmul(root, R)) });
+    const end = papp(R, [0, -h, 0]);
+    return [0, 1, 2].map(i => top[i] + end[i]);
+  };
+  const hip0 = [0, pose !== 'lie' ? hipY : leg * H, 0];
+  const Rt = prx(-(A.torso || 0));
+  const pelH = PSEG.pelvis[1] * H, chH = PSEG.chest[1] * H, g = PGAP * H;
+  const up = d => papp(Rt, [0, d, 0]);
+  const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const cs = { pelvis: add3(hip0, up(g + pelH / 2)), chest: add3(hip0, up(g + pelH + chH / 2)),
+               head: add3(hip0, up(g + pelH + chH + g + PSEG.head[1] * H / 2)) };
+  for (const name of ['pelvis', 'chest', 'head']) {
+    out.push({ name, shape: 'box', size: r5(PSEG[name].map(v => v * H)), at: r5(atRoot(cs[name])), rot: peul(pmul(root, Rt)) });
+  }
+  const shY = g + pelH + chH - 0.02 * H;
+  for (const [side, sx] of [['l', 1], ['r', -1]]) {
+    const hp = [hip0[0] + sx * LEG_X * H, hip0[1], hip0[2]];
+    const R1 = prx(A[side + '_thigh'] || 0);
+    const knee = seg(side + '_thigh', 'thigh', hp, R1);
+    seg(side + '_shin', 'shin', knee, pmul(R1, prx(A[side + '_shin'] || 0)));
+    const sh = add3(hip0, papp(Rt, [sx * ARM_X * H, shY, 0]));
+    const R2 = pmul(Rt, prx(A[side + '_uarm'] || 0));
+    const elbow = seg(side + '_uarm', 'uarm', sh, R2);
+    seg(side + '_farm', 'farm', elbow, pmul(R2, prx(A[side + '_farm'] || 0)));
+  }
+  const [lo, hi] = poseBounds(out);
+  const dy = pose !== 'sit' ? -lo[1] : 0;
+  const dz = pose === 'lie' ? -(lo[2] + hi[2]) / 2 : 0;
+  for (const q of out) q.at = r5([q.at[0], q.at[1] + dy, q.at[2] + dz]);
+  return out;
+}
+
+export const SEAT_CM = { chair: 45, sofa: 42, bed: 50, box: 30 };
+export const topOf = t => (t.kind === 'floor' ? 0 : t.base.p[1] + t.size[1]);
+export function placeOn(o, t) {
+  return { p: [t.base.p[0], r3(topOf(t)), t.base.p[2]], r: o.base.r.slice() };
+}
+export function placeAgainst(o, t, along, gap) {
+  const th = rad(t.base.r[1]), n = [Math.sin(th), Math.cos(th)], tg = [Math.cos(th), -Math.sin(th)];
+  const a = Number(along) || 0, d = t.size[2] / 2 + o.size[2] / 2 + (Number(gap) || 0);
+  return { p: [r3(t.base.p[0] + n[0] * d + tg[0] * a), r3(t.kind !== 'floor' ? t.base.p[1] : 0), r3(t.base.p[2] + n[1] * d + tg[1] * a)],
+           r: [o.base.r[0], t.base.r[1], o.base.r[2]] };
+}
+export function placeRepeat(o, n, dx, dz) {
+  const out = [];
+  for (let k = 1; k < n; k++) out.push({ p: [r3(o.base.p[0] + dx * k), o.base.p[1], r3(o.base.p[2] + dz * k)], r: o.base.r.slice() });
+  return out;
+}
+export function placeCircle(o, n, radius, center) {
+  const c = center || [o.base.p[0], o.base.p[2]], out = [];
+  for (let k = 0; k < n; k++) {
+    const a = 2 * Math.PI * k / n;
+    out.push({ p: [r3(c[0] + radius * Math.sin(a)), o.base.p[1], r3(c[1] + radius * Math.cos(a))],
+               r: [o.base.r[0], r3(((a * 180 / Math.PI) % 360) - 180), o.base.r[2]] });
+  }
+  return out;
+}
+export function seatTop(t) {
+  if (Object.prototype.hasOwnProperty.call(SEAT_CM, t.preset)) return t.base.p[1] + SEAT_CM[t.preset] / 100;
+  if (t.parts && t.parts.length) {
+    const tops = t.parts.map(q => q.at[1] + q.size[1] / 2);
+    const low = tops.filter(v => v <= t.size[1] * 0.6);
+    return t.base.p[1] + Math.max(...(low.length ? low : tops));
+  }
+  return topOf(t);
+}
+export function sitOn(o, pose, t) {
+  const p = [t.base.p[0], o.base.p[1], t.base.p[2]], r = [o.base.r[0], t.base.r[1], o.base.r[2]];
+  const surf = seatTop(t), out = { p, r, sit_on: t.id };
+  if (pose === 'sit') out.hip = r3(surf + PSEG.thigh[2] / 2 * Math.max(0.3, o.size[1]));
+  else p[1] = r3(pose === 'lie' ? surf : topOf(t));
+  return out;
+}

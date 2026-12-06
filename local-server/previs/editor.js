@@ -9,6 +9,25 @@ const RAD = Math.PI / 180;
 const $h = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
 const btn = (cls, txt, title, fn) => { const b = $h('button', cls, txt); b.type = 'button'; if (title) b.title = title; if (fn) b.onclick = fn; return b; };
 const shade = (hex, k) => { const c = new THREE.Color(hex); c.multiplyScalar(k); return c; };
+function sizedGeo(shape, size) {
+  const m = C.shapeMesh(shape, size), g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(m.pos.flat(), 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(m.nor.flat(), 3));
+  g.setIndex(m.idx);
+  return g;
+}
+function partGeo(shape) {
+  if (shape === 'cyl') return new THREE.CylinderGeometry(0.5, 0.5, 1, 24);
+  if (shape === 'cone') return new THREE.ConeGeometry(0.5, 1, 24);
+  if (shape === 'sphere') return new THREE.SphereGeometry(0.5, 24, 12);
+  if (shape === 'wedge') {
+    const sh = new THREE.Shape(); sh.moveTo(-0.5, -0.5); sh.lineTo(0.5, -0.5); sh.lineTo(0.5, 0.5); sh.lineTo(-0.5, -0.5);
+    const geo = new THREE.ExtrudeGeometry(sh, { depth: 1, bevelEnabled: false });
+    geo.translate(0, 0, -0.5); geo.rotateY(-Math.PI / 2);
+    return geo;
+  }
+  return new THREE.BoxGeometry(1, 1, 1);
+}
 
 const CSS = `
 .pv{position:fixed;inset:0;z-index:400;display:grid;grid-template-rows:56px 1fr 196px;grid-template-columns:232px 1fr 288px;
@@ -309,11 +328,14 @@ class Editor {
     const want = C.alignDur(Number(sh.seconds) > 0 ? sh.seconds : 5, n => this.ctx.align(n));
     const raw = await this.ctx.load(this.sid);
     this.scene = raw ? C.normalize(raw, { dur: want.dur, aspect: this.ctx.aspect() }) : this.starter(sh, want.dur);
+    this.applyLights();
     if (!raw) { this.dirty = true; this.queueSave(); }
     this.durNote = want.note;
+    this.snapList = undefined;
     this.undo = []; this.redo = [];
     this.sel = null; this.selKey = null; this.t = 0; this.playing = false;
     this.rebuildMeshes();
+    if (this.ctx.clearOn === true) this.clear = C.clearance(this.scene);
     this.applyAspect();
     this.renderTop(); this.renderLeft(); this.renderRight(); this.renderTracks();
     this.applyTime();
@@ -360,7 +382,7 @@ class Editor {
 
     const S = this.scene3 = new THREE.Scene();
     this.BG_WORK = new THREE.Color('#14171c'); this.BG_SHOT = new THREE.Color('#9da2a9');
-    S.add(new THREE.HemisphereLight(0xffffff, 0x80868e, 1.25));
+    S.add(this.hemi = new THREE.HemisphereLight(0xffffff, 0x80868e, 1.25));
     const sun = this.sun = new THREE.DirectionalLight(0xffffff, 2.1);
     sun.position.set(5, 9, 6); sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
@@ -460,7 +482,14 @@ class Editor {
     const mat = (hex, k) => new THREE.MeshStandardMaterial({ color: shade(hex, k), roughness: 0.82, metalness: 0 });
     const faces = hex => [mat(hex, 0.74), mat(hex, 0.74), mat(hex, 0.92), mat(hex, 0.5), mat(hex, 1), mat(hex, 0.38)];
     const add = (geo, m, y) => { const ms = new THREE.Mesh(geo, m); ms.position.y = y; ms.castShadow = true; ms.receiveShadow = true; ms.userData.pick = o.id; grp.add(ms); return ms; };
-    if (o.kind === 'char') {
+    if (o.kind === 'char' && o.pose) {
+      C.posedParts(o.size[1], o.pose, o.hip, o.rest).forEach(p => {
+        const ms = add(partGeo('box'), faces(o.color), 0);
+        ms.scale.set(p.size[0], p.size[1], p.size[2]);
+        ms.rotation.set(p.rot[0] * RAD, p.rot[1] * RAD, p.rot[2] * RAD);
+        ms.position.set(p.at[0], p.at[1], p.at[2]);
+      });
+    } else if (o.kind === 'char') {
       const P = C.figureParts(o.size[1]);
       ['lower', 'upper', 'head'].forEach(k => add(new THREE.BoxGeometry(P[k].w, P[k].h, P[k].d), faces(o.color), P[k].y));
     } else if (o.kind === 'floor') {
@@ -476,6 +505,14 @@ class Editor {
       const geo = new THREE.ExtrudeGeometry(sh, { depth: o.size[0], bevelEnabled: false });
       geo.translate(0, 0, -o.size[0] / 2); geo.rotateY(-Math.PI / 2);
       add(geo, mat(o.color, 1), 0);
+    } else if (o.kind === 'prop' && o.parts) {
+      o.parts.forEach(p => {
+        const sized = C.SIZED_SHAPES.includes(p.shape);
+        const ms = add(sized ? sizedGeo(p.shape, p.size) : partGeo(p.shape), mat(p.color, 1), 0);
+        if (!sized) ms.scale.set(p.size[0], p.size[1], p.size[2]);
+        ms.rotation.set(p.rot[0] * RAD, p.rot[1] * RAD, p.rot[2] * RAD);
+        ms.position.set(p.at[0], p.at[1], p.at[2]);
+      });
     } else {
       const m = o.kind === 'prop' && o.who ? faces(o.color) : mat(o.color, 1);
       add(new THREE.BoxGeometry(o.size[0], o.size[1], o.size[2]), m, o.size[1] / 2);
@@ -516,6 +553,7 @@ class Editor {
     });
     if (!(this.tc.dragging && (this.sel === 'cam' || this.sel === 'look')) && !this.pilot) this.applyCam(C.sampleCam(this.scene.cam, t));
     if (this.sel && this.sel !== 'cam' && this.sel !== 'look') { const g = this.meshes.get(this.sel); if (g) this.selBox.setFromObject(g); }
+    if (this.ctx.clearOn === true) this.paintClear();
   }
   applyCam(c) {
     const k = this.shotCam;
@@ -802,6 +840,10 @@ class Editor {
     const n = this.scene.objs.filter(o => o.kind !== 'floor').length;
     return [Math.round((T[0] + ((n % 5) - 2) * 0.9) * 100) / 100, 0, Math.round((T[2] + 0.6) * 100) / 100];
   }
+  freePlace(o) {
+    if (this.ctx.placeOn === true) o.base.p = C.freeSpot(this.scene, o, o.base.p);
+    return o;
+  }
   addObj(o) {
     if (this.scene.objs.length >= C.MAX_OBJS) { this.toast('一個場景最多 ' + C.MAX_OBJS + ' 個物件'); return; }
     this.beginEdit();
@@ -841,15 +883,69 @@ class Editor {
         cards.forEach(c => p.append(btn('', '@' + c.name, '', () => {
           this.closePop();
           const color = C.pickColor(c.name, this.ctx.keys(), hx => this.ctx.clash(hx, c.name), this.takenColors());
-          this.addObj(C.makeObj('prop', { name: c.name, who: c.name, color, cm: [40, 40, 40], p: this.spot() }));
+          this.addObj(this.freePlace(C.makeObj('prop', { name: c.name, who: c.name, color, cm: [40, 40, 40], p: this.spot() })));
         })));
       }
       p.append($h('div', 'gh', '真實尺寸（寬×高×深 公分）'));
       C.PROP_PRESETS.forEach(([id, zh, cm]) => {
-        const b = btn('', zh, '', () => { this.closePop(); this.addObj(C.makeObj('prop', { name: zh, preset: id, cm, p: this.spot() })); });
+        const b = btn('', zh, '', () => {
+          this.closePop();
+          const o = C.makeObj('prop', { name: zh, preset: id, cm, p: this.spot() });
+          if (this.ctx.poseOn === true) { const tp = C.furnitureParts(id, o.size); if (tp) o.parts = tp; }
+          this.addObj(this.freePlace(o));
+        });
         b.append($h('span', 'd', cm.join('×'))); p.append(b);
       });
+      if (this.ctx.primsOn === true) this.primGroup(p);
+      if (this.ctx.textProp) this.textPropGroup(p);
     });
+  }
+  textPropGroup(p) {
+    const tp = this.ctx.textProp;
+    p.append($h('div', 'gh', '打字生道具'));
+    const row = $h('div'); row.style.cssText = 'display:flex;gap:6px;padding:2px 8px 4px';
+    const inp = $h('input'); inp.type = 'text'; inp.maxLength = 60; inp.placeholder = '例如：紅色電話亭';
+    inp.setAttribute('aria-label', '要做什麼道具');
+    inp.style.cssText = 'flex:1;min-width:0;height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--line2);background:#0f1318;color:#d7dbe0;font-size:12.5px';
+    const go = btn('', '報價', '');
+    go.style.cssText = 'width:auto;flex:none;height:30px;background:#20262e;justify-content:center';
+    const note = $h('div', 'pv-note'); note.style.cssText = 'margin:0;padding:0 8px 6px';
+    note.setAttribute('aria-live', 'polite');
+    row.append(inp, go); p.append(row, note);
+    let qid = null;
+    const reset = () => { if (qid) tp.cancel(qid); qid = null; go.textContent = '報價'; };
+    inp.oninput = () => { if (qid) { reset(); note.textContent = ''; } };
+    inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); go.click(); } };
+    go.onclick = async () => {
+      const text = inp.value.trim();
+      if (!text || go.disabled) return;
+      go.disabled = true;
+      try {
+        if (!qid) {
+          note.textContent = '報價中…';
+          const q = await tp.quote(text);
+          qid = q.id; go.textContent = '做出來';
+          note.textContent = q.price + '。按「做出來」才計費';
+          if (note.scrollIntoView) note.scrollIntoView({ block: 'nearest' });
+        } else {
+          const id = qid; qid = null;
+          note.textContent = '製作中…';
+          const prop = await tp.make(id);
+          this.closePop();
+          this.addTextProp(prop);
+          this.toast('已加入「' + prop.name + '」');
+        }
+      } catch (e) {
+        qid = null; go.textContent = '報價';
+        note.textContent = (e && e.message) || String(e);
+      } finally { go.disabled = false; }
+    };
+    setTimeout(() => inp.focus(), 0);
+  }
+  addTextProp(prop) {
+    const o = C.makeObj('prop', { name: String(prop.name || '道具').slice(0, 40), cm: prop.size.map(v => v * 100), p: this.spot() });
+    o.parts = prop.parts;
+    this.addObj(this.freePlace(C.normalize({ objs: [o] }).objs[0]));
   }
   setPop(anchor) {
     this.pop(anchor, p => {
@@ -944,7 +1040,7 @@ class Editor {
       .then(() => this.ctx.blockingLive(this.sid, { blocking: bk.blocking, blockingNotes: bk.notes }))
       .then(msg => { if (msg) this.toast(msg); }, e => this.toast('站位沒同步：' + (e && e.message || e)));
   }
-  commit() { this.dirty = true; this.queueSave(); this.renderTracks(); this.paintTrail(); this.paintCamPath(); this.renderLeft(); }
+  commit() { this.dirty = true; this.queueSave(); this.renderTracks(); this.paintTrail(); this.paintCamPath(); this.renderLeft(); if (this.ctx.clearOn === true) this.refreshClear(); }
   doUndo() {
     if (!this.undo.length) { this.toast('沒有可以復原的步驟'); return; }
     this.redo.push(JSON.stringify(this.scene));
@@ -958,7 +1054,7 @@ class Editor {
     this.afterRestore();
   }
   afterRestore() {
-    this.rebuildMeshes(); this.applyAspect();
+    this.rebuildMeshes(); this.applyAspect(); this.applyLights();
     this.dirty = true; this.queueSave();
     this.renderTop(); this.renderLeft(); this.renderRight(); this.renderTracks(); this.applyTime(); this.paintTrail(); this.paintCamPath();
   }
@@ -1096,6 +1192,8 @@ class Editor {
       s.append(bind);
     }
     R.append(s);
+    if (this.ctx.poseOn === true && o.kind === 'char') this.poseSection(R, o);
+    if (this.ctx.placeOn === true && o.kind !== 'char' && o.kind !== 'floor') this.placeSection(R, o);
 
     if (o.kind === 'char' || (o.kind === 'prop' && o.who)) {
       const c = $h('div', 'pv-sec');
@@ -1136,7 +1234,8 @@ class Editor {
     const kat = o.keys.find(k => Math.abs(k.t - C.snap(this.t)) < 1e-4);
     const row = $h('div', 'pv-row');
     row.append(btn('pv-btn pri', kat ? '◆ 更新這一幀' : '◆ 在 ' + C.fmtT(this.t) + ' 打一幀', 'K', () => this.keyNow()));
-    if (kat) {
+    if (kat && this.ctx.cam2On === true) row.append(this.easePick(kat));
+    else if (kat) {
       const io = btn('pv-btn', kat.e === 'io' ? '緩入緩出 ✓' : '等速', '到這一幀的那一段：等速或緩入緩出', () => { this.beginEdit(); kat.e = kat.e === 'io' ? 'lin' : 'io'; this.commit(); this.renderRight(); });
       row.append(io);
     }
@@ -1146,7 +1245,7 @@ class Editor {
     const sz = $h('div', 'pv-sec');
     sz.append($h('div', 'pv-h', o.kind === 'char' ? '身高' : '尺寸（公分）'));
     const f2 = $h('div', o.kind === 'char' ? 'pv-f2' : 'pv-f');
-    const cm = (lab, idx) => { const l = $h('label', null, lab); const i = $h('input'); i.type = 'number'; i.step = '1'; i.min = '1'; i.value = String(Math.round(o.size[idx] * 100)); i.onchange = () => { const n = Number(i.value); if (!(n > 0)) return; this.beginEdit(); o.size[idx] = C.clamp(n / 100, 0.01, 60); this.rebuildOne(o); this.commit(); }; l.append(i); f2.append(l); };
+    const cm = (lab, idx) => { const l = $h('label', null, lab); const i = $h('input'); i.type = 'number'; i.step = '1'; i.min = '1'; i.value = String(Math.round(o.size[idx] * 100)); i.onchange = () => { const n = Number(i.value); if (!(n > 0)) return; this.beginEdit(); o.size[idx] = C.clamp(n / 100, 0.01, 60); if (this.ctx.primsOn === true) this.fitPrim(o); if (o.parts && C.FURNITURE_PRESETS.includes(o.preset)) o.parts = C.furnitureParts(o.preset, o.size); this.rebuildOne(o); this.commit(); }; l.append(i); f2.append(l); };
     if (o.kind === 'char') { cm('身高 cm', 1); const l = $h('label', null, '比例'); l.append(Object.assign($h('input'), { value: '頭 · 上身 · 下身', disabled: true })); f2.append(l); }
     else { cm('寬', 0); cm('高', 1); cm('深', 2); }
     sz.append(f2);
@@ -1178,8 +1277,291 @@ class Editor {
       chars.forEach(o => { const r = $h('div'); r.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:4px'; const sw = $h('span'); sw.style.cssText = 'width:12px;height:12px;border-radius:3px;background:' + o.color; r.append(sw, document.createTextNode(this.ctx.keyName(o.color) + '＝' + o.who)); k.append(r); });
       s.append(k);
     }
+    if (this.ctx.clearOn === true) this.clearSection(s);
+    if (typeof this.ctx.glbExport === 'function') this.glbSection(s);
+    if (this.ctx.lightsOn === true) this.lightsSection(s);
+    if (typeof this.ctx.snaps === 'object') this.snapSection(s);
     s.append(Object.assign($h('div', 'pv-note'), { textContent: '在畫面或左邊清單點一個物件，這裡會出現它的位置、轉向與綁定的角色卡。' }));
     R.append(s);
+  }
+  refreshClear() {
+    this.clear = C.clearance(this.scene);
+    this.paintClear();
+    if (!this.sel) this.renderRight();
+  }
+  paintClear() {
+    const hot = new Set();
+    ((this.clear || {}).issues || []).forEach(it => {
+      if (it.kind === 'overlap' && it.from <= this.t + 1e-6 && this.t <= it.to + 1e-6) { hot.add(it.a); hot.add(it.b); }
+    });
+    this.meshes.forEach((g, id) => g.traverse(x => {
+      if (x.material) [].concat(x.material).forEach(m => { if (m.emissive) m.emissive.setHex(hot.has(id) ? 0x7f1d1d : 0x000000); });
+    }));
+  }
+  clearSection(s) {
+    const list = (this.clear || {}).issues || [];
+    const box = $h('div', 'pv-kn'); box.style.marginTop = '12px';
+    box.append($h('b', null, list.length ? '要注意的地方（' + list.length + '）' : '沒有穿模，角色都在畫面裡'));
+    list.slice(0, 12).forEach(it => {
+      const b = btn('pv-btn', it.text, '跳到這個時間並選取', () => { this.seek(it.from); this.select(it.a); });
+      b.style.cssText = 'display:block;width:100%;text-align:left;margin-top:4px;white-space:normal';
+      box.append(b);
+    });
+    if (list.length > 12) box.append($h('div', 'pv-note', '還有 ' + (list.length - 12) + ' 筆'));
+    s.append(box);
+  }
+  applyLights() {
+    const L = this.scene && this.scene.lights;
+    if (!L && !this.lightRig) return;
+    if (this.lightRig) { this.scene3.remove(this.lightRig); this.lightRig = null; }
+    this.hemi.visible = this.sun.visible = !L;
+    if (!L) return;
+    const R = C.resolveLights(L), g = new THREE.Group();
+    g.add(new THREE.HemisphereLight(new THREE.Color(R.ambient.color), 0x3a3a3a, R.ambient.energy * 2));
+    R.lights.forEach((l, i) => {
+      const d = new THREE.DirectionalLight(new THREE.Color(l.color), l.energy * 0.7);
+      d.position.set(l.dir[0] * 12, l.dir[1] * 12, l.dir[2] * 12);
+      if (i === 0) {
+        d.castShadow = true; d.shadow.mapSize.set(2048, 2048);
+        Object.assign(d.shadow.camera, { left: -9, right: 9, top: 9, bottom: -9, near: 0.5, far: 40 });
+        d.shadow.bias = -0.0004; d.shadow.radius = 4;
+      }
+      g.add(d);
+    });
+    this.lightRig = g; this.scene3.add(g);
+  }
+  glbSection(s) {
+    const b = btn('pv-btn', this.glbBusy ? '準備中…' : '下載 3D 場景（.glb）', '物件、人偶、攝影機和動作都在裡面，可以用 Blender 打開', () => this.glbDownload());
+    b.disabled = !!this.glbBusy;
+    b.style.cssText = 'display:block;width:100%;margin-top:12px';
+    s.append(b);
+  }
+  glbDownload() {
+    if (this.glbBusy) return;
+    this.glbBusy = true; this.renderRight();
+    return this.ctx.glbExport(JSON.parse(JSON.stringify(this.scene)))
+      .then(() => this.toast('已下載 previs.glb'))
+      .catch(e => { this.toast('下載失敗：' + ((e && e.message) || e)); })
+      .finally(() => { this.glbBusy = false; this.renderRight(); });
+  }
+  atNow(o) { const q = C.sampleObj(o, this.t); return Object.assign({}, o, { base: { p: q.p, r: q.r, s: q.s } }); }
+  placeTo(o, p, r) { const before = C.sampleObj(o, this.t); this.writeObj(o, { p, r, s: before.s }, before); }
+  pickTarget(list, val, label) {
+    const KZ = { prop: '道具', floor: '地板', wall: '牆面', box: '方塊', cyl: '圓柱', ramp: '斜坡' };
+    const x = $h('select'); x.setAttribute('aria-label', label);
+    list.forEach((t, i) => { const op = $h('option', null, t.name || (KZ[t.kind] + ' ' + (i + 1))); op.value = t.id; if (t.id === val) op.selected = true; x.append(op); });
+    return x;
+  }
+  poseSection(R, o) {
+    const s = $h('div', 'pv-sec');
+    s.append($h('div', 'pv-h', '姿勢'));
+    const ps = $h('select'); ps.setAttribute('aria-label', '姿勢');
+    [['', '簡單人偶'], ['stand', '站著'], ['walk', '走路'], ['run', '跑步'], ['sit', '坐著'], ['point', '指著前方'], ['lie', '躺著']].forEach(([v, zh]) => {
+      const op = $h('option', null, zh); op.value = v; if (v === (o.pose || '')) op.selected = true; ps.append(op);
+    });
+    ps.onchange = () => {
+      this.beginEdit();
+      if (ps.value) o.pose = ps.value; else delete o.pose;
+      delete o.hip; delete o.rest; delete o.sit_on;
+      this.rebuildOne(o); this.commit(); this.renderRight();
+    };
+    s.append(ps);
+    if (o.pose) {
+      const seats = this.scene.objs.filter(x => x.kind !== 'char' && x.kind !== 'floor');
+      s.append($h('div', 'pv-lbl', o.pose === 'sit' ? '坐在' : o.pose === 'lie' ? '躺在' : '站在'));
+      if (!seats.length) s.append($h('div', 'pv-note', '先在左邊加一張椅子、沙發或床。'));
+      else {
+        const x = this.pickTarget(seats, o.sit_on, '在哪');
+        const none = $h('option', null, '— 地上'); none.value = ''; if (!o.sit_on) none.selected = true; x.prepend(none);
+        x.onchange = () => {
+          this.beginEdit();
+          const t = this.objOf(x.value);
+          if (t) {
+            const r = C.sitOn(this.atNow(o), o.pose, this.atNow(t));
+            this.placeTo(o, r.p, r.r);
+            if (r.hip !== undefined) o.hip = r.hip; else delete o.hip;
+            delete o.rest;
+            o.sit_on = r.sit_on;
+          } else {
+            const q = C.sampleObj(o, this.t); this.placeTo(o, [q.p[0], 0, q.p[2]], q.r);
+            delete o.hip; delete o.rest; delete o.sit_on;
+          }
+          this.rebuildOne(o); this.commit(); this.renderRight();
+        };
+        s.append(x);
+      }
+    }
+    R.append(s);
+  }
+  placeSection(R, o) {
+    const s = $h('div', 'pv-sec');
+    s.append($h('div', 'pv-h', '擺放'));
+    const others = this.scene.objs.filter(x => x !== o && x.kind !== 'char');
+    if (others.length) {
+      this.placeRef = others.some(x => x.id === this.placeRef) ? this.placeRef : (others.find(x => x.kind !== 'floor') || others[0]).id;
+      const x = this.pickTarget(others, this.placeRef, '對象');
+      x.onchange = () => { this.placeRef = x.value; };
+      const go = fn => () => { const t = this.objOf(this.placeRef); if (!t) return; this.beginEdit(); const r = fn(this.atNow(o), this.atNow(t)); this.placeTo(o, r.p, r.r); this.rebuildOne(o); this.commit(); this.renderRight(); };
+      const r1 = $h('div', 'pv-row'); r1.append(x); s.append(r1);
+      const r2 = $h('div', 'pv-row');
+      r2.append(btn('pv-btn', '放到上面', '放在它的正中央、底部貼著它的頂面', go((a, t) => C.placeOn(a, t))),
+                btn('pv-btn', '靠著它', '背面貼著它的正面，面向跟它一樣', go((a, t) => C.placeAgainst(a, t, 0, 0))));
+      s.append(r2);
+    }
+    const P = this.placeOpt = Object.assign({ n: 3, dx: 60, dz: 0, cn: 6, rad: 110 }, this.placeOpt || {});
+    const f = $h('div', 'pv-f');
+    const fld = (lab, k, min, max) => { const l = $h('label', null, lab); const i = $h('input'); i.type = 'number'; i.min = String(min); i.max = String(max); i.step = '1'; i.value = String(P[k]); i.onchange = () => { const n = Number(i.value); if (Number.isFinite(n)) P[k] = C.clamp(Math.round(n), min, max); i.value = String(P[k]); }; l.append(i); f.append(l); };
+    fld('幾個', 'n', 2, 12); fld('左右 cm', 'dx', -3000, 3000); fld('前後 cm', 'dz', -3000, 3000);
+    s.append($h('div', 'pv-lbl', '排成一列：幾個、間距'), f);
+    const r3 = $h('div', 'pv-row');
+    r3.append(btn('pv-btn', '排成一列', '照間距複製出一整排（第一個就是它）', () => this.addCopies(o, C.placeRepeat(this.atNow(o), P.n, P.dx / 100, P.dz / 100))));
+    s.append(r3);
+    const f2 = $h('div', 'pv-f');
+    [['幾個', 'cn', 3, 12], ['半徑 cm', 'rad', 10, 3000]].forEach(([lab, k, min, max]) => { const l = $h('label', null, lab); const i = $h('input'); i.type = 'number'; i.min = String(min); i.max = String(max); i.step = '1'; i.value = String(P[k]); i.onchange = () => { const n = Number(i.value); if (Number.isFinite(n)) P[k] = C.clamp(Math.round(n), min, max); i.value = String(P[k]); }; l.append(i); f2.append(l); });
+    s.append($h('div', 'pv-lbl', '圍成一圈（以它現在的位置為中心，每個都面向中心）'), f2);
+    const r4 = $h('div', 'pv-row');
+    r4.append(btn('pv-btn', '圍成一圈', '', () => {
+      const all = C.placeCircle(this.atNow(o), P.cn, P.rad / 100);
+      this.addCopies(o, all.slice(1), all[0]);
+    }));
+    s.append(r4);
+    R.append(s);
+  }
+  addCopies(o, list, first) {
+    const room = C.MAX_OBJS - this.scene.objs.length;
+    if (list.length > room) { this.toast('一個場景最多 ' + C.MAX_OBJS + ' 個物件'); return; }
+    this.beginEdit();
+    if (first) this.placeTo(o, first.p, first.r);
+    list.forEach((pr, i) => {
+      const c = JSON.parse(JSON.stringify(o));
+      c.id = C.newId(o.kind[0]); c.keys = [];
+      c.base = { p: pr.p, r: pr.r, s: o.base.s.slice() };
+      if (o.name) c.name = (o.name + ' ' + (i + 2)).slice(0, 40);
+      this.scene.objs.push(c);
+      const g = this.buildMesh(c); this.meshes.set(c.id, g); this.world.add(g);
+    });
+    if (first) this.rebuildOne(o);
+    this.commit(); this.applyTime(); this.renderRight();
+    this.toast('多了 ' + list.length + ' 個');
+  }
+  lightsSection(s) {
+    const L = this.scene.lights;
+    const box = $h('div', 'pv-kn'); box.style.marginTop = '12px';
+    box.append($h('b', null, '燈光'));
+    const x = $h('select'); x.setAttribute('aria-label', '燈光');
+    [['', '一般'], ['day', '日光'], ['window', '窗光'], ['night', '夜景'], ['three_point', '三點光'], ['silhouette', '背光剪影']].forEach(([v, zh]) => {
+      const op = $h('option', null, zh); op.value = v; if (v === ((L && L.preset) || '')) op.selected = true; x.append(op);
+    });
+    x.onchange = () => {
+      this.beginEdit();
+      if (x.value) this.scene.lights = Object.assign({}, L || {}, { preset: x.value }); else delete this.scene.lights;
+      this.applyLights(); this.commit(); this.renderRight();
+    };
+    box.append(x);
+    if (L) {
+      [['az', '方向', -180, 180, 5, v => (v > 0 ? '往右 ' : v < 0 ? '往左 ' : '') + Math.abs(v) + '°', 0],
+       ['intensity', '亮度', 0, 3, 0.1, v => '×' + v.toFixed(1), 1]].forEach(([k, name, lo, hi, step, fmt, d]) => {
+        const cur = typeof L[k] === 'number' ? L[k] : d;
+        const lab = $h('div', 'pv-h'); lab.append(document.createTextNode(name), $h('em', null, fmt(cur)));
+        const rg = $h('input'); rg.type = 'range'; rg.min = String(lo); rg.max = String(hi); rg.step = String(step); rg.value = String(cur);
+        rg.setAttribute('aria-label', '燈光' + name);
+        rg.oninput = () => {
+          if (!this.lightEdit) { this.beginEdit(); this.lightEdit = true; }
+          this.scene.lights[k] = Number(rg.value); lab.lastChild.textContent = fmt(Number(rg.value)); this.applyLights();
+        };
+        rg.onchange = () => { this.lightEdit = false; this.commit(); };
+        box.append(lab, rg);
+      });
+    }
+    s.append(box);
+  }
+  easePick(kat) {
+    const x = $h('select'); x.setAttribute('aria-label', '到這一幀的速度');
+    [['lin', '等速'], ['io', '緩入緩出'], ['in', '慢慢開始'], ['out', '慢慢停下']].forEach(([v, zh]) => { const op = $h('option', null, zh); op.value = v; if (v === (kat.e || 'lin')) op.selected = true; x.append(op); });
+    x.onchange = () => { this.beginEdit(); kat.e = x.value; this.commit(); this.applyTime(); };
+    return x;
+  }
+  cam2Opts() { const P = this.cam2 || {}; return { ease: P.ease || 'io', seed: P.seed || 7, shake: P.shake == null ? 1 : P.shake }; }
+  cam2Section(m, sel) {
+    const P = this.cam2 = Object.assign({ ease: 'io', seed: 7, shake: 1 }, this.cam2 || {});
+    sel.addEventListener('change', () => this.renderRight());
+    m.append($h('div', 'pv-h', '速度變化'));
+    const x = $h('select'); x.setAttribute('aria-label', '速度變化');
+    [['io', '緩入緩出'], ['lin', '等速'], ['in', '慢慢開始'], ['out', '慢慢停下']].forEach(([v, zh]) => { const op = $h('option', null, zh); op.value = v; if (v === P.ease) op.selected = true; x.append(op); });
+    x.onchange = () => { P.ease = x.value; };
+    const r = $h('div', 'pv-row'); r.append(x); m.append(r);
+    if ((this.pickMove || (this.shot.cam || {}).move) === 'handheld') {
+      const lab = $h('div', 'pv-h'); lab.append(document.createTextNode('晃動幅度'), $h('em', null, '×' + P.shake.toFixed(1)));
+      const rg = $h('input'); rg.type = 'range'; rg.min = '0'; rg.max = '3'; rg.step = '0.1'; rg.value = String(P.shake);
+      rg.setAttribute('aria-label', '晃動幅度');
+      rg.oninput = () => { P.shake = Number(rg.value); lab.lastChild.textContent = '×' + P.shake.toFixed(1); };
+      m.append(lab, rg);
+      const r2 = $h('div', 'pv-row');
+      r2.append(btn('pv-btn', '換一種晃法', '同一種晃法每次產生都一樣；換一種會得到不同的晃動', () => { P.seed = 1 + Math.floor(Math.random() * 999998); this.genPath(sel.value); }));
+      m.append(r2);
+    }
+  }
+  primGroup(p) {
+    p.append($h('div', 'gh', '基本形狀（寬×高×深 公分）'));
+    [['box', '方塊', [40, 40, 40]], ['cyl', '圓柱', [40, 60, 40]], ['sphere', '球', [40, 40, 40]], ['cone', '圓錐', [40, 60, 40]],
+     ['wedge', '楔形', [60, 40, 60]], ['capsule', '膠囊', [30, 80, 30]], ['torus', '圓環', [60, 15, 60]]].forEach(([shape, zh, cm]) => {
+      const b = btn('', zh, '', () => {
+        this.closePop();
+        const o = C.makeObj('prop', { name: zh, cm, p: this.spot() });
+        o.parts = [{ shape, size: o.size.slice(), at: [0, o.size[1] / 2, 0], rot: [0, 0, 0], color: C.NEUTRAL.prop }];
+        this.addObj(o);
+      });
+      b.append($h('span', 'd', cm.join('×'))); p.append(b);
+    });
+  }
+  fitPrim(o) {
+    if (!o.parts || o.parts.length !== 1) return;
+    const q = o.parts[0];
+    if (q.shape === 'torus') o.size[1] = Math.min(o.size[1], o.size[0] * 0.95, o.size[2] * 0.95);
+    q.size = o.size.slice(); q.at = [0, o.size[1] / 2, 0];
+  }
+  snapSection(s) {
+    const box = $h('div', 'pv-kn'); box.style.marginTop = '12px';
+    box.append($h('b', null, '還原點'));
+    const save = btn('pv-btn', this.snapBusy ? '處理中…' : '存一個還原點', '把這一鏡現在的樣子存起來，改壞了可以回來', () => this.snapSave());
+    save.disabled = !!this.snapBusy; save.style.cssText = 'display:block;width:100%;margin-top:6px';
+    box.append(save);
+    if (this.snapList === undefined) { this.snapList = null; this.snapRefresh(); }
+    else if (this.snapList && this.snapList.length) {
+      this.snapList.slice(0, 5).forEach(c => {
+        const b = btn('pv-btn', '回到 ' + c.when, '這一鏡換回那時候的樣子（之後還能復原）', () => this.snapRestore(c));
+        b.disabled = !!this.snapBusy; b.style.cssText = 'display:block;width:100%;margin-top:4px;text-align:left';
+        box.append(b);
+      });
+    } else if (this.snapList) box.append($h('div', 'pv-note', '還沒有還原點。'));
+    s.append(box);
+  }
+  snapRefresh() {
+    const sid = this.sid;
+    return Promise.resolve().then(() => this.ctx.snaps.list(sid)).then(l => l, () => [])
+      .then(l => { if (sid === this.sid) { this.snapList = l; if (!this.sel) this.renderRight(); } });
+  }
+  async snapSave() {
+    if (this.snapBusy) return;
+    this.snapBusy = true; this.renderRight();
+    try { await this.flushSave(); await this.ctx.snaps.save(this.sid); this.toast('已存還原點'); }
+    catch (e) { this.toast('還原點沒存成：' + ((e && e.message) || e)); }
+    this.snapBusy = false; this.snapList = null;
+    await this.snapRefresh();
+  }
+  async snapRestore(c) {
+    if (this.snapBusy) return;
+    this.snapBusy = true; this.renderRight();
+    try {
+      await this.flushSave();
+      const raw = await this.ctx.snaps.restore(this.sid, c.checkpoint);
+      if (!raw) throw new Error('讀不到那時候的場景');
+      this.beginEdit();
+      this.scene = C.normalize(raw, { dur: this.scene.dur, aspect: this.scene.aspect });
+      this.snapBusy = false;
+      this.afterRestore();
+      this.toast('已回到 ' + c.when);
+    } catch (e) { this.snapBusy = false; this.toast('沒回去：' + ((e && e.message) || e)); this.renderRight(); }
   }
   paintRead() {
     if (!this.ptr || !this.tc.dragging) return;
@@ -1245,6 +1627,7 @@ class Editor {
     });
     sel.onchange = () => { this.pickMove = sel.value; };
     const r2 = $h('div', 'pv-row'); r2.append(sel); m.append(r2);
+    if (this.ctx.cam2On === true) this.cam2Section(m, sel);
     const r3 = $h('div', 'pv-row');
     r3.append(btn('pv-btn pri', '產生攝影機路徑', '照上面的運鏡、景別、角度與速度，產生起始的攝影機關鍵幀（會取代目前的攝影機路徑，可以復原）', () => this.genPath(sel.value)));
     m.append(r3);
@@ -1264,12 +1647,13 @@ class Editor {
     const adjOn = this.ctx.camAdjOn === true;
     const adj = adjOn ? (adjust !== undefined ? C.camAdjust(adjust) : (this.scene.cam.adjust || null)) : null;
     if (adj) sc.adjust = adj;
+    if (this.ctx.cam2On === true) Object.assign(sc, this.cam2Opts());
     const fol = (() => {
       const ch = this.scene.objs.filter(o => o.kind === 'char' && o.keys.length);
       if (!ch.length) return null;
       return t => { const p = C.sampleObj(ch[0], t).p; return [p[0], ch[0].size[1] * 0.8 + p[1], p[2]]; };
     })();
-    const pc = { target: C.subjectTarget(this.scene, 0, sc.size), dur: this.scene.dur, follow: fol };
+    const pc = { target: C.subjectTarget(this.scene, 0, sc.size, this.ctx.poseOn === true ? { poseAim: true } : undefined), dur: this.scene.dur, follow: fol };
     if (this.ctx.rigOn === true && this.scene.subject_height != null) {
       const h = this.tallest();
       if (h) this.scene.subject_height = h;

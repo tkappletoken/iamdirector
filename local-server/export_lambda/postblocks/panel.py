@@ -69,6 +69,12 @@ LABELS = {
                                                  {"value": 720, "label": "720"}, {"value": 1080, "label": "1080"}]},
               "format": {"name": "圖檔格式", "values": [{"value": "jpg", "label": "JPG"}, {"value": "png", "label": "PNG"}]},
               "dark": {"name": "太暗的門檻"}, "flat": {"name": "整片同色的門檻"}},
+    "dizzy": {"shots": {"name": "第幾鏡（逗號分開）"}, "seconds": {"name": "持續幾秒"},
+              "shake": {"name": "晃動", "values": [{"value": "light", "label": "輕"}, {"value": "medium", "label": "中"},
+                                                 {"value": "strong", "label": "重"}]},
+              "flash": {"name": "閃一下白"}, "heartbeat": {"name": "心跳聲"}},
+    "blink": {"seams": {"name": "第幾個接縫（逗號分開）"}},
+    "ripple": {"seams": {"name": "第幾個接縫（逗號分開）"}, "seconds": {"name": "波動幾秒"}},
 }
 
 CLIENT_BLOCKS = [

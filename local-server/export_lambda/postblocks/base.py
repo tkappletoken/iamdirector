@@ -55,3 +55,30 @@ def _check_value(bid, name, spec, v):
     if t in ("list", "object", "time"):
         return v
     raise PipelineError("%s：參數表寫了不認得的型別 %r" % (where, t))
+
+POST_FX_ENV = "STUDIO_POST_FX"
+
+def post_fx_enabled():
+    import os
+    return os.environ.get(POST_FX_ENV, "").strip().lower() in ("1", "on", "true")
+
+def number_list(bid, name, text, limit=16):
+    parts = [x.strip() for x in str(text or "").split(",")]
+    if not parts or len(parts) > limit or not all(x.isdigit() and 0 < int(x) < 1000 for x in parts):
+        raise PipelineError("%s.%s 要是用逗號分開的編號，例如 1,3" % (bid, name))
+    return sorted({int(x) for x in parts})
+
+def seam_times(spec):
+    out, acc = [], 0.0
+    for v in spec["video"][:-1]:
+        acc = round(acc + v["out"] - v["in"], 3)
+        out.append(acc)
+    return out
+
+def shot_spans(spec):
+    out, acc = [], 0.0
+    for v in spec["video"]:
+        end = round(acc + v["out"] - v["in"], 3)
+        out.append((acc, end))
+        acc = end
+    return out
