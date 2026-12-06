@@ -7,6 +7,10 @@ linked into the app itself; you may replace them with your own builds.
 - CPython 3.12.16, build `20261026` from https://github.com/astral-sh/python-build-standalone
 - License: Python Software Foundation License (and the licenses of its bundled components,
   listed inside the distribution).
+- `Resources/python/cacert.pem`: root certificates from certifi 2026.11.20
+  (https://github.com/certifi/python-certifi, sha256
+  bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1), derived from Mozilla's CA list.
+  License: Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/). Used on Windows only.
 
 ## FFmpeg (LGPL build) — `Resources/ffmpeg/`
 - FFmpeg 8.1.3, source: https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz
