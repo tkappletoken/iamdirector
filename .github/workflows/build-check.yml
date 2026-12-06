@@ -99,6 +99,11 @@ jobs:
           esac
           echo "架構正確：${OS} ${ARCH}"
 
+      - name: Windows x64 安裝冒煙（靜默安裝、啟動、本機伺服器要回 tools/list、關掉）
+        if: matrix.os == 'win' && matrix.arch == 'x64'
+        shell: bash
+        run: node scripts/smoke-win-install.mjs "$(ls dist/*-win-x64.exe)"
+
       - name: 檢查 app-update.yml（自動更新來源；不能帶 token）
         shell: bash
         env:

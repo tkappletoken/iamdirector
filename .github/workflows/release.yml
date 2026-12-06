@@ -348,6 +348,10 @@ jobs:
           m="$(node -e "const b=require('fs').readFileSync(process.argv[1]);const o=b.readUInt32LE(0x3c);console.log(b.readUInt16LE(o+4).toString(16))" "${main}")"
           want="$([ "${ARCH}" = x64 ] && echo 8664 || echo aa64)"
           [ "${m}" = "${want}" ] || { echo "::error::主程式 PE machine 是 0x${m}，應該是 0x${want}"; exit 1; }
+      - name: Windows x64 安裝冒煙（靜默安裝、啟動、本機伺服器要回 tools/list、關掉）
+        if: matrix.arch == 'x64'
+        shell: bash
+        run: node scripts/smoke-win-install.mjs "dist/iamdirector-${TAG#desktop-v}-win-x64.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: win-${{ matrix.arch }}
