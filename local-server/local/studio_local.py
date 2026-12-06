@@ -618,21 +618,38 @@ class State:
         return {"engine": self.concat_engine(), "setting": self.concat_engine_setting(), "env": env,
                 "choices": list(CONCAT_ENGINES)}
 
-    def agent_scope_setting(self):
+    def _switch_file(self, name):
+        bad = self.__dict__.setdefault("_unreadable", {})
         try:
-            with open(os.path.join(self.data_dir, "agent_scope.json"), encoding="utf-8") as f:
-                v = json.load(f).get("scope")
-            return v if v in AGENT_SCOPES else None
-        except (OSError, ValueError, AttributeError):
+            with open(os.path.join(self.data_dir, name), encoding="utf-8") as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            d = None
+        except OSError as e:
+            why = "%s: %s" % (type(e).__name__, e.strerror or e)
+            if bad.get(name) != why:
+                sys.stderr.write("[settings] 讀不到 %s：%s\n" % (name, why))
+            bad[name] = why
             return None
+        except ValueError:
+            d = None
+        bad.pop(name, None)
+        return d if isinstance(d, dict) else None
+
+    def switch_unreadable(self, name):
+        return self.__dict__.get("_unreadable", {}).get(name)
+
+    def _with_unreadable(self, info, name):
+        why = self.switch_unreadable(name)
+        return dict(info, unreadable=why) if why else info
+
+    def agent_scope_setting(self):
+        v = (self._switch_file("agent_scope.json") or {}).get("scope")
+        return v if v in AGENT_SCOPES else None
 
     def agentloop_setting(self):
-        try:
-            with open(os.path.join(self.data_dir, "agent_loop.json"), encoding="utf-8") as f:
-                v = json.load(f).get("on")
-            return v if isinstance(v, bool) else None
-        except (OSError, ValueError, AttributeError):
-            return None
+        v = (self._switch_file("agent_loop.json") or {}).get("on")
+        return v if isinstance(v, bool) else None
 
     def agentloop_on(self):
         v = self.agentloop_setting()
@@ -680,12 +697,8 @@ class State:
         return any(str(take.get(k)) in ids for k in ("id", "job_id", "approval_id") if take.get(k))
 
     def uiprofiles_setting(self):
-        try:
-            with open(os.path.join(self.data_dir, "ui_profiles.json"), encoding="utf-8") as f:
-                v = json.load(f).get("on")
-            return v if isinstance(v, bool) else None
-        except (OSError, ValueError, AttributeError):
-            return None
+        v = (self._switch_file("ui_profiles.json") or {}).get("on")
+        return v if isinstance(v, bool) else None
 
     def uiprofiles_on(self):
         v = self.uiprofiles_setting()
@@ -694,19 +707,15 @@ class State:
         return os.environ.get("STUDIO_LOCAL_UI_PROFILES", "").strip().lower() in ("on", "1", "true")
 
     def uiprofiles_onboarding(self):
-        try:
-            with open(os.path.join(self.data_dir, "ui_profiles.json"), encoding="utf-8") as f:
-                v = json.load(f).get("onboarding")
-            if isinstance(v, bool):
-                return v
-        except (OSError, ValueError, AttributeError):
-            pass
+        v = (self._switch_file("ui_profiles.json") or {}).get("onboarding")
+        if isinstance(v, bool):
+            return v
         return os.environ.get("STUDIO_LOCAL_UI_ONBOARDING", "").strip().lower() in ("on", "1", "true")
 
     def uiprofiles_info(self):
         env = os.environ.get("STUDIO_LOCAL_UI_PROFILES", "").strip().lower() or None
-        return {"on": self.uiprofiles_on(), "setting": self.uiprofiles_setting(), "env": env,
-                "onboarding": self.uiprofiles_onboarding()}
+        return self._with_unreadable({"on": self.uiprofiles_on(), "setting": self.uiprofiles_setting(), "env": env,
+                                      "onboarding": self.uiprofiles_onboarding()}, "ui_profiles.json")
 
     _KEEP = object()
 
@@ -750,24 +759,16 @@ class State:
             return False
 
     def frame_relay_setting(self):
-        try:
-            with open(os.path.join(self.data_dir, "frame_relay.json"), encoding="utf-8") as f:
-                v = json.load(f).get("on")
-            return v if isinstance(v, bool) else None
-        except (OSError, ValueError, AttributeError):
-            return None
+        v = (self._switch_file("frame_relay.json") or {}).get("on")
+        return v if isinstance(v, bool) else None
 
     def frame_relay_on(self):
         v = self.frame_relay_setting()
         return v if v is not None else frame_relay_on()
 
     def agent_qc_setting(self):
-        try:
-            with open(os.path.join(self.data_dir, "agent_qc.json"), encoding="utf-8") as f:
-                v = json.load(f).get("on")
-            return v if isinstance(v, bool) else None
-        except (OSError, ValueError, AttributeError):
-            return None
+        v = (self._switch_file("agent_qc.json") or {}).get("on")
+        return v if isinstance(v, bool) else None
 
     def agent_qc_on(self):
         v = self.agent_qc_setting()
@@ -777,7 +778,7 @@ class State:
 
     def agent_qc_info(self):
         env = os.environ.get("STUDIO_LOCAL_AGENT_QC", "").strip().lower() or None
-        return {"on": self.agent_qc_on(), "setting": self.agent_qc_setting(), "env": env}
+        return self._with_unreadable({"on": self.agent_qc_on(), "setting": self.agent_qc_setting(), "env": env}, "agent_qc.json")
 
     def set_agent_qc(self, value):
         path = os.path.join(self.data_dir, "agent_qc.json")
@@ -803,7 +804,8 @@ class State:
 
     def frame_relay_info(self):
         env = os.environ.get(FRAME_RELAY_ENV, "").strip().lower() or None
-        return {"on": self.frame_relay_on(), "setting": self.frame_relay_setting(), "env": env}
+        return self._with_unreadable({"on": self.frame_relay_on(), "setting": self.frame_relay_setting(), "env": env},
+                                     "frame_relay.json")
 
     def set_frame_relay(self, value):
         path = os.path.join(self.data_dir, "frame_relay.json")
@@ -822,7 +824,8 @@ class State:
 
     def agentloop_info(self):
         env = os.environ.get("STUDIO_LOCAL_AGENT_LOOP", "").strip().lower() or None
-        return {"on": self.agentloop_on(), "setting": self.agentloop_setting(), "env": env}
+        return self._with_unreadable({"on": self.agentloop_on(), "setting": self.agentloop_setting(), "env": env},
+                                     "agent_loop.json")
 
     def set_agentloop(self, value):
         path = os.path.join(self.data_dir, "agent_loop.json")
@@ -840,12 +843,8 @@ class State:
             return False
 
     def mcp_direct_setting(self):
-        try:
-            with open(os.path.join(self.data_dir, "mcp_direct.json"), encoding="utf-8") as f:
-                v = json.load(f).get("on")
-            return v if isinstance(v, bool) else None
-        except (OSError, ValueError, AttributeError):
-            return None
+        v = (self._switch_file("mcp_direct.json") or {}).get("on")
+        return v if isinstance(v, bool) else None
 
     def mcp_direct_on(self):
         v = self.mcp_direct_setting()
@@ -855,8 +854,8 @@ class State:
 
     def mcp_direct_info(self):
         env = os.environ.get("STUDIO_LOCAL_MCP_DIRECT", "").strip().lower() or None
-        return {"on": self.mcp_direct_on(), "setting": self.mcp_direct_setting(), "env": env,
-                "approval_cards": approvals.cards_on()}
+        return self._with_unreadable({"on": self.mcp_direct_on(), "setting": self.mcp_direct_setting(), "env": env,
+                                      "approval_cards": approvals.cards_on()}, "mcp_direct.json")
 
     def set_mcp_direct(self, value):
         path = os.path.join(self.data_dir, "mcp_direct.json")
@@ -895,8 +894,10 @@ class State:
 
     def agent_scope_info(self):
         env = os.environ.get("STUDIO_LOCAL_AGENT_SCOPE", "").strip().lower() or None
-        return {"scope": self.agent_scope_now(), "setting": self.agent_scope_setting(), "env": env,
-                "choices": list(AGENT_SCOPES), "full_adds": sorted("%s %s" % x for x in AGENT_FULL if x != AGENT_TX_ROUTE or agent_tx.on())}
+        return self._with_unreadable({"scope": self.agent_scope_now(), "setting": self.agent_scope_setting(), "env": env,
+                                      "choices": list(AGENT_SCOPES),
+                                      "full_adds": sorted("%s %s" % x for x in AGENT_FULL if x != AGENT_TX_ROUTE or agent_tx.on())},
+                                     "agent_scope.json")
 
     def set_key(self, key):
         with self.lock:
@@ -1283,7 +1284,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _json(self, code, obj):
-        if code == 403 and isinstance(obj, dict):
+        if code in (403, 503) and isinstance(obj, dict):
             obj = dict(obj, local=True)
         self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
 
@@ -1380,6 +1381,7 @@ class Handler(BaseHTTPRequestHandler):
             manifest["ref_labels"] = True
         if text_prop.on():
             manifest["text_prop_ai"] = True
+        manifest.update(scene_spec.editor_flags())
         if cast_refs.profile_on():
             manifest["cast_profile"] = True
         if sfx_library.on():
@@ -2387,17 +2389,39 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("quote_only"):
             cancel()
             return self._json(200, dict(out, quoted=True))
+        card = None
+        if not self._human():
+            try:
+                card, stop = st.db.run(lambda c, u: approvals.direct_cap_gate(
+                    c, u, qid, "own_key", cap, info, require_limits=approvals.cards_on(), open_ended=True))
+            except Exception as e:
+                sys.stderr.write("[video-edit] 上限判不了 %s：%s\n" % (qid, type(e).__name__))
+                card, stop = None, (503, "改片暫時不能用，請稍後再試")
+            if stop:
+                cancel()
+                return self._json(stop[0], dict(out, error=stop[1], direct=True, sent=False))
         sent = {}
 
         def capture(code, obj, set_cookie=None):
             sent["code"], sent["obj"] = code, obj
         self._json = capture
+        self._via_card = card is not None
         try:
             self._confirm(qid, True)
         finally:
             del self._json
+            self._via_card = False
         r = sent.get("obj") if isinstance(sent.get("obj"), dict) else {"data": sent.get("obj")}
-        return self._json(sent.get("code", 500), dict(r, **out))
+        code = sent.get("code", 500)
+        if card is not None:
+            try:
+                ok = 200 <= code < 300
+                st.db.run(lambda c, u: approvals.mark_result(
+                    c, u, card["id"], job_id=r.get("id") if ok else None,
+                    error=None if ok else (r.get("error") or "HTTP %s" % code)))
+            except Exception as e:
+                sys.stderr.write("[video-edit] 卡片結果記不下來 %s：%s\n" % (qid, type(e).__name__))
+        return self._json(code, dict(r, **out))
 
     def _confirm(self, qid, confirm):
         st = self.state
@@ -2913,7 +2937,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _agentloop(self, op, body):
         if not self.state.agentloop_on():
-            return self._json(501, {"error": AGENT_LOOP_OFF})
+            return self._json(501, self.state._with_unreadable({"error": AGENT_LOOP_OFF}, "agent_loop.json"))
         return self._json(*self._agentloop_call(op, body))
 
     def _agentloop_call(self, op, body):
@@ -3019,7 +3043,7 @@ class Handler(BaseHTTPRequestHandler):
     def _work_run(self, body):
         st = self.state
         if not st.agentloop_on():
-            return self._json(501, {"error": AGENT_LOOP_OFF})
+            return self._json(501, self.state._with_unreadable({"error": AGENT_LOOP_OFF}, "agent_loop.json"))
         b = body if isinstance(body, dict) else {}
         bad = set(b) - {"project_id", "model", "run", "event", "decision"}
         if bad:
@@ -4037,7 +4061,7 @@ class Handler(BaseHTTPRequestHandler):
     def _agent_film(self, run):
         st = self.state
         if not st.agentloop_on():
-            return self._json(501, {"error": AGENT_LOOP_OFF})
+            return self._json(501, self.state._with_unreadable({"error": AGENT_LOOP_OFF}, "agent_loop.json"))
         got = self._film_picks(run)
         if not got:
             return self._json(404, {"error": "沒有這一次拍片"})
@@ -4923,7 +4947,7 @@ class Handler(BaseHTTPRequestHandler):
     def _export_config(self):
         st = self.state
         ok = bool(st.ffmpeg and st.ffprobe)
-        return {"enabled": ok, "reason": None if ok else "這台電腦找不到 ffmpeg，暫時只能在瀏覽器預覽。",
+        return {"enabled": ok, "reason": None if ok else "這台電腦沒有影片轉檔工具，暫時不能匯出，可以先預覽。",
                 "h264": st.h264_state(), "containers": ["mp4", "webm"] if st.needs_openh264() else ["mp4"],
                 "price_points": "0", "preview": True, "aspects": list(export_spec.ASPECTS),
                 "resolutions": list(export_spec.RESOLUTIONS), "fps": list(export_spec.FPS_ALLOWED),

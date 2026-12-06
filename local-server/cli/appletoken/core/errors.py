@@ -39,7 +39,7 @@ class ApiError(AppleTokenError):
         if detail:
             parts.append(self._flatten(detail))
         local = isinstance(self.payload, dict) and self.payload.get("local") is True
-        hint = None if local and status == 403 else _GUARD_HINTS.get(status)
+        hint = None if local and status in (403, 503) else _GUARD_HINTS.get(status)
         if status == 403 and isinstance(self.payload, dict) and self.payload.get("code") == "coming_soon":
             hint = _COMING_SOON_HINT
         if hint:

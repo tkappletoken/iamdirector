@@ -5,6 +5,12 @@ from . import camera_path, camera_rigs, shots
 from . import pose as posing
 
 FLAG = "STUDIO_PREVIS_CLEARANCE"
+OCCL_FLAG = "STUDIO_PREVIS_OCCLUSION"
+SAFE_FLAG = "STUDIO_PREVIS_SAFE_ZONE"
+OBB_FLAG = "STUDIO_PREVIS_OBB"
+SAFE_ZONES = (("bottom", "底部字幕區", -1.0, 1.0, -1.0, -0.6), ("right", "右側按鈕欄", 0.72, 1.0, -0.6, 0.4))
+ZONE_NAMES = {z[0]: z[1] for z in SAFE_ZONES}
+OCCL_MIN = 2
 STEP = 1 / 12
 TOL = 0.02
 FIG = {"lower": (0.22, 0.48, 0.13), "upper": (0.27, 0.36, 0.15), "head": (0.14, 0.14, 0.14)}
@@ -18,6 +24,10 @@ KIND_NAMES = {"wall": "牆", "box": "方塊", "cyl": "圓柱", "prop": "道具",
 def enabled(env=None):
     env = os.environ if env is None else env
     return str(env.get(FLAG, "off")).strip().lower() == "on"
+
+def occlusion_on(env=None):
+    env = os.environ if env is None else env
+    return str(env.get(OCCL_FLAG, "off")).strip().lower() == "on"
 
 def _jround(x):
     return math.floor(x + 0.5)
@@ -47,10 +57,10 @@ def _hull(pts):
         hi.append(p)
     return lo[:-1] + hi[:-1]
 
-def _boxes(o):
+def _boxes(o, t=0.0):
     w, h, d = o["size"]
     if o["kind"] == "char" and o.get("pose"):
-        return [_part_box(q) for q in posing.parts(h, o["pose"], o.get("hip"), o.get("rest"))]
+        return [_part_box(q) for q in posing.parts_at(o, t)]
     if o["kind"] == "prop" and o.get("parts"):
         return [_part_box(q) for q in o["parts"]]
     if o["kind"] == "char":
@@ -78,7 +88,7 @@ def _prism(box, pose):
             poly.append((c * vx + n * vz + p[0], -n * vx + c * vz + p[2]))
         xs, zs = [q[0] for q in poly], [q[1] for q in poly]
         return {"poly": poly, "y": (p[1] + (cy - hh) * s[1], p[1] + (cy + hh) * s[1]),
-                "bb": (min(xs), max(xs), min(zs), max(zs))}
+                "bb": (min(xs), max(xs), min(zs), max(zs)), "box": box, "pose": pose, "rot": False}
     R = _rot(pose["r"])
     L = _rot(lr) if lr is not None else None
     xz, ys = [], []
@@ -92,7 +102,40 @@ def _prism(box, pose):
                 ys.append(w[1])
     poly = _hull(xz)
     xs, zs = [q[0] for q in poly], [q[1] for q in poly]
-    return {"poly": poly, "y": (min(ys), max(ys)), "bb": (min(xs), max(xs), min(zs), max(zs))}
+    return {"poly": poly, "y": (min(ys), max(ys)), "bb": (min(xs), max(xs), min(zs), max(zs)), "box": box, "pose": pose, "rot": True}
+
+def _obb(pr):
+    if "obb" not in pr:
+        hw, hh, hd, c, lr = pr["box"]
+        pose = pr["pose"]
+        s, p = pose["s"], pose["p"]
+        R = _rot(pose["r"])
+        M = R
+        if lr is not None:
+            L = _rot(lr)
+            M = [[sum(R[i][k] * L[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+        v = [c[i] * s[i] for i in range(3)]
+        C = [sum(R[i][j] * v[j] for j in range(3)) + p[i] for i in range(3)]
+        pr["obb"] = (C, [[M[i][j] for i in range(3)] for j in range(3)], (hw * s[0], hh * s[1], hd * s[2]))
+    return pr["obb"]
+
+def _sat3(A, B):
+    (ca, aa, ha), (cb, ab, hb) = A, B
+    d = [cb[i] - ca[i] for i in range(3)]
+    best = math.inf
+    axes = aa + ab + [[x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]] for x in aa for y in ab]
+    for L in axes:
+        n = math.sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2])
+        if n < 1e-9:
+            continue
+        L = [L[0] / n, L[1] / n, L[2] / n]
+        ra = sum(ha[i] * abs(aa[i][0] * L[0] + aa[i][1] * L[1] + aa[i][2] * L[2]) for i in range(3))
+        rb = sum(hb[i] * abs(ab[i][0] * L[0] + ab[i][1] * L[1] + ab[i][2] * L[2]) for i in range(3))
+        ov = ra + rb - abs(d[0] * L[0] + d[1] * L[1] + d[2] * L[2])
+        if ov <= 0:
+            return 0.0
+        best = min(best, ov)
+    return 0.0 if best is math.inf else best
 
 def _sat(a, b):
     depth = math.inf
@@ -117,11 +160,11 @@ def _sat(a, b):
 def _union(P):
     return (min(q["bb"][0] for q in P), max(q["bb"][1] for q in P), min(q["bb"][2] for q in P), max(q["bb"][3] for q in P))
 
-def _shape(o, pose):
-    P = [_prism(b, pose) for b in _boxes(o)]
+def _shape(o, pose, t=0.0):
+    P = [_prism(b, pose) for b in _boxes(o, t)]
     return P, _union(P)
 
-def _depth(A, B):
+def _depth(A, B, obb=False):
     (A, ua), (B, ub) = A, B
     if ua[1] <= ub[0] or ub[1] <= ua[0] or ua[3] <= ub[2] or ub[3] <= ua[2]:
         return 0.0
@@ -133,14 +176,90 @@ def _depth(A, B):
             dy = min(a["y"][1], b["y"][1]) - max(a["y"][0], b["y"][0])
             if dy <= 0:
                 continue
-            best = max(best, min(dy, _sat(a["poly"], b["poly"])))
+            if obb and (a["rot"] or b["rot"]):
+                best = max(best, _sat3(_obb(a), _obb(b)))
+            else:
+                best = max(best, min(dy, _sat(a["poly"], b["poly"])))
     return best
+
+def _clip(a, d, pr):
+    y0, y1 = pr["y"]
+    if abs(d[1]) < 1e-12:
+        if not (y0 < a[1] < y1):
+            return None
+        t0, t1 = 0.0, 1.0
+    else:
+        u, v = (y0 - a[1]) / d[1], (y1 - a[1]) / d[1]
+        t0, t1 = max(0.0, min(u, v)), min(1.0, max(u, v))
+    poly = pr["poly"]
+    n = len(poly)
+    if n < 3:
+        return None
+    area = sum(poly[i][0] * poly[(i + 1) % n][1] - poly[(i + 1) % n][0] * poly[i][1] for i in range(n))
+    sg = 1.0 if area > 0 else -1.0
+    inside = y0 < a[1] < y1
+    for i in range(n):
+        x1, z1 = poly[i]
+        x2, z2 = poly[(i + 1) % n]
+        ex, ez = x2 - x1, z2 - z1
+        f0 = sg * (ex * (a[2] - z1) - ez * (a[0] - x1))
+        f1 = sg * (ex * d[2] - ez * d[0])
+        if f0 <= 0:
+            inside = False
+        if abs(f1) < 1e-12:
+            if f0 < 0:
+                return None
+        elif f1 > 0:
+            t0 = max(t0, -f0 / f1)
+        else:
+            t1 = min(t1, -f0 / f1)
+    if inside or t1 <= t0:
+        return None
+    return t0, t1
+
+def _seg_bb(a, d, bb):
+    t0, t1 = 0.0, 1.0
+    for p0, dd, lo, hi in ((a[0], d[0], bb[0], bb[1]), (a[2], d[2], bb[2], bb[3])):
+        if abs(dd) < 1e-12:
+            if p0 < lo or p0 > hi:
+                return False
+            continue
+        u, v = (lo - p0) / dd, (hi - p0) / dd
+        if u > v:
+            u, v = v, u
+        t0, t1 = max(t0, u), min(t1, v)
+        if t1 < t0:
+            return False
+    return True
+
+def _blocker(c, q, me, objs, cur):
+    a = c["p"]
+    d = [q[0] - a[0], q[1] - a[1], q[2] - a[2]]
+    ln = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+    ylo, yhi = min(a[1], q[1]), max(a[1], q[1])
+    x0, x1, z0, z1 = min(a[0], q[0]), max(a[0], q[0]), min(a[2], q[2]), max(a[2], q[2])
+    best, who = math.inf, None
+    for o in objs:
+        if o["id"] == me:
+            continue
+        P, u = cur[o["id"]]
+        if u[1] < x0 or x1 < u[0] or u[3] < z0 or z1 < u[2] or not _seg_bb(a, d, u):
+            continue
+        for pr in P:
+            if pr["y"][1] < ylo or pr["y"][0] > yhi or not _seg_bb(a, d, pr["bb"]):
+                continue
+            seg = _clip(a, d, pr)
+            if seg and (seg[1] - seg[0]) * ln > TOL and seg[0] < best:
+                best, who = seg[0], o["id"]
+    return who
 
 def _pair_ok(a, b):
     if a["kind"] in PASS or b["kind"] in PASS:
         return False
     for x, y in ((a, b), (b, a)):
         if x["kind"] == "char" and x.get("sit_on") == y["id"] and not y.get("parts"):
+            return False
+        if isinstance(y.get("hold"), dict) and y["hold"].get("id") == x["id"]:
             return False
     return not (a["kind"] in SET and b["kind"] in SET)
 
@@ -160,11 +279,29 @@ def _cam(scene):
         return camera_path.apply(scene)[0]["cam"]
     return cam if cam.get("base") else None
 
-def check(scene):
+def safe_on(env=None):
+    env = os.environ if env is None else env
+    return str(env.get(SAFE_FLAG, "off")).strip().lower() == "on"
+
+def zone_of(xy):
+    for key, _n, x0, x1, y0, y1 in SAFE_ZONES:
+        if x0 <= xy[0] <= x1 and y0 <= xy[1] <= y1:
+            return key
+    return None
+
+def obb_on(env=None):
+    env = os.environ if env is None else env
+    return str(env.get(OBB_FLAG, "off")).strip().lower() == "on"
+
+def check(scene, occlusion=None, safe=None, obb=None):
+    occl = occlusion_on() if occlusion is None else bool(occlusion)
+    obb = obb_on() if obb is None else bool(obb)
+    safe = (safe_on() if safe is None else bool(safe)) and (scene.get("aspect") or "16:9") == "9:16"
+    runs = {}
     objs = [o for o in scene.get("objs") or [] if o.get("kind") not in PASS]
     pairs = [(b, a) if _rank(b) < _rank(a) else (a, b)
              for i, a in enumerate(objs) for b in objs[i + 1:] if _pair_ok(a, b)]
-    moving = {o["id"] for o in objs if o.get("keys")}
+    moving = {o["id"] for o in objs if o.get("keys") or o.get("pose_keys")}
     cam = _cam(scene)
     aspect = scene.get("aspect") or "16:9"
     ts = _times(scene.get("dur") or 5)
@@ -174,14 +311,15 @@ def check(scene):
     def close(key, t_end):
         it = open_.pop(key)
         it["to"] = t_end
-        issues.append(it)
+        if key[0] != "occluded" or runs.pop(key, 0) >= OCCL_MIN:
+            issues.append(it)
 
     prev = 0.0
     for t in ts:
         cur = {}
         for o in objs:
             if o["id"] in moving:
-                cur[o["id"]] = _shape(o, shots.sample(o, t))
+                cur[o["id"]] = _shape(o, shots.sample(o, t), t)
             else:
                 if o["id"] not in static:
                     static[o["id"]] = _shape(o, shots.sample(o, 0))
@@ -190,7 +328,7 @@ def check(scene):
         for a, b in pairs:
             if a["id"] not in moving and b["id"] not in moving and t > 0:
                 continue
-            d = _depth(cur[a["id"]], cur[b["id"]])
+            d = _depth(cur[a["id"]], cur[b["id"]], obb)
             if d > TOL:
                 hit[("overlap", a["id"], b["id"])] = d
         if cam:
@@ -201,23 +339,34 @@ def check(scene):
                 s = shots.sample(o, t)
                 h = o["size"][1] * s["s"][1]
                 if o.get("pose"):
-                    ps = posing.parts(o["size"][1], o["pose"], o.get("hip"), o.get("rest"))
+                    ps = posing.parts_at(o, t)
                     R = _rot(s["r"])
                     pts = [[sum(R[i][j] * (a[j] * s["s"][j]) for j in range(3)) + s["p"][i] for i in range(3)]
                            for a in (posing.anchor(ps, "pelvis"), posing.anchor(ps, "head"))]
                 else:
                     pts = ([s["p"][0], s["p"][1] + h * 0.24, s["p"][2]], [s["p"][0], s["p"][1] + h * 0.93, s["p"][2]])
-                inside = False
+                ins, xys = [], []
                 for q in pts:
                     xy = camera_rigs.project(c, q, aspect)
-                    if xy and abs(xy[0]) <= 1 and abs(xy[1]) <= 1:
-                        inside = True
-                if not inside:
+                    xys.append(xy)
+                    ins.append(bool(xy and abs(xy[0]) <= 1 and abs(xy[1]) <= 1))
+                if safe and ins[1]:
+                    z = zone_of(xys[1])
+                    if z:
+                        hit[("ui_zone", o["id"], z)] = 0.0
+                if not any(ins):
                     hit[("off_frame", o["id"], "")] = 0.0
+                elif occl:
+                    if ins[1]:
+                        who = _blocker(c, pts[1], o["id"], objs, cur)
+                        if who is not None:
+                            hit[("occluded", o["id"], who)] = 0.0
         for key in list(open_):
             if key not in hit and not (key[0] == "overlap" and key[1] not in moving and key[2] not in moving):
                 close(key, prev)
         for key, d in hit.items():
+            if key[0] == "occluded":
+                runs[key] = runs.get(key, 0) + 1
             if key in open_:
                 open_[key]["depth_cm"] = max(open_[key]["depth_cm"], _jround(d * 100))
             else:
@@ -228,8 +377,8 @@ def check(scene):
     by_id = {o["id"]: o for o in objs}
     for it in issues:
         it["a_name"] = _label(by_id[it["a"]])
-        it["b_name"] = _label(by_id[it["b"]]) if it["b"] else ""
-        if it["kind"] == "off_frame":
+        it["b_name"] = ZONE_NAMES[it["b"]] if it["kind"] == "ui_zone" else _label(by_id[it["b"]]) if it["b"] else ""
+        if it["kind"] in ("off_frame", "occluded", "ui_zone"):
             del it["depth_cm"]
         it["text"] = message(it)
     issues.sort(key=lambda i: (i["from"], i["kind"], i["a"], i["b"]))
@@ -240,4 +389,8 @@ def message(it):
     span = "%.1f–%.1f 秒" % (a, b) if b > a else "%.1f 秒" % a
     if it["kind"] == "off_frame":
         return "「%s」在 %s 不在畫面裡" % (it["a_name"], span)
+    if it["kind"] == "ui_zone":
+        return "「%s」在 %s 臉落在%s，直式平台會蓋住" % (it["a_name"], span, it["b_name"])
+    if it["kind"] == "occluded":
+        return "「%s」在 %s 被「%s」擋住臉" % (it["a_name"], span, it["b_name"])
     return "「%s」和「%s」在 %s 重疊（最深 %d 公分）" % (it["a_name"], it["b_name"], span, it["depth_cm"])

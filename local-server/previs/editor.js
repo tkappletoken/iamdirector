@@ -101,6 +101,7 @@ const CSS = `
 .pv-pip.narrow .lb{font-size:9px;letter-spacing:.02em;padding:5px 6px}
 .pv-frame{position:absolute;pointer-events:none;box-shadow:0 0 0 1px rgba(255,255,255,.5),0 0 0 9999px rgba(5,6,8,.72)}
 .pv-frame i{position:absolute;background:rgba(255,255,255,.14)}
+.pv-frame .sz{position:absolute;box-sizing:border-box;border:1px dashed rgba(255,196,80,.75);background:rgba(255,196,80,.10);font:600 10px/1 var(--mono);color:rgba(255,220,150,.9);padding:5px 6px;overflow:hidden;white-space:nowrap}
 .pv-frame .tc{position:absolute;left:10px;top:9px;font:600 10px/1 var(--mono);letter-spacing:.1em;color:rgba(255,255,255,.85);text-shadow:0 1px 2px rgba(0,0,0,.6)}
 .pv-frame .tr{position:absolute;right:10px;top:9px;font:600 10px/1 var(--mono);color:rgba(255,255,255,.85);text-shadow:0 1px 2px rgba(0,0,0,.6)}
 .pv-vig{position:absolute;inset:0;pointer-events:none;background:radial-gradient(120% 90% at 50% 40%,transparent 55%,rgba(4,5,7,.55) 100%)}
@@ -335,7 +336,7 @@ class Editor {
     this.undo = []; this.redo = [];
     this.sel = null; this.selKey = null; this.t = 0; this.playing = false;
     this.rebuildMeshes();
-    if (this.ctx.clearOn === true) this.clear = C.clearance(this.scene);
+    if (this.ctx.clearOn === true) this.clear = C.clearance(this.scene, this.clearOpts());
     this.applyAspect();
     this.renderTop(); this.renderLeft(); this.renderRight(); this.renderTracks();
     this.applyTime();
@@ -550,10 +551,44 @@ class Editor {
       g.position.set(s.p[0], s.p[1], s.p[2]);
       g.rotation.set(s.r[0] * RAD, s.r[1] * RAD, s.r[2] * RAD);
       g.scale.set(s.s[0], s.s[1], s.s[2]);
+      if (o.kind === 'char' && (o.pose_keys || o.look)) C.posedAt(o, t, this.scene.objs).forEach((p, i) => {
+        const ms = g.children[i]; if (!ms) return;
+        ms.rotation.set(p.rot[0] * RAD, p.rot[1] * RAD, p.rot[2] * RAD);
+        ms.position.set(p.at[0], p.at[1], p.at[2]);
+      });
     });
     if (!(this.tc.dragging && (this.sel === 'cam' || this.sel === 'look')) && !this.pilot) this.applyCam(C.sampleCam(this.scene.cam, t));
     if (this.sel && this.sel !== 'cam' && this.sel !== 'look') { const g = this.meshes.get(this.sel); if (g) this.selBox.setFromObject(g); }
     if (this.ctx.clearOn === true) this.paintClear();
+    if (this.ctx.planOn === true) this.paintPlan();
+  }
+  paintPlan() {
+    if (!this.$plan) {
+      const w = this.$plan = $h('div', 'pv-plan');
+      w.style.cssText = 'position:absolute;right:14px;bottom:44px;width:248px;border-radius:10px;background:rgba(248,250,252,.96);' +
+        'box-shadow:0 0 0 1px rgba(255,255,255,.14),0 16px 40px -12px rgba(0,0,0,.7);overflow:hidden;pointer-events:auto;color:#0f172a';
+      const tabs = $h('div'); tabs.style.cssText = 'display:flex;gap:4px;padding:6px;border-bottom:1px solid #e2e8f0;align-items:center';
+      this.planView = this.planView || 'top';
+      [['top', '上'], ['front', '前'], ['side', '側']].forEach(([v, z]) => {
+        const b = btn('', z, { top: '從上面往下看：誰站哪、攝影機拍到哪', front: '從正面看：高度與前後的人', side: '從側面看：高度與左右的人' }[v], () => { this.planView = v; this.planPaint = 0; this.paintPlan(); });
+        b.dataset.view = v;
+        b.style.cssText = 'height:24px;min-width:34px;border-radius:6px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:12px;cursor:pointer';
+        tabs.append(b);
+      });
+      const tip = this.$planTip = $h('span'); tip.style.cssText = 'margin-left:auto;font-size:11px;color:#64748b'; tabs.append(tip);
+      const body = this.$planBody = $h('div'); body.style.cssText = 'height:170px;display:grid;place-items:center;padding:4px';
+      w.append(tabs, body);
+      this.$view.append(w);
+    }
+    const now = performance.now();
+    clearTimeout(this.planLate);
+    if (this.playing && now - (this.planPaint || 0) < 100) { this.planLate = setTimeout(() => this.paintPlan(), 110); return; }
+    this.planPaint = now;
+    this.$plan.querySelectorAll('button[data-view]').forEach(b => { const on = b.dataset.view === this.planView; b.style.background = on ? '#0f172a' : '#fff'; b.style.color = on ? '#fff' : '#0f172a'; });
+    this.$planTip.textContent = this.planView === 'top' ? '平面圖' : '立面圖';
+    const svg = this.planView === 'top' ? C.floorPlanSvg(this.scene, this.t) : C.elevationSvg(this.scene, this.planView, this.t);
+    this.$planBody.innerHTML = svg;
+    const el = this.$planBody.querySelector('svg'); if (el) { el.style.width = '100%'; el.style.height = '100%'; }
   }
   applyCam(c) {
     const k = this.shotCam;
@@ -685,6 +720,16 @@ class Editor {
     this.$pip.classList.toggle('narrow', pw < 220);
     const f = this.frameRect;
     Object.assign(this.$frame.style, { left: f.x + 'px', top: f.y + 'px', width: f.w + 'px', height: f.h + 'px' });
+    if (this.ctx.safeOn === true) this.paintSafe();
+  }
+  paintSafe() {
+    this.$frame.querySelectorAll('.sz').forEach(e => e.remove());
+    if (!this.scene || this.scene.aspect !== '9:16') return;
+    for (const [, name, x0, x1, y0, y1] of C.SAFE_ZONES) {
+      const b = $h('b', 'sz', name);
+      Object.assign(b.style, { left: (x0 + 1) * 50 + '%', top: (1 - y1) * 50 + '%', width: (x1 - x0) * 50 + '%', height: (y1 - y0) * 50 + '%' });
+      this.$frame.append(b);
+    }
   }
   setMode(m) {
     this.mode = m;
@@ -1025,6 +1070,7 @@ class Editor {
   }
 
   beginEdit() {
+    this.fixDone = null;
     const snap = JSON.stringify(this.scene);
     if (this.undo[this.undo.length - 1] !== snap) this.undo.push(snap);
     if (this.undo.length > 60) this.undo.shift();
@@ -1278,14 +1324,22 @@ class Editor {
       s.append(k);
     }
     if (this.ctx.clearOn === true) this.clearSection(s);
+    if (this.ctx.boardOn === true) this.boardButton(s);
     if (typeof this.ctx.glbExport === 'function') this.glbSection(s);
     if (this.ctx.lightsOn === true) this.lightsSection(s);
     if (typeof this.ctx.snaps === 'object') this.snapSection(s);
     s.append(Object.assign($h('div', 'pv-note'), { textContent: '在畫面或左邊清單點一個物件，這裡會出現它的位置、轉向與綁定的角色卡。' }));
     R.append(s);
   }
+  clearOpts() {
+    const o = {};
+    if (this.ctx.occlOn === true) o.occlusion = true;
+    if (this.ctx.safeOn === true) o.safe = true;
+    if (this.ctx.obbOn === true) o.obb = true;
+    return Object.keys(o).length ? o : undefined;
+  }
   refreshClear() {
-    this.clear = C.clearance(this.scene);
+    this.clear = C.clearance(this.scene, this.clearOpts());
     this.paintClear();
     if (!this.sel) this.renderRight();
   }
@@ -1302,13 +1356,124 @@ class Editor {
     const list = (this.clear || {}).issues || [];
     const box = $h('div', 'pv-kn'); box.style.marginTop = '12px';
     box.append($h('b', null, list.length ? '要注意的地方（' + list.length + '）' : '沒有穿模，角色都在畫面裡'));
+    const fixOn = this.ctx.fixOn === true;
+    if (fixOn && this.fixDone) this.fixBar(box);
     list.slice(0, 12).forEach(it => {
       const b = btn('pv-btn', it.text, '跳到這個時間並選取', () => { this.seek(it.from); this.select(it.a); });
       b.style.cssText = 'display:block;width:100%;text-align:left;margin-top:4px;white-space:normal';
-      box.append(b);
+      if (fixOn && C.FIX_KINDS.includes(it.kind)) {
+        const r = $h('div'); r.style.cssText = 'display:flex;gap:6px;align-items:stretch;margin-top:4px';
+        b.style.marginTop = '0'; b.style.flex = '1';
+        r.append(b, btn('pv-btn pri', '修好', '自動找一個不會冒出新問題的改法，套用後可以復原', () => this.fixOne(it)));
+        box.append(r);
+      } else box.append(b);
     });
     if (list.length > 12) box.append($h('div', 'pv-note', '還有 ' + (list.length - 12) + ' 筆'));
     s.append(box);
+  }
+  fixPlan() {
+    const sc = Object.assign({}, this.shot.cam || {}, { move: this.scene.cam.move || (this.shot.cam || {}).move || 'static' });
+    if (this.ctx.camAdjOn === true && this.scene.cam.adjust) sc.adjust = this.scene.cam.adjust;
+    if (this.ctx.cam2On === true) Object.assign(sc, this.cam2Opts());
+    return sc;
+  }
+  fixPath(s, sc) {
+    const ch = s.objs.filter(o => o.kind === 'char' && o.keys.length);
+    const fol = ch.length ? (t => { const p = C.sampleObj(ch[0], t).p; return [p[0], ch[0].size[1] * 0.8 + p[1], p[2]]; }) : null;
+    const tgo = this.ctx.frameGroup === true ? { frameGroup: true } : {};
+    const pc = { target: C.subjectTarget(s, 0, sc.size, this.ctx.poseOn === true ? { poseAim: true, ...tgo } : (tgo.frameGroup ? tgo : undefined)), dur: s.dur, follow: fol };
+    if (this.ctx.rigOn === true && s.subject_height != null) pc.scale = C.subjectScale(s);
+    if (this.ctx.frameFit === true) {
+      const all = s.objs.filter(o => o.kind === 'char');
+      const k0 = C.camPath(sc, pc).keys[0], v = k0 ? C.viewDir(k0) : null;
+      const ff = v ? C.frameFit(sc, v.look, tgo.frameGroup && all.length > 1 ? C.mainGroup(all, 0).main : all, s.aspect, pc.scale || 1, v.u) : { dMin: 0 };
+      if (ff.dMin) pc.dMin = ff.dMin;
+    }
+    const res = C.camPath(sc, pc);
+    s.cam.move = sc.move;
+    s.cam.keys = res.keys.length > 1 ? res.keys : [];
+    const k0 = res.keys[0];
+    if (k0) s.cam.base = { p: k0.p, look: k0.look, mm: k0.mm, roll: k0.roll };
+    if (this.ctx.followOn === true) this.applyFollow(s.cam, sc, s);
+    return s;
+  }
+  fixOne(it) {
+    const check = sc => C.clearance(sc, this.clearOpts()).issues;
+    const plan = this.fixPlan();
+    const fx = C.fixSuggest(this.scene, [it], check, (sc, p) => this.fixPath(sc, p), plan);
+    if (!fx.length) { this.toast('找不到不會冒出新問題的改法，請手動調整'); return; }
+    const next = C.applyFix(this.scene, fx[0], (sc, p) => this.fixPath(sc, p), plan);
+    this.beginEdit();
+    this.scene = C.normalize(next);
+    this.fixDone = fx[0].text;
+    this.afterRestore();
+    this.commit();
+    this.renderRight();
+    this.seek(it.from);
+  }
+  boardButton(s) {
+    const r = $h('div', 'pv-row'); r.style.marginTop = '12px';
+    r.append(btn('pv-btn', '整場分鏡板', '把每一鏡排成一張板，可以下載分鏡板、鏡頭清單與剪輯表', () => this.openBoard()));
+    s.append(r);
+  }
+  async boardData() {
+    const shots = this.ctx.shots(), out = [], rows = [];
+    let at = 0;
+    for (let i = 0; i < shots.length; i++) {
+      const sh = shots[i];
+      const want = C.alignDur(Number(sh.seconds) > 0 ? sh.seconds : 5, n => this.ctx.align(n));
+      let sc;
+      if (sh.sid === this.sid) sc = this.scene;
+      else { const raw = await this.ctx.load(sh.sid); sc = raw ? C.normalize(raw, { dur: want.dur, aspect: this.ctx.aspect() }) : this.starter(sh, want.dur); }
+      const key = String(sh.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 12) || '第 ' + (i + 1) + ' 鏡';
+      const shot = { key, from: at, to: Math.round((at + sc.dur) * 1e6) / 1e6, scene: sc };
+      const f0 = C.shotFrame(shot.from), f1 = C.shotFrame(shot.to);
+      const warn = this.ctx.clearOn === true ? C.clearance(sc, this.clearOpts()).issues.length : 0;
+      rows.push({ no: i + 1, key, start: C.timecode(f0), end: C.timecode(f1), start_f: f0, end_f: f1, frames: f1 - f0,
+                  dur: Math.round((shot.to - shot.from) * 1000) / 1000, size: (sh.cam || {}).size || 'ms', angle: (sh.cam || {}).angle || 'eye',
+                  move: sc.cam.move || 'static', rig: '', chars: C.charsIn(sc, (shot.to - shot.from) / 2), warnings: warn });
+      out.push(shot);
+      at = shot.to;
+    }
+    return { shots: out, rows };
+  }
+  async openBoard() {
+    const { shots, rows } = await this.boardData();
+    const zh = {};
+    Object.entries(this.ctx.camMoves() || {}).forEach(([k, v]) => { zh[k] = (v && v.zh) || k; });
+    const svg = C.boardSvg(shots, this.scene.aspect, rows, zh);
+    const save = (name, text, type) => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([text], { type }));
+      a.download = name; document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    };
+    this.modal(d => {
+      d.style.width = 'min(1100px,94vw)';
+      const hd = $h('div', 'hd'); hd.append($h('b', null, '整場分鏡板（' + shots.length + ' 鏡）'), btn('pv-btn', '關閉', '', () => this.closeModal()));
+      const bd = $h('div'); bd.style.cssText = 'padding:16px 20px;max-height:66vh;overflow:auto;background:#fff';
+      bd.innerHTML = svg;
+      const sv = bd.querySelector('svg'); if (sv) { sv.style.width = '100%'; sv.style.height = 'auto'; }
+      const ft = $h('div', 'pv-row'); ft.style.cssText = 'padding:14px 20px;gap:8px;justify-content:flex-end;border-top:1px solid var(--line)';
+      ft.append($h('div', 'pv-note', '紅色箭頭是角色走位，藍色框是鏡頭開始與結束時拍到的範圍。'),
+                btn('pv-btn', '下載分鏡板', '圖檔，瀏覽器打開就能列印', () => save('分鏡板.svg', svg, 'image/svg+xml')),
+                btn('pv-btn', '下載鏡頭清單', '試算表可以打開', () => save('鏡頭清單.csv', '\ufeff' + C.shotCsv(rows, this.csvNames(zh, rows)), 'text/csv')),
+                btn('pv-btn pri', '下載剪輯表', '剪輯軟體匯入後，每一鏡的切點與長度都對上', () => save('剪輯表.edl', C.edlText(shots), 'text/plain')));
+      d.append(hd, bd, ft);
+    });
+  }
+  csvNames(moveZh, rows) {
+    const pick = k => { const m = {}; rows.forEach(r => { const z = this.ctx.camLabel(k, r[k]); if (z) m[r[k]] = z; }); return m; };
+    return { size: pick('size'), angle: pick('angle'), move: moveZh };
+  }
+  fixBar(box) {
+    const r = $h('div', 'pv-cam'); r.style.margin = '6px 0';
+    r.append($h('div', 'mv', '已套用：' + this.fixDone), $h('div', 'sub', '看看畫面，不滿意就復原'));
+    const row = $h('div', 'pv-row');
+    row.append(btn('pv-btn pri', '保留', '', () => { this.fixDone = null; this.renderRight(); }),
+               btn('pv-btn', '復原', '回到修之前', () => { this.fixDone = null; this.doUndo(); }));
+    r.append(row);
+    box.append(r);
   }
   applyLights() {
     const L = this.scene && this.scene.lights;
@@ -1627,6 +1792,7 @@ class Editor {
     });
     sel.onchange = () => { this.pickMove = sel.value; };
     const r2 = $h('div', 'pv-row'); r2.append(sel); m.append(r2);
+    if (this.ctx.followOn === true) this.followSection(m);
     if (this.ctx.cam2On === true) this.cam2Section(m, sel);
     const r3 = $h('div', 'pv-row');
     r3.append(btn('pv-btn pri', '產生攝影機路徑', '照上面的運鏡、景別、角度與速度，產生起始的攝影機關鍵幀（會取代目前的攝影機路徑，可以復原）', () => this.genPath(sel.value)));
@@ -1642,6 +1808,27 @@ class Editor {
     }
     R.append(m);
   }
+  followSection(m) {
+    const chars = this.scene.objs.filter(o => o.kind === 'char');
+    const cur = this.followPick && chars.some(o => o.id === this.followPick.id) ? this.followPick : null;
+    const who = $h('select'); who.setAttribute('aria-label', '跟拍');
+    [['', '不跟拍']].concat(chars.map(o => [o.id, '跟拍「' + (o.name || o.who || '角色') + '」'])).forEach(([id, z]) => {
+      const op = $h('option', null, z); op.value = id; if (id === (cur ? cur.id : '')) op.selected = true; who.append(op);
+    });
+    const sm = $h('select'); sm.setAttribute('aria-label', '跟拍的穩定度');
+    [[0, '緊跟'], [0.5, '平穩'], [0.9, '很穩']].forEach(([v, z]) => { const op = $h('option', null, z); op.value = String(v); if (v === (cur ? cur.smooth : 0.5)) op.selected = true; sm.append(op); });
+    const pick = () => { this.followPick = who.value ? { id: who.value, smooth: Number(sm.value) } : null; };
+    who.onchange = pick; sm.onchange = pick;
+    const r = $h('div', 'pv-row'); r.append(who, sm); m.append(r);
+    if (chars.length) m.append($h('div', 'pv-note', '選了跟拍：攝影機照上面的運鏡走，鏡頭一直對著那個角色。越穩轉得越慢。'));
+  }
+  applyFollow(c, sc, s) {
+    const sn = s || this.scene, f = this.followPick;
+    if (!f || !sn.objs.some(o => o.id === f.id && o.kind === 'char')) return;
+    c.keys = C.followPath(c, sn, { follow: f.id, follow_smooth: f.smooth || 0, size: sc.size }, this.ctx.poseOn === true);
+    const k0 = c.keys[0];
+    c.base = { p: k0.p, look: k0.look, mm: k0.mm, roll: k0.roll };
+  }
   genPath(move, adjust) {
     const sc = Object.assign({}, this.shot.cam || {}, { move });
     const adjOn = this.ctx.camAdjOn === true;
@@ -1653,13 +1840,23 @@ class Editor {
       if (!ch.length) return null;
       return t => { const p = C.sampleObj(ch[0], t).p; return [p[0], ch[0].size[1] * 0.8 + p[1], p[2]]; };
     })();
-    const pc = { target: C.subjectTarget(this.scene, 0, sc.size, this.ctx.poseOn === true ? { poseAim: true } : undefined), dur: this.scene.dur, follow: fol };
+    const tgo = this.ctx.frameGroup === true ? { frameGroup: true } : {};
+    const pc = { target: C.subjectTarget(this.scene, 0, sc.size, this.ctx.poseOn === true ? { poseAim: true, ...tgo } : (tgo.frameGroup ? tgo : undefined)), dur: this.scene.dur, follow: fol };
     if (this.ctx.rigOn === true && this.scene.subject_height != null) {
       const h = this.tallest();
       if (h) this.scene.subject_height = h;
       pc.scale = C.subjectScale(this.scene);
     }
+    let fitNote = '';
+    if (this.ctx.frameFit === true) {
+      const ch = this.scene.objs.filter(o => o.kind === 'char');
+      const k0 = C.camPath(sc, pc).keys[0], v = k0 ? C.viewDir(k0) : null;
+      const ff = v ? C.frameFit(sc, v.look, tgo.frameGroup && ch.length > 1 ? C.mainGroup(ch, 0).main : ch, this.scene.aspect, pc.scale || 1, v.u) : { dMin: 0, note: '' };
+      if (ff.dMin) pc.dMin = ff.dMin;
+      fitNote = ff.note;
+    }
     const res = C.camPath(sc, pc);
+    if (fitNote) res.note = [res.note, fitNote].filter(Boolean).join('；');
     this.beginEdit();
     const c = this.scene.cam;
     c.move = move;
@@ -1667,6 +1864,7 @@ class Editor {
     c.keys = res.keys.length > 1 ? res.keys : [];
     const k0 = res.keys[0];
     if (k0) c.base = { p: k0.p, look: k0.look, mm: k0.mm, roll: k0.roll };
+    if (this.ctx.followOn === true) this.applyFollow(c, sc);
     this.pathNote = res.note;
     this.commit(); this.applyTime(); this.renderRight(); this.paintHud();
     this.toast('攝影機路徑：' + ((this.ctx.camMoves()[move] || {}).zh || move) + ' · ' + c.keys.length + ' 個關鍵幀');

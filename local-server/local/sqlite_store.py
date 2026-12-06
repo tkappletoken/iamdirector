@@ -217,6 +217,8 @@ class _Cursor:
 
 class Conn:
 
+    LOCAL_SQLITE = True
+
     def __init__(self, raw):
         self._raw = raw
 

@@ -1057,6 +1057,9 @@ pre.err { color:var(--ng); }
         
         <div class="chk" style="margin-top:10px"><input type="checkbox" id="pvCamAdj"><label for="pvCamAdj">3D 預演加「運鏡微調」（距離、機位升降、繞主體轉、焦距、滾轉疊在運鏡上；測試中，預設關）</label></div>
         <div class="chk" style="margin-top:10px"><input type="checkbox" id="pvClear"><label for="pvClear">3D 預演標出穿模和走出畫面的地方</label></div>
+        <div class="chk" style="margin-top:6px;margin-left:24px"><input type="checkbox" id="pvOccl"><label for="pvOccl">也標出臉被東西擋住的地方（要先開上面那個）</label></div>
+        <div class="chk" style="margin-top:6px;margin-left:24px"><input type="checkbox" id="pvSafe"><label for="pvSafe">直式影片也標出臉被字幕、按鈕蓋住的地方，鏡頭視角疊上安全框（要先開上面那個）</label></div>
+        <div class="chk" style="margin-top:6px;margin-left:24px"><input type="checkbox" id="pvObb"><label for="pvObb">穿模照手腳實際的斜度判斷，坐下時不再誤報（要先開上面那個）</label></div>
         <div class="chk" style="margin-top:10px"><input type="checkbox" id="pvGlb"><label for="pvGlb">3D 預演可以下載整個場景（.glb，帶去 Blender 接著做）</label></div>
         <div class="chk" style="margin-top:10px"><input type="checkbox" id="pvPose"><label for="pvPose">3D 預演的人偶可以擺姿勢（站、走、跑、坐、指、躺）</label></div>
         <div class="chk" style="margin-top:10px"><input type="checkbox" id="pvLights"><label for="pvLights">3D 預演可以換燈光（日光、窗光、夜景、三點光、背光剪影）</label></div>
@@ -1118,7 +1121,7 @@ pre.err { color:var(--ng); }
       <button class="go" id="go">開拍</button>
       <button class="dry" id="dry" title="只組出 payload，不送出">試組</button>
     </div>
-    <div class="roll-note"><kbd>⌘</kbd><kbd>↵</kbd> 直接開拍 · 金鑰只留在 server 記憶體</div>
+    <div class="roll-note"><kbd class="send-key">⌘ Enter</kbd> 直接開拍 · 金鑰只留在 server 記憶體</div>
   </div>
 </div>
 
@@ -4613,6 +4616,13 @@ function syncAudioFields() {
 $('generate_audio').addEventListener('change', syncAudioFields);
 syncAudioFields();
 if ($('refFollowRow')) $('refFollowRow').hidden = !(typeof refFollowOn === 'function' && refFollowOn());
+
+function sendKeyLabel(nav) {
+  const n = nav || navigator;
+  const p = (n.userAgentData && n.userAgentData.platform) || n.platform || n.userAgent || '';
+  return /mac|iphone|ipad/i.test(p) ? '⌘ Enter' : 'Ctrl＋Enter';
+}
+document.querySelectorAll('.send-key').forEach(k => { k.textContent = sendKeyLabel(); });
 
 document.addEventListener('keydown', e => {
   if (!((e.metaKey || e.ctrlKey) && e.key === 'Enter')) return;
@@ -13791,7 +13801,7 @@ document.addEventListener('keydown', e => {
   };
 
   const note = document.querySelector('.roll-note');
-  if (note) note.textContent = POINTS_ONLY ? '⌘↵ 直接開拍 · 確認後才扣點' : '⌘↵ 直接開拍 · 送出後不會改付款方式';
+  if (note) note.textContent = sendKeyLabel() + (POINTS_ONLY ? ' 直接開拍 · 確認後才扣點' : ' 直接開拍 · 送出後不會改付款方式');
 
   function openSheet() {
     if (POINTS_ONLY) { toTopup(); return; }
@@ -16805,6 +16815,12 @@ window.__AGENT_TX_POST__ = function (body) {
       ...(window.__PREVIS_CLEAR__ && window.__PREVIS_CLEAR__.isOn() ? { clearOn: true } : {}),
       ...(window.__PREVIS_GLB__ && window.__PREVIS_GLB__.isOn() ? { glbExport: window.__PREVIS_GLB__.download } : {}),
       ...(window.__TEXT_PROP__ ? { textProp: window.__TEXT_PROP__ } : {}),
+      ...(window.__STUDIO__ && window.__STUDIO__.previs_frame_group === true ? { frameGroup: true } : {}),
+      ...(window.__STUDIO__ && window.__STUDIO__.previs_frame_fit === true ? { frameFit: true } : {}),
+      ...(window.__STUDIO__ && window.__STUDIO__.previs_fix_ui === true ? { fixOn: true } : {}),
+      ...(window.__STUDIO__ && window.__STUDIO__.previs_board_ui === true ? { boardOn: true } : {}),
+      ...(window.__STUDIO__ && window.__STUDIO__.previs_plan_ui === true ? { planOn: true } : {}),
+      ...(window.__STUDIO__ && window.__STUDIO__.previs_follow_ui === true ? { followOn: true } : {}),
       ...(window.__PREVIS_MORE__ ? window.__PREVIS_MORE__.ctx() : {}),
       ...(previsSnapsOn() ? { snaps: previsSnaps } : {}),
       ...(blockingOn() && blockingLiveOn() ? { blockingLive: async (sid, meta) => {
@@ -23880,7 +23896,7 @@ window.__AGENT_TX_POST__ = function (body) {
     const vo = h('span', 'dh-chip', '旁白：第 5 步再選'); vo.title = '旁白、對白配音和配樂在主線第 5 步（聲音）';
     bar.append(mb, vo, main);
     comp.append(tabs, body, bar);
-    root.append(comp, h('p', 'dh-note', DH.tab === 'tpl' ? '範本只是起點，套用後每一鏡都能改。' : '按 ⌘ Enter 也可以開始。AI 拆鏡前會先報價，你確認了才扣費用。'));
+    root.append(comp, h('p', 'dh-note', DH.tab === 'tpl' ? '範本只是起點，套用後每一鏡都能改。' : '按 ' + sendKeyLabel() + ' 也可以開始。AI 拆鏡前會先報價，你確認了才扣費用。'));
     const kinds = h('div', 'dh-kinds'); kinds.setAttribute('aria-label', '照範本拍');
     TEMPLATES.forEach(t => {
       const b = btn('dh-chip', t.name.split('・')[0], () => { TPL.id = t.id; DH.tab = 'tpl'; render(true); setTimeout(() => { const x = document.querySelector('.dh-tfl input'); if (x) x.focus(); }, 0); });
@@ -29335,7 +29351,8 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
 })();
 (function studioPrevisMore() {
   const OPTS = [['pvPose', 'iamd-previs-pose', 'poseOn'], ['pvLights', 'iamd-previs-lights', 'lightsOn'],
-                ['pvCam2', 'iamd-previs-cam2', 'cam2On'], ['pvPlace', 'iamd-previs-place', 'placeOn'], ['pvPrims', 'iamd-previs-prims', 'primsOn']];
+                ['pvCam2', 'iamd-previs-cam2', 'cam2On'], ['pvPlace', 'iamd-previs-place', 'placeOn'], ['pvPrims', 'iamd-previs-prims', 'primsOn'],
+                ['pvOccl', 'iamd-previs-occl', 'occlOn'], ['pvSafe', 'iamd-previs-safe', 'safeOn'], ['pvObb', 'iamd-previs-obb', 'obbOn']];
   const on = {};
   OPTS.forEach(([id, key, flag]) => {
     try { on[flag] = localStorage.getItem(key) === 'on'; } catch (e) { on[flag] = false; }

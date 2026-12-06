@@ -334,12 +334,26 @@ def _move(conn, user_id, cid, frm, to):
                         (to, str(cid), str(user_id), frm))
         return cur.fetchone() is not None
 
+LEDGER_KINDS = ("image", "tts", "music", "storyboard", "qc", "post_process")
+
+def ledger_ready(conn):
+    if getattr(conn, "LOCAL_SQLITE", False):
+        return False
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.agent_spend_ledger') IS NOT NULL")
+        return bool(cur.fetchone()[0])
+
 def used_today(conn, user_id, m, now=None):
     with conn.cursor() as cur:
         cur.execute("SELECT payer, points, upstream_cost FROM approval_cards WHERE user_id = %s::uuid"
                     " AND status IN ('approved', 'submitted') AND decided_at >= %s",
                     (str(user_id), day_start(now)))
         rows = cur.fetchall()
+    if ledger_ready(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT payer, points, upstream_cost FROM agent_spend_ledger WHERE user_id = %s::uuid"
+                        " AND created_at >= %s", (str(user_id), day_start(now)))
+            rows = list(rows) + list(cur.fetchall())
     total = decimal.Decimal(0)
     for payer, pts, up in rows:
         if measure(payer) != m:
@@ -433,6 +447,51 @@ def try_direct(conn, user_id, card, now=None, require_limits=True):
         return get(conn, user_id, card["id"]), (409, "這張卡剛剛被處理過了，請重新報價")
     _mark_approved(conn, user_id, card["id"], card, "direct:%d" % lim["version"])
     return get(conn, user_id, card["id"]), None
+
+def direct_cap_gate(conn, user_id, quote_ref, payer, cap, info, token_id=None, require_limits=False, open_ended=False):
+    pts, up = (cap, None) if payer == "points" else (None, cap)
+    charge = {"id": None, "quote_ref": quote_ref, "kind": "video", "payer": payer, "points": pts, "upstream_cost": up}
+    info = info or {}
+    summ = {k: info[k] for k in ("model", "seconds", "resolution") if info.get(k) not in (None, "")}
+    if info.get("kind"):
+        summ["prompt"] = ("壞段替換" if info.get("kind") == "segment" else "改片（%s）" % info["kind"])
+    if open_ended:
+        summ["open_ended"] = True
+    card = create(conn, user_id=user_id, charge=charge, summary=summ, token_id=token_id)
+    if card is None or card.get("status") != "pending":
+        return card, (409, "這張報價已經處理過了，請重新報價")
+    card, stop = try_direct(conn, user_id, card, require_limits=require_limits)
+    if stop:
+        return card, tuple(stop)
+    try:
+        card = claim_for_submit(conn, user_id, card["id"], direct_on=True)
+    except ApprovalError as e:
+        return card, (e.code, e.message)
+    return card, None
+
+def ledger_gate(conn, user_id, ref, kind, payer, points=None, upstream_cost=None, token_id=None, open_ended=False):
+    if kind not in LEDGER_KINDS:
+        return (500, "這種花費沒有流水帳，沒有送出")
+    m = measure(payer)
+    lock_limits(conn, user_id)
+    lim = limits_get(conn, user_id)
+    used = used_today(conn, user_id, m)
+    probe = {"payer": payer, "points": points, "upstream_cost": upstream_cost,
+             "summary": {"open_ended": True} if open_ended else {}}
+    why = check_limits(probe, lim, used)
+    daily = _dec(lim.get("daily_" + m))
+    if not why and daily is not None and amount(probe) == 0 and used >= daily:
+        why = "今天已核准 %s %s，已經到每日上限 %s。" % (fmt(used), "點" if m == "points" else "AppleToken 額度", fmt(daily))
+    if why:
+        return (402, "Agent 直送：%s到設定調高上限。" % why)
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO agent_spend_ledger (ref, user_id, kind, payer, points, upstream_cost, token_id)"
+                    " VALUES (%s, %s::uuid, %s, %s, %s, %s, %s) ON CONFLICT (ref) DO NOTHING",
+                    (str(ref)[:160], str(user_id), kind, payer,
+                     str(points) if points is not None else None,
+                     str(upstream_cost) if upstream_cost is not None else None,
+                     str(token_id) if token_id else None))
+    return None
 
 def revoke_direct(conn, user_id):
     with conn.cursor() as cur:
