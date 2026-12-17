@@ -1,3 +1,24 @@
+"""介面描述檔的細部編輯（filming-agent m2-adaptive-ui：Agent 經 MCP 邊聊邊改；使用者 11-20 15:50）。
+
+    apply_ops(desc, prefs, ops) → (新 desc, 新 prefs)      一次多個 op，照順序；**每一步都過 M0 驗證器與 prefs 驗證器**，
+                                                         任一步不合法拋 EditError(op_index, 原因)——整批不套用（不改傳進來的）
+    preview_text(desc, prefs, lang) → 由上往下的文字預覽（README 那種）
+
+op（一律是物件，"op" 指定種類）：
+    add_panel    {id, title, items: [...], at?}         items 至少一個（驗證器不收空面板）
+    remove_panel {panel}
+    add_item     {panel, item: {type, label|text, action?}, at?}
+    remove_item  {panel, index | action}
+    move         {panel, to}                            面板換位置
+                 {panel, item: index|action, to, to_panel?}   項目換位置（可以搬到別的面板）
+    rename       {name} ／ {panel, title} ／ {panel, item: index|action, label}
+    set_pref     {key, value}                           density／lang／show_budget／previs／agent_panel／hide
+    set_layout   {panel, dock?, size?, collapsible?, collapsed?}   一個面板放哪、多大（v2 的 layout.panels；只改給的鍵）
+    set_main     {split, slots}                         導演台主區分幾欄、每欄放哪個元件（v2 的 layout.main，整個換掉）
+版面的兩個 op 會把 v1 的描述檔升成 v2（layout 只有 v2 收）；值的檢查走 ui_schema.validate（＝filming.ui_v2 的驗證器），
+不另寫一套。remove_panel 刪掉的面板若在 layout.panels 裡有設定，連那一條一起拿掉（不然有設定的面板永遠刪不掉）。
+只用標準庫；不打網路、不花錢。
+"""
 import copy
 
 from . import ui_actions, ui_schema, ui_v2
@@ -17,10 +38,12 @@ OPS = {
 LAYOUT_OPS = ("set_layout", "set_main")
 PREF_KEYS = ("density", "lang", "show_budget", "previs", "agent_panel", "hide")
 
+
 class EditError(ValueError):
     def __init__(self, index, detail):
         super().__init__("第 %d 個 op：%s" % (index, detail))
         self.index, self.detail = index, detail
+
 
 def _panel(desc, pid, i):
     for n, p in enumerate(desc["panels"]):
@@ -28,7 +51,9 @@ def _panel(desc, pid, i):
             return n, p
     raise EditError(i, "沒有面板 %r（有 %s）" % (pid, "、".join(p["id"] for p in desc["panels"]) or "沒有面板"))
 
+
 def _item(p, ref, i):
+    """ref：索引（整數）或動作名稱。→ 索引。"""
     if isinstance(ref, bool):
         raise EditError(i, "item 要是索引或動作名稱")
     if isinstance(ref, int):
@@ -40,12 +65,14 @@ def _item(p, ref, i):
             return n
     raise EditError(i, "面板 %s 裡沒有動作 %r" % (p["id"], ref))
 
+
 def _at(v, n, i):
     if v is None:
         return n
     if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= n:
         raise EditError(i, "at／to 要是 0–%d 的整數" % n)
     return v
+
 
 def _one(desc, prefs, op, i):
     if not isinstance(op, dict) or op.get("op") not in OPS:
@@ -63,7 +90,7 @@ def _one(desc, prefs, op, i):
         n, p = _panel(desc, op.get("panel"), i)
         panels.pop(n)
         lay = desc.get("layout")
-        if lay and p["id"] in (lay.get("panels") or {}):
+        if lay and p["id"] in (lay.get("panels") or {}):   # 只在有 layout 時：連那個面板的版面設定一起拿掉
             del lay["panels"][p["id"]]
             if not lay["panels"]:
                 del lay["panels"]
@@ -113,7 +140,9 @@ def _one(desc, prefs, op, i):
         desc.setdefault("layout", {})["main"] = {k: op.get(k) for k in ("split", "slots")}
     return desc, prefs
 
+
 def apply_ops(desc, prefs, ops):
+    """→ (新 desc, 新 prefs)。不合法拋 EditError（index 是第幾個 op，從 0 起算）；傳進來的 desc／prefs 不會被改。"""
     if not isinstance(ops, list) or not 0 < len(ops) <= MAX_OPS:
         raise EditError(-1, "ops 要是 1–%d 個 op 的陣列" % MAX_OPS)
     cur = copy.deepcopy(desc) if desc else {"version": ui_schema.VERSION, "name": "", "panels": []}
@@ -127,10 +156,12 @@ def apply_ops(desc, prefs, ops):
             pf = ui_schema.validate_prefs(pf)
         except ui_schema.DescError as e:
             raise EditError(i, str(e)) from None
-    if pf is not None:
+    if pf is not None:                                  # confirm_actions 跟著描述檔重算（不讓 Agent 自己填）
         pf["confirm_actions"] = ui_schema.validate(cur)[1]["confirm_actions"]
     return cur, pf
 
+
+# v2 摘要用的顯示字串（只給 preview_text 印；驗證規則在 ui_v2）。STEP_LABEL 的 key 要跟 ui_v2.STEPS 一致（測試守）
 DOCK_LABEL = {"float": "浮動", "left": "左側", "right": "右側", "bottom": "底部"}
 SIZE_LABEL = {"s": "小", "m": "中", "l": "大"}
 SPLIT_LABEL = {"single": "單欄", "two": "兩欄", "three": "三欄"}
@@ -138,7 +169,9 @@ BASE_LABEL = {"dark": "暗色", "light": "亮色"}
 STEP_LABEL = {"story": "故事", "cast": "角色", "board": "分鏡", "generate": "生成", "sound": "聲音", "edit": "剪輯字幕",
               "publish": "上架"}
 
+
 def _v2_lines(desc):
+    """v2 的版面／主區／主題／流程各一行（有那一塊才印）。v1、沒有區塊的 v2 → []（輸出跟以前逐字相同）。"""
     if not isinstance(desc, dict) or desc.get("version") != ui_schema.VERSION_V2:
         return []
     out = []
@@ -190,7 +223,9 @@ def _v2_lines(desc):
         out.append(line)
     return out
 
+
 def preview_text(desc, prefs=None):
+    """文字版預覽：由上往下列面板 → 按鈕；花錢的標「會先跳確認」；v2 的版面／主區／主題／流程各一行；最後一行 prefs 摘要。"""
     v2 = _v2_lines(desc)
     if not desc or (not desc.get("panels") and not v2):
         return "（預設框架：沒有自訂面板）"
@@ -214,7 +249,9 @@ def preview_text(desc, prefs=None):
             "、".join(prefs["hide"]) or "（沒有）"))
     return "\n".join(lines)
 
+
 def actions_catalog():
+    """給 Agent 的積木清單（ui_actions_list）。"""
     return {"actions": [dict({"action": k, "label": v["label"], "spend": v["spend"], "feature": v["feature"]},
                              **({"context": ui_actions.ARG_KINDS[v["args"]]} if v.get("args") else {}))
                         for k, v in ui_actions.ACTIONS.items()],

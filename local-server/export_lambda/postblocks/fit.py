@@ -1,4 +1,6 @@
+"""畫面：crop＝等比放大蓋滿再裁中間；pad＝等比縮進去補黑邊。之後 setsar=1,format=yuv420p。原 render.plan() 的同一段。"""
 from .base import Block
+
 
 class Fit(Block):
     id = "fit"

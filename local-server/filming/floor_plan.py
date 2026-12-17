@@ -1,3 +1,16 @@
+"""俯視平面圖（plan 3d-forma-blender_03503c C6；開關 STUDIO_PREVIS_FLOOR_PLAN，預設 off）。
+
+Agent 建完場景原本只拿到文字 warnings，看不到誰站哪、攝影機拍到哪。這裡把場景畫成一張俯視的 SVG：
+物件在地面上的範圍（跟碰撞檢查同一套多邊形，clearance._shape）、角色面向、走位軌跡、攝影機位置、
+運鏡路徑與水平視角。做法參考 forma 直接出正交視圖、Blender 的俯視正交——程式是自己寫的。
+
+    svg(scene)   compile／camera_path.apply 之後的場景 → SVG 字串（只用標準庫）
+    enabled()    開關
+
+座標：SVG 一個單位＝1 公分；世界 x → SVG x，世界 z → SVG y（攝影機預設在 +z，所以在圖的下方）。
+每個圖形帶 data-id／data-kind／data-role，給程式解析用；<title> 是給人看的名稱。
+scene_spec.build 開著時把它放在 floor_plan（MCP 與 /api 共用）。
+"""
 import math
 import os
 from xml.sax.saxutils import escape, quoteattr
@@ -6,26 +19,33 @@ from . import camera_path, camera_rigs, clearance, shots
 
 FLAG = "STUDIO_PREVIS_FLOOR_PLAN"
 PASS = ("floor",)
-MARGIN = 50
-FACE_LEN = 0.45
+MARGIN = 50          # 圖邊留白（公分）
+FACE_LEN = 0.45      # 角色面向箭頭長（公尺）
 COLORS = {"char": "#d9822b", "prop": "#6b7280", "wall": "#374151", "box": "#4b5563", "cyl": "#4b5563", "ramp": "#9ca3af"}
 
-UI_FLAG = "STUDIO_PREVIS_PLAN_UI"
+
+UI_FLAG = "STUDIO_PREVIS_PLAN_UI"     # F3：預演編輯器的俯視／前／側小視窗（圖在 previs/core.js floorPlanSvg／elevationSvg，跟這支逐條一致）
+
 
 def ui_on(env=None):
     return str((env if env is not None else os.environ).get(UI_FLAG, "off")).strip().lower() in ("on", "1", "true")
+
 
 def enabled(env=None):
     env = os.environ if env is None else env
     return str(env.get(FLAG, "off")).strip().lower() == "on"
 
+
 def _c(v):
     return "%g" % round(v * 100, 1)
+
 
 def _pts(poly):
     return " ".join("%s,%s" % (_c(x), _c(z)) for x, z in poly)
 
+
 def fov_edges(cam, t, aspect, length):
+    """攝影機在 t 的位置與水平視角兩條邊的端點（xz，公尺）。"""
     c = camera_path.sample_cam(cam, t)
     p, look = c["p"], c["look"]
     fx, fz = look[0] - p[0], look[2] - p[2]
@@ -38,7 +58,9 @@ def fov_edges(cam, t, aspect, length):
         ends.append((p[0] + (fx * math.cos(a) - fz * math.sin(a)) * length, p[2] + (fx * math.sin(a) + fz * math.cos(a)) * length))
     return (p[0], p[2]), ends
 
+
 def svg(scene, t=0.0):
+    """t：物件、面向、視角畫在第幾秒（F3 編輯器的小視窗跟著時間軸動；build 一律 0）；軌跡與運鏡路徑照整段。"""
     objs = [o for o in scene.get("objs") or [] if o.get("kind") not in PASS]
     ts = clearance._times(scene.get("dur") or 5)
     shapes, xs, zs = [], [], []
@@ -107,12 +129,22 @@ def svg(scene, t=0.0):
     out.append('</svg>')
     return "".join(out)
 
+
+# ── D6（STUDIO_PREVIS_ELEVATION）：正交前視、側視立面圖 ──
+# 俯視圖看不到高度：坐面、桌面、手上的道具、頭頂跟門框差多少。每塊零件是直立稜柱，正交投影到立面剛好是矩形
+# （水平＝多邊形在那個方向的投影範圍，垂直＝高度區間），所以圖上量到的高度就是場景的值。做法參考 forma 的 front／quad 預覽
+# 與標尺寸的 SVG、Blender 的前視／側視正交，程式是自己寫的。
+#   front  從 +z（預設攝影機那一側）看向 −z：圖的橫軸＝世界 x
+#   side   從 +x 看向 −x：圖的橫軸＝世界 −z（觀看者的右手邊）
+# SVG 一個單位＝1 公分；圖的 y＝−高度（地面在 y＝0，往上是負的）。每件東西的 data-top 是頂端離地公分數。
 ELEV_FLAG = "STUDIO_PREVIS_ELEVATION"
-VIEWS = {"front": (1.0, 0.0), "side": (0.0, -1.0)}
+VIEWS = {"front": (1.0, 0.0), "side": (0.0, -1.0)}       # 橫軸方向 (x, z)
+
 
 def elevation_on(env=None):
     env = os.environ if env is None else env
     return str(env.get(ELEV_FLAG, "off")).strip().lower() == "on"
+
 
 def elevation(scene, view="front", t=0.0):
     if view not in VIEWS:

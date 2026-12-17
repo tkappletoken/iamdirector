@@ -1,9 +1,15 @@
+"""迷因字卡：寫一份 meme.ass（字型只用 Noto Sans TC），用 libass 的 subtitles 濾鏡燒在本體上。
+
+M1：ASS 由這塊積木自己產生（render.meme_ass 原樣留給 legacy；預設輸出逐字相同）。
+字型檔的尋找與缺字檢查（render.meme_font／check_caption_chars）是共用的基礎設施，照舊呼叫 render。"""
 import os
 
 from .base import Block
 from .subs import ass_text, esc, ts
 
+
 def meme_ass(captions, W, H, font=None):
+    """Meme＝白字黑描邊、MemeBox＝黑字白底。位置 top／middle／bottom 或 {y: 0–1}（字卡中心的高度比例）。"""
     if font is None:
         import render
         font = render.MEME_FONT
@@ -36,6 +42,7 @@ def meme_ass(captions, W, H, font=None):
         rows.append("Dialogue: 3,%s,%s,%s,,0,0,%d,,%s%s" % (ts(q["start"], "."), ts(q["end"], "."), st, mv, tag,
                                                              ass_text(q["text"])))
     return head + "\n".join(rows) + ("\n" if rows else "")
+
 
 class MemeCaptions(Block):
     id = "meme_captions"

@@ -1,4 +1,6 @@
+"""每段 V1 的裁切（in／out）與補尾：素材比宣告短時停在最後一格補到宣告長度。原 render.plan() 的同一段。"""
 from .base import Block
+
 
 class ClipTrim(Block):
     id = "clip_trim"

@@ -1,3 +1,11 @@
+"""端到端 dry-run 範例：一句需求 → 規劃 → FakeExecutor 執行 → 一鏡品管不合格 → 只重做那一鏡 → 交片。
+
+    python3 -m filming.agent_demo            印出摘要與整份 log
+    python3 -m filming.agent_demo --json     印出完整結果（JSON）
+
+不打網路、不花錢。腳本由呼叫的 Agent 寫（第一期主迴圈不寫腳本），這裡直接寫在程式裡；
+能力表是示範用的（首幀接力當作實測過），實際要用 model_caps 工具回的那一列。
+"""
 import json
 import sys
 
@@ -11,8 +19,9 @@ SCRIPT = {"version": 1, "segments": [
 ]}
 DEMO_CAPS = {"first_frame": {"status": "ok"}, "last_frame": {"status": "untested"}}
 BUDGET = {"auto": True, "per_job": 25, "per_run": 100}
-PRICE = 2
-SCRIPTED = {"s2": ["fail:character_mismatch", "pass"]}
+PRICE = 2                                   # 每秒 2 點（示範用單價）
+SCRIPTED = {"s2": ["fail:character_mismatch", "pass"]}     # 第二鏡第一次角色不對，第二次通過
+
 
 def demo():
     st = agent_loop.start(REQUEST, SCRIPT, DEMO_CAPS, budget=BUDGET, has_cast_refs=True, price_per_second=PRICE,
@@ -20,6 +29,7 @@ def demo():
     ex = executor.FakeExecutor(SCRIPTED, polls=2)
     st, act = executor.run(st, ex)
     return st, act, ex
+
 
 def main(argv=None, stdout=None):
     out = stdout or sys.stdout
@@ -40,6 +50,7 @@ def main(argv=None, stdout=None):
         rest = {k: v for k, v in x.items() if k not in ("n", "phase", "kind") and v is not None}
         out.write("%3d  %-8s %-18s %s\n" % (x["n"], x["phase"], x["kind"], json.dumps(rest, ensure_ascii=False)))
     return 0 if act["do"] == "done" else 3
+
 
 if __name__ == "__main__":
     sys.exit(main())

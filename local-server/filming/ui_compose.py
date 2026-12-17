@@ -1,7 +1,18 @@
+"""先對話、再長出專屬介面（filming-agent_b0c980 m2-adaptive-ui；使用者 11-20 15:30「先溝通對話，設定自己專屬的UI」）。
+
+    QUESTIONS                 訪談題目（9 題，每題有預設答案）：Agent（例如 Claude Code）逐題問使用者
+    compose(answers)          答案 → {"desc": 介面描述檔, "prefs": 偏好, "answers": 補齊後的答案, "notes": [...]}
+
+desc 是 M0 定好的介面描述檔（filming/ui_schema.py），**一定先過 ui_schema.validate**，action 只用 ui_actions.ACTIONS；
+M4 的渲染器只吃 desc。M0 的格式沒有「預設開關」「隱藏進階」的位置（改格式要同時改 ui2 的 uiDescValidate），
+所以那些放在旁邊的 prefs（11-20 定案），M4 第二期再讓前端讀。
+答案缺的、不認得的一律用預設補，notes 逐題寫出來。純函式、只用標準庫、不打網路、不花錢。
+"""
 from . import ui_actions, ui_schema
 
 VERSION = 1
 
+# 每題：id、問句、型別（one＝單選、many＝複選、bool）、選項 {值: 說明}、預設
 QUESTIONS = [
     {"id": "genre", "ask": "你主要做哪一種片？", "type": "one", "default": "short",
      "options": {"meme": "迷因短片（範本＋字卡＋白閃，一鍵匯出）", "short": "短劇（15–30 秒、幾個鏡頭）",
@@ -16,6 +27,8 @@ QUESTIONS = [
      "options": {True: "要", False: "不要"}},
     {"id": "agent", "ask": "要不要 Agent 協作面板（讓 Agent 幫你跑流程）？", "type": "bool", "default": True,
      "options": {True: "要", False: "不要"}},
+    # Agent 拍片（11-21）：要的話放「Agent 拍片」面板＝agent.panel（看進度、回答提問、交片；只在桌面本機）＋Agent 協作。
+    # 預設不要：沒回答這題時組出來的介面跟加這題之前一字不差
     {"id": "agent_run", "ask": "要不要讓 Agent 幫你從頭拍到尾（你看進度、回答它的提問）？", "type": "bool", "default": False,
      "options": {True: "要（放上 Agent 拍片進度與 Agent 協作）", False: "不要（自己一步一步拍）"}},
     {"id": "publish", "ask": "做好之後通常上架到哪裡？", "type": "one", "default": "none",
@@ -27,6 +40,7 @@ QUESTIONS = [
 ]
 QMAP = {q["id"]: q for q in QUESTIONS}
 
+# 面板與按鈕文字（語言）
 TEXT = {
     "zh-TW": {"meme": "迷因", "plan": "規劃", "previs": "預演", "make": "生成", "pick": "挑版本與定稿", "post": "後製與匯出",
               "publish": "上架", "assist": "協作", "agentrun": "Agent 拍片",
@@ -49,19 +63,24 @@ LABEL_EN = {"export.open": "Export", "blocks.move": "Reorder blocks", "meme.load
             "gate.pick": "Pick final", "approve.batch": "Confirm together", "youtube.open": "Upload to YouTube",
             "pitch.open": "Pitch package", "agent.open": "Agent", "mode.set": "Switch mode", "generate.open": "Shoot",
             "agent.panel": "Agent run"}
-ADVANCED = ("blocks.move", "puppet.open", "cast.turn", "previs.open")
+ADVANCED = ("blocks.move", "puppet.open", "cast.turn", "previs.open")      # 精簡模式藏起來的進階動作
+
 
 class ComposeError(ValueError):
     pass
 
+
 def questions():
+    """給 Agent／CLI 的題目（JSON 可序列化：bool 選項的鍵轉成字串 true／false）。"""
     out = []
     for q in QUESTIONS:
         opts = [{"value": k, "label": v} for k, v in q["options"].items()]
         out.append({"id": q["id"], "ask": q["ask"], "type": q["type"], "default": q["default"], "options": opts})
     return out
 
+
 def _answer(q, v):
+    """一題的答案 → (值, 註記或 None)。"""
     if v is None:
         return q["default"], "%s 沒回答，用預設：%s" % (q["id"], _show(q, q["default"]))
     if q["type"] == "bool":
@@ -83,15 +102,19 @@ def _answer(q, v):
                 return ok, ("%s 有不認得的選項 %s，略過" % (q["id"], bad) if bad else None)
     return q["default"], "%s 的答案 %r 不認得，用預設：%s" % (q["id"], v, _show(q, q["default"]))
 
+
 def _show(q, v):
     if isinstance(v, list):
         return "、".join(q["options"].get(x, str(x)) for x in v)
     return q["options"].get(v, str(v))
 
+
 def _label(act, lang):
     return LABEL_EN[act] if lang == "en" else ui_actions.ACTIONS[act]["label"]
 
+
 def compose(answers=None, name=None):
+    """答案 → {"desc", "prefs", "answers", "notes"}。desc 已經過 ui_schema.validate（不合法會拋 ComposeError，照理不會發生）。"""
     if answers is not None and not isinstance(answers, dict):
         raise ComposeError("answers 要是物件 {題號: 答案}")
     answers = answers or {}
@@ -117,7 +140,7 @@ def compose(answers=None, name=None):
     def step(label, act=None):
         return {"type": "step", "label": label, **({"action": act} if act else {})}
     panels = []
-    if a["agent_run"]:
+    if a["agent_run"]:                                  # Agent 從頭拍到尾：放最上面
         panels.append({"id": "agentrun", "title": T["agentrun"], "items": [
             {"type": "text", "text": T["agentrun_hint"]}, button("agent.panel"), button("agent.open")]})
     if a["genre"] == "meme":
@@ -131,7 +154,8 @@ def compose(answers=None, name=None):
             plan.append(step(T["step_board"]))
         if "cast" in steps or pro:
             plan.append(step(T["step_cast"]) if "cast.turn" in hide else button("cast.turn"))
-        if plan:
+        if plan:                                        # 沒選任何規劃步驟就不放這個面板
+            # 說明照選了哪些步驟寫（docs/agent-first-run.md #10：沒選分鏡卻寫「拆分鏡」）；腳本＋分鏡都選＝跟以前一字不差
             hint = T["plan_hint"] if {"script", "storyboard"} <= set(steps) else \
                 T["plan_hint_script"] if "script" in steps else T["plan_hint_board"] if "storyboard" in steps else T["plan_hint_cast"]
             panels.append({"id": "plan", "title": T["plan"], "items": [{"type": "text", "text": hint}] + plan})
@@ -161,21 +185,22 @@ def compose(answers=None, name=None):
     side = []
     if a["budget"]:
         side.append(button("approve.batch"))
-    if a["agent"] and not a["agent_run"]:
+    if a["agent"] and not a["agent_run"]:               # Agent 拍片面板裡已經有 Agent 協作：不重複放
         side.append(button("agent.open"))
     if simple or pro:
-        side.append(button("mode.set"))
+        side.append(button("mode.set"))                 # 精簡／專業之間隨時切回來
     if side:
         panels.append({"id": "assist", "title": T["assist"], "items": side})
     desc = {"version": ui_schema.VERSION, "name": (name or _default_name(a))[:ui_schema.MAX_LABEL], "panels": panels}
     try:
         desc, summary = ui_schema.validate(desc)
-    except ui_schema.DescError as e:
+    except ui_schema.DescError as e:                    # 組出來的一定要過；過不了是這支的 bug
         raise ComposeError("組出來的描述檔過不了驗證：%s" % e) from None
     prefs = ui_schema.validate_prefs({"version": VERSION, "density": a["density"], "lang": lang, "show_budget": a["budget"],
                                       "previs": a["previs"], "agent_panel": a["agent"] or a["agent_run"], "hide": hide,
                                       "confirm_actions": summary["confirm_actions"]})
     return {"desc": desc, "prefs": prefs, "answers": a, "notes": notes}
+
 
 def _default_name(a):
     g = QMAP["genre"]["options"][a["genre"]].split("（")[0]

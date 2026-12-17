@@ -1,4 +1,11 @@
+"""輸出：mp4（H.264＋AAC＋faststart）或 webm（VP9＋Opus），軟字幕軌照容器選 mov_text／webvtt。
+
+M1：輸出參數由這塊積木自己組（原本寫在 compile.py），開成參數：
+    crf            libx264 的畫質（預設 20＝原本的值；硬體編碼器用碼率，不受影響）
+    audio_bitrate  auto＝原本的值（mp4 192k、webm 160k）
+編碼器的選擇（libx264 → videotoolbox → h264_mf → openh264）仍然問 render.video_codec_args：那是三平台的基礎設施。"""
 from .base import Block
+
 
 class Encode(Block):
     id = "encode"
@@ -14,6 +21,7 @@ class Encode(Block):
                 "-metadata:s:s:0", "language=chi"]
 
     def codec_args(self, p, c, webm):
+        """影像＋聲音的編碼參數（不含 -t 與輸出檔）。"""
         import render
         ab = p.get("audio_bitrate") or "auto"
         if webm:

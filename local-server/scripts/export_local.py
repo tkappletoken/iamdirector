@@ -1,3 +1,16 @@
+#!/usr/bin/env python3
+"""本機匯出執行器（計畫 b7eca9 c5）：用 Lambda 那一份拼接邏輯（export_lambda/render.py）在這台跑 ffmpeg。
+
+給開發與測試用，**不連 AWS**。S3 換成一個資料夾：
+
+    <s3 根目錄>/<bucket>/<key>
+
+用法：
+    python3 scripts/export_local.py 規格.json --s3 /path/to/fake-s3 [--work 暫存目錄] [--strict]
+
+成品寫在 <s3 根目錄>/<out_bucket>/exports/<user>/<id>.mp4（＋ .srt、.status.json），跟 Lambda 一樣。
+--strict 跟 Lambda 同一個行為：ffmpeg 沒有 libass 就失敗；不加時退回軟字幕並在 warnings 寫明。
+"""
 import argparse
 import json
 import os
@@ -8,9 +21,11 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "export_lambda"))
 
-import render
+import render  # noqa: E402
+
 
 class DirS3:
+    """一個資料夾當 S3。key 不准跳出 bucket 目錄（跟真的 S3 一樣，沒有 ..）。"""
 
     def __init__(self, root):
         self.root = os.path.abspath(root)
@@ -38,6 +53,7 @@ class DirS3:
         else:
             shutil.copyfile(src, dst)
 
+
 def run(spec, s3_root, work=None, strict=False, ffmpeg=None, ffprobe=None, fontsdir=None, container="mp4",
         caption_fontsdir=None, engine=None):
     s3 = DirS3(s3_root)
@@ -53,10 +69,11 @@ def run(spec, s3_root, work=None, strict=False, ffmpeg=None, ffprobe=None, fonts
     try:
         return render.run(spec, s3.fetch, s3.put, work, ffmpeg=ffmpeg, ffprobe=ffprobe,
                           strict=strict, status=status, fontsdir=fontsdir, container=container, caption_fontsdir=caption_fontsdir,
-                          engine=engine)
+                          engine=engine)   # POSTBLOCKS_ENGINE：不給＝環境變數，再不然 legacy（plan post-blocks_4502ed）
     finally:
         if own:
             shutil.rmtree(work, ignore_errors=True)
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="本機匯出時間軸 mp4（假的 S3）")
@@ -70,6 +87,7 @@ def main(argv=None):
     st = run(spec, a.s3, a.work, a.strict)
     print(json.dumps(st, ensure_ascii=False, indent=2))
     return 0 if st.get("state") == "done" else 1
+
 
 if __name__ == "__main__":
     sys.exit(main())

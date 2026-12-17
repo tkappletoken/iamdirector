@@ -1,3 +1,18 @@
+"""宣告式供應商模組的直譯器（plan api_fe38d0 P1；STUDIO_PROVIDER_MODULES 預設關，P4 之前沒有任何地方接上它）。
+
+模組是一份 JSON（格式見 provider_module.schema.json），**不含程式碼、不含金鑰**：
+    load(doc, allow_local=False, known_keys=())   靜態檢查：schema → 網域白名單 → 金鑰掃描；不過就丟 ModuleError
+    DeclProvider(mod, transport, resolver)       verify／list_models／submit／poll／fetch／run
+直譯器只會對白名單網域發 https 請求，做欄位對應；每一次連線（含回應裡給的輪詢網址、下載網址、轉址）都重新檢查。
+
+欄位對應的小語言（不支援運算式）：
+    "$.a.b[0]"  從資料取值；"$.*" 取第一個對得到的子項；結尾 "?" 表示可以沒有（沒有就整個欄位拿掉）
+    "$model.x"  從模型那一列取值（params 裡的範本、upstream 名稱）
+    "{name}"    換成之前 capture 下來的變數（id、status_url…）；path 裡會逸出，不准出現 . 或 .. 這種段
+金鑰只用 auth 宣告的方式帶（header 的 format 裡唯一的 {key}，或 query 參數），**下載成品時不帶金鑰**。
+
+只用標準庫（桌面版附的 Python 沒有第三方套件）。
+"""
 import functools
 import http.client
 import ipaddress
@@ -17,15 +32,20 @@ SCHEMA_ID = "iamdirector.provider/1"
 SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "provider_module.schema.json")
 STATUSES = ("queued", "processing", "completed", "failed")
 TERMINAL = ("completed", "failed")
-MAX_BODY = 512 * 1024 * 1024
+MAX_BODY = 512 * 1024 * 1024                       # 單件成品上限（記憶體裡）
 USER_AGENT = "iamdirector-local/1.0"
+
 
 class ModuleError(ValueError):
     def __init__(self, errors):
         super().__init__("; ".join(errors))
         self.errors = list(errors)
 
+
+# ───────────────────────── JSON Schema（只做 schema 檔用到的那幾個關鍵字） ─────────────────────────
+
 _TYPES = {"object": dict, "array": list, "string": str, "boolean": bool}
+
 
 def _type_ok(v, t):
     if t == "integer":
@@ -33,6 +53,7 @@ def _type_ok(v, t):
     if t == "number":
         return isinstance(v, (int, float)) and not isinstance(v, bool)
     return isinstance(v, _TYPES[t])
+
 
 def schema_errors(doc, schema, root=None, at="$"):
     root = schema if root is None else root
@@ -89,12 +110,17 @@ def schema_errors(doc, schema, root=None, at="$"):
                 out += schema_errors(v, extra, root, "%s.%s" % (at, k))
     return out
 
+
 def _schema():
     with open(SCHEMA_PATH, encoding="utf-8") as f:
         return json.load(f)
 
+
+# ───────────────────────── 網域白名單 ─────────────────────────
+
 _HOST = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 LOOPBACK_NAMES = ("127.0.0.1", "localhost")
+
 
 def _ip(host):
     try:
@@ -102,11 +128,13 @@ def _ip(host):
     except ValueError:
         return None
 
+
 def _public_ip(ip):
     if ip.version == 6 and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     return ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
                                  or ip.is_reserved or ip.is_unspecified)
+
 
 def host_errors(doc, allow_local=False):
     out = []
@@ -133,7 +161,9 @@ def host_errors(doc, allow_local=False):
         out.append("base 的網域不在 allow_hosts 裡")
     return out
 
+
 def check_url(url, mod, resolver=socket.getaddrinfo):
+    """直譯器每一次連線前都過這關：https、網域在白名單、解析出來的位址都是公網。不過就丟 ConsoleError(403)。"""
     def no(why):
         raise ConsoleError(403, {"error": {"code": "host_not_allowed", "message": why}})
     try:
@@ -146,7 +176,7 @@ def check_url(url, mod, resolver=socket.getaddrinfo):
     local = mod.get("local") is True and mod.get("_allow_local") is True
     hosts = [h.lower() for h in mod["allow_hosts"]]
     if local and host in LOOPBACK_NAMES:
-        if u.scheme not in ("http", "https") or "%s:%s" % (host, port) not in hosts:
+        if u.scheme not in ("http", "https") or "%s:%s" % (host, port) not in hosts:   # 只認完全相符的 host:port
             no("不在白名單：%s" % url)
         if str(port) in {str(p) for p in mod.get("_deny_ports") or ()}:
             no("不准連本機伺服器自己：%s" % url)
@@ -158,10 +188,13 @@ def check_url(url, mod, resolver=socket.getaddrinfo):
     public_addrs(host, resolver)
     return url
 
+
 def _no_host(why):
     raise ConsoleError(403, {"error": {"code": "host_not_allowed", "message": why}})
 
+
 def public_addrs(host, resolver=socket.getaddrinfo, port=443):
+    """解析 host；每一個位址都要是公網，否則 403。回排好序的位址清單（連線時就只連這些，見 PinnedHTTPSConnection）。"""
     try:
         addrs = {a[4][0].split("%")[0] for a in resolver(host, port, proto=socket.IPPROTO_TCP)}
     except OSError as e:
@@ -174,6 +207,11 @@ def public_addrs(host, resolver=socket.getaddrinfo, port=443):
         if ip is None or not _public_ip(ip):
             _no_host("%s 解析到非公網位址" % host)
     return sorted(addrs)
+
+
+# ── DNS rebinding：檢查時解析一次、連線時又解析一次，兩次可能拿到不同位址（第二次換成內網）。
+# 所以連線不交給 http.client 自己解析：當場解析、檢查、**直接連那個 IP**，TLS 仍用網域名稱驗憑證（SNI＋主機名），
+# 連上之後再比對一次 peer 位址。本機供應商（local 模組）只准 peer 是 loopback。
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, host, *, resolver=socket.getaddrinfo, **kw):
@@ -198,7 +236,9 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
             return
         raise last or OSError("連不上 %s" % self.host)
 
+
 class PinnedLoopbackConnection(http.client.HTTPConnection):
+    """local 模組（ComfyUI）用：連上之後 peer 一定要是 loopback。"""
 
     def connect(self):
         sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
@@ -207,6 +247,9 @@ class PinnedLoopbackConnection(http.client.HTTPConnection):
             sock.close()
             _no_host("本機供應商連到的不是這台電腦")
         self.sock = sock
+
+
+# ───────────────────────── 金鑰掃描 ─────────────────────────
 
 _SECRETISH = (
     re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
@@ -217,7 +260,9 @@ _SECRETISH = (
 )
 _SECRET_NAMES = re.compile(r"(?i)^(api[_-]?key|apikey|token|secret|password|passwd|authorization|access[_-]?token)$")
 
+
 def _strings(node, at="$", name=None):
+    """走過整份模組，吐出 (位置, 所在欄位名, 字串值)；欄位名本身也當字串檢查。"""
     if isinstance(node, dict):
         for k, v in node.items():
             yield "%s.%s" % (at, k), None, k
@@ -228,7 +273,10 @@ def _strings(node, at="$", name=None):
     elif isinstance(node, str):
         yield at, name, node
 
+
 def secret_errors(doc, known_keys=()):
+    """模組裡只准出現 {key} 佔位，而且只准在 auth.format。像金鑰的字串、等於使用者任何一把金鑰的字串一律擋；
+    叫 api_key／token／secret 之類的欄位只准放取值式（$…）或變數（{…}），不准寫死值。"""
     out = []
     known = [k for k in known_keys if isinstance(k, str) and len(k) >= 8]
     for at, name, s in _strings(doc):
@@ -248,7 +296,9 @@ def secret_errors(doc, known_keys=()):
         out.append("auth.name 必填")
     return out
 
+
 def load(doc, allow_local=False, known_keys=()):
+    """靜態檢查一份模組；過了回一份可以交給 DeclProvider 的 dict。"""
     if not isinstance(doc, dict):
         raise ModuleError(["模組要是 JSON 物件"])
     errs = schema_errors(doc, _schema())
@@ -277,8 +327,12 @@ def load(doc, allow_local=False, known_keys=()):
         raise ModuleError(errs)
     return dict(doc, _allow_local=bool(allow_local))
 
+
+# ───────────────────────── 欄位對應 ─────────────────────────
+
 _MISSING = object()
 _TOKEN = re.compile(r"\.([^.\[\]]+)|\[(\d+)\]")
+
 
 def _walk(node, toks):
     if not toks:
@@ -296,7 +350,9 @@ def _walk(node, toks):
     i = int(idx)
     return _walk(node[i], toks[1:]) if isinstance(node, list) and i < len(node) else _MISSING
 
+
 def jget(expr, data, vars_=None):
+    """"$.a.b[0]"（可含 {var}）→ 值；對不到回 _MISSING。"""
     expr = fill(expr, vars_ or {}, quote=False)
     rest = expr[1:]
     toks = _TOKEN.findall(rest)
@@ -304,7 +360,9 @@ def jget(expr, data, vars_=None):
         raise ConsoleError(500, {"error": {"code": "bad_module", "message": "看不懂的取值式 %s" % expr}})
     return _walk(data, toks)
 
+
 _VAR = re.compile(r"\{([a-z][a-z0-9_]{0,31})\}")
+
 
 def fill(tpl, vars_, quote=True):
     def sub(m):
@@ -314,7 +372,10 @@ def fill(tpl, vars_, quote=True):
         return urllib.parse.quote(v, safe="/") if quote else v
     return _VAR.sub(sub, tpl)
 
+
 def render(tpl, payload, model):
+    """送件 body 範本 → 實際 body。整串是 "$.x"／"$model.x" 才取值，其他原樣。
+    {"$from": "$.x", "default": v}：payload 有 x 就用它，沒有就用 v（ComfyUI 工作流的欄位對應：沒給的欄位保留工作流原本的值）。"""
     if isinstance(tpl, dict) and set(tpl) == {"$from", "default"} and isinstance(tpl["$from"], str) \
             and tpl["$from"].startswith("$."):
         got = jget(tpl["$from"], payload)
@@ -337,10 +398,15 @@ def render(tpl, payload, model):
         got = jget("$" + expr[6:], model) if from_model else jget(expr, payload)
         if got is _MISSING and not optional:
             raise ConsoleError(400, {"error": {"code": "missing_field", "message": "缺少欄位 %s" % expr[2:]}})
+        # 從模型那一列拿出來的範本（例如 ComfyUI 的工作流圖）再用 payload 展開一次，但不能再引用 $model
         return render(got, payload, None) if from_model and isinstance(got, (dict, list)) else got
     return tpl
 
+
+# ───────────────────────── 連線 ─────────────────────────
+
 def redirect_handler(mod, resolver=socket.getaddrinfo):
+    """轉址也要過 check_url；換了網域就拿掉金鑰標頭。"""
     auth_name = ((mod.get("auth") or {}).get("name") or "Authorization").capitalize()
 
     class _Redirect(urllib.request.HTTPRedirectHandler):
@@ -353,7 +419,10 @@ def redirect_handler(mod, resolver=socket.getaddrinfo):
             return new
     return _Redirect()
 
+
 def urllib_transport(mod, resolver=socket.getaddrinfo, context=None):
+    """真的連線：每一次轉址都重新過 check_url；連線釘在檢查過的 IP（PinnedHTTPSConnection）；不走環境變數的代理
+    （走代理就是代理去解析，釘選等於沒做）。（DeclProvider 的測試換成假的 transport；這一層的測試用 socketpair，不打網路。）"""
     ctx = context or ssl.create_default_context()
 
     class _HTTPS(urllib.request.HTTPSHandler):
@@ -376,6 +445,7 @@ def urllib_transport(mod, resolver=socket.getaddrinfo, context=None):
             return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read(64 * 1024)
     return send
 
+
 class DeclProvider:
     def __init__(self, mod, transport=None, resolver=socket.getaddrinfo, sleep=time.sleep, clock=time.monotonic):
         if "_allow_local" not in mod:
@@ -388,7 +458,9 @@ class DeclProvider:
         self.sleep, self.clock = sleep, clock
         self._models = {m["ref"]: m for m in mod["models"]}
 
+    # ── 低階 ──
     def _authed(self, url, key, data=None, auth=True):
+        """帶上金鑰（照 auth 宣告）與固定標頭；回 (網址, 標頭)。"""
         headers = {"User-Agent": USER_AGENT}
         a = self.mod["auth"]
         if auth and a["type"] == "header":
@@ -408,7 +480,7 @@ class DeclProvider:
             status, hdrs, body = self.transport(method, url, headers, data, timeout)
         except (OSError, urllib.error.URLError) as e:
             timed_out = isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
-            if self.mod.get("local") is True:
+            if self.mod.get("local") is True:            # 本機工具（ComfyUI 這類）多半是沒開：直接講要做什麼
                 where = urllib.parse.urlsplit(url).netloc
                 raise ConsoleError(502, {"error": {"code": "local_unreachable", "provider": self.id,
                                                    "message": "連不到本機 %s（%s），請先開啟 %s" % (self.label, where, self.label)}},
@@ -453,6 +525,8 @@ class DeclProvider:
                 vars_[name] = got
 
     def _error_for(self, on, data, vars_=None, status=None):
+        """errors 裡第一條對得上的（on：http＝上游回的 HTTP 錯誤、failed＝輪詢回報失敗、timeout＝輪詢逾時）。
+        match 是相等；contains 是「字串裡有這一段」（不分大小寫）。"""
         for e in self.mod.get("errors") or ():
             if e.get("on", "http") != on or (on == "http" and e.get("status") != status):
                 continue
@@ -480,6 +554,7 @@ class DeclProvider:
         return ConsoleError(status, {"error": {"code": code, "message": msg, "provider": self.id}},
                             headers={"retry-after": ra} if ra else None)
 
+    # ── 介面 ──
     def verify(self, key):
         spec = self.mod.get("verify")
         if not spec:
@@ -489,6 +564,7 @@ class DeclProvider:
         return {"ok": got is not _MISSING and got is not None, "account": None if got is _MISSING else got}
 
     def verify_key(self, key, timeout=None, user_agent=None):
+        """給 studio_local._payer_key_source 用（P2 的介面）：金鑰不對就丟 ConsoleError(401)。"""
         got = self.verify(key)
         if not got["ok"]:
             raise ConsoleError(401, {"error": {"code": "bad_key", "message": "%s 不認這把金鑰" % self.label,
@@ -521,6 +597,7 @@ class DeclProvider:
         return spec, vars_, body
 
     def preview(self, kind, payload, key):
+        """dry-run：組出真正會送的那個請求（過同一道白名單檢查），**不送出**。金鑰只留末四碼。"""
         spec, vars_, body = self._submit_parts(kind, payload)
         method, url, data = self._target(spec, vars_, body)
         check_url(url, self.mod, self.resolver)
@@ -575,13 +652,15 @@ class DeclProvider:
             raise ConsoleError(500, {"error": {"code": "bad_module", "message": "fetch 沒有寫怎麼取回"}})
         if not isinstance(target, str) or target is _MISSING:
             raise ConsoleError(502, {"error": {"code": "bad_response", "message": "%s 沒有給成品網址" % self.label}})
-        hdrs, raw = self._send("GET", target, None, auth=False)
+        hdrs, raw = self._send("GET", target, None, auth=False)       # 下載成品不帶金鑰
         return raw, hdrs.get("content-type") or ""
 
     def run(self, kind, payload, key):
+        """送件 → 輪詢到結束 → 取回。回 (位元組, content_type, handle)。"""
         return self.finish(self.submit(kind, payload, key), key)
 
     def finish(self, h, key):
+        """已經送出的那一件：輪詢到結束 → 取回。回 (位元組, content_type, handle)。"""
         spec = self.mod["ops"][h["kind"]]["poll"]
         every, limit = spec.get("every_s", 5), spec.get("max_s", 900)
         t0 = self.clock()

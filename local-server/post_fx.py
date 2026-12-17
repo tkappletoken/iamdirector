@@ -1,18 +1,30 @@
+"""P7：特效與轉場、空鏡頭建議（LibTV P7，使用者 12-05 選 A）。網頁（studio_admin）與桌面本機（local/studio_local）
+都 import 這一份；**只准 import 標準庫**（桌面版附的 Python 沒有第三方套件）。
+
+    ENV／enabled()     開關 STUDIO_POST_FX，預設關。關著時兩邊都不下發、端點回 404，畫面與匯出規格一個字都不變
+    EFFECTS            畫面上「效果」那一區的三張卡（對應 export_lambda/postblocks 的 dizzy／blink／ripple）
+    suggest(shots)     看相鄰兩鏡的內容，接得太跳的接縫建議插一個 2 秒的空鏡頭（風景或物件特寫），附生成用的描述
+                       純規則、不呼叫任何模型、不花錢；要不要加、加了要不要生成，都由使用者決定（生成照常先報價）
+"""
 import os
 import re
 
 ENV = "STUDIO_POST_FX"
-BLOCKS = ("dizzy", "blink", "ripple")
+BLOCKS = ("dizzy", "blink", "ripple")        # export_lambda/postblocks 裡對應的積木 id
+
 
 def enabled():
     return os.environ.get(ENV, "").strip().lower() in ("1", "on", "true")
 
+
+# 畫面文字只寫給使用者看（名稱＋一句感覺）；target：shot＝放在某一鏡上，seam＝放在兩鏡中間
 EFFECTS = [
     {"id": "dizzy", "label": "頭暈", "note": "閃一下白＋畫面晃＋心跳聲", "target": "shot"},
     {"id": "blink", "label": "眨眼轉場", "note": "剛醒來、回過神", "target": "seam"},
     {"id": "ripple", "label": "水波轉場", "note": "進入回憶", "target": "seam"},
 ]
 
+# 場景字 → 那個地方常見的空鏡頭（風景）。照順序比對，先比到的算
 PLACES = [
     (("公車", "巴士", "車上", "車窗", "捷運", "火車", "列車", "車廂"), "車窗外的路燈一盞盞掠過"),
     (("雨",), "雨滴打在玻璃上慢慢滑落"),
@@ -27,6 +39,7 @@ PLACES = [
     (("醫院", "病房"), "病房窗外的天空慢慢變亮"),
     (("天台", "屋頂", "頂樓"), "頂樓望出去的城市天際線"),
 ]
+# 物件字 → 物件特寫
 OBJECTS = [
     (("手機", "電話", "訊息"), "手機螢幕亮起的特寫"),
     (("信", "照片", "相片"), "桌上一張舊照片的特寫"),
@@ -40,7 +53,8 @@ TIMES = {"早上": "day", "早晨": "day", "白天": "day", "中午": "day", "�
          "晚上": "night", "夜": "night", "深夜": "night", "末班": "night", "凌晨": "night"}
 _AT = re.compile(r"@([^\s@，。、！？,.!?:：「」]+)")
 _SEC = 2
-EMPTY_MARK = "空鏡頭"
+EMPTY_MARK = "空鏡頭"                     # ui2 加空鏡時寫進描述的字（「…。空鏡頭，畫面裡沒有人物。」）
+
 
 def _text(shot):
     if isinstance(shot, str):
@@ -50,11 +64,13 @@ def _text(shot):
     parts = [shot.get(k) for k in ("text", "prompt", "desc", "location", "scene", "line")]
     return " ".join(p for p in parts if isinstance(p, str))
 
+
 def _place(text):
     for words, scenery in PLACES:
         if any(w in text for w in words):
             return words[0], scenery
     return None, None
+
 
 def _time(text):
     for w, v in TIMES.items():
@@ -62,8 +78,11 @@ def _time(text):
             return v
     return None
 
+
 def _cast(text):
+    # @名字後面常常直接接動作（「@小美在咖啡店」），整串切不出名字；只比前兩個字，同一個人就認得出來
     return {m.group(1)[:2] for m in _AT.finditer(text)}
+
 
 def _object(text):
     for words, shot in OBJECTS:
@@ -71,7 +90,13 @@ def _object(text):
             return shot
     return None
 
+
 def suggest(shots, limit=8):
+    """→ [{after, seconds, kind, prompt, reason}]。after＝第幾鏡之後（1 起算；插在第 after 與 after+1 鏡中間）。
+
+    判斷「接得太跳」：兩鏡的地點不同、時間（白天／黃昏／晚上）不同、或出場人物完全換了一批，滿足任一條就建議。
+    建議的畫面優先用下一鏡的地點（讓觀眾先看到「到了哪裡」），沒有地點就用上一鏡的；都沒有改成下一鏡提到的物件特寫。
+    reason 只寫給使用者看。"""
     if not isinstance(shots, list):
         return []
     texts = [_text(s)[:2000] for s in shots[:200]]
@@ -79,7 +104,7 @@ def suggest(shots, limit=8):
     for i in range(len(texts) - 1):
         a, b = texts[i], texts[i + 1]
         if not a.strip() or not b.strip() or EMPTY_MARK in a or EMPTY_MARK in b:
-            continue
+            continue                                  # 已經是空鏡頭的那一邊不再建議（加了之後不會一直冒出來）
         pa, sa = _place(a)
         pb, sb = _place(b)
         ta, tb = _time(a), _time(b)
@@ -106,13 +131,18 @@ def suggest(shots, limit=8):
             break
     return out
 
+
 def payload(body):
+    """/api/post_fx/suggest 的請求 → 回應（兩邊共用，形狀一樣）。body：{shots:[…]}。"""
     shots = (body or {}).get("shots") if isinstance(body, dict) else None
     if not isinstance(shots, list):
         raise ValueError("要帶 shots（分鏡清單）")
     return {"suggestions": suggest(shots), "effects": EFFECTS}
 
+
 def engine_for(pipeline, engine):
+    """這次匯出要用哪個後製引擎。開關開著、而且 pipeline 點名了 P7 的效果（開著的）→ blocks（效果只有積木做得出來；
+    積木那條路出錯會自動退回舊路，匯出照常完成）；其他情況原樣回傳 engine。"""
     if not enabled() or not isinstance(pipeline, list):
         return engine
     if any(isinstance(b, dict) and b.get("use") in BLOCKS and b.get("on", True) is not False for b in pipeline):

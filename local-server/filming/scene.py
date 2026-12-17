@@ -1,3 +1,23 @@
+"""3D 場景描述檔（plan_ea79c4 M7-1）：Agent 寫得出來的高階 JSON → 3D 預演編輯器的場景（previs v1）。
+
+預演編輯器的存檔（previs/core.js normalize 的形狀）是低階的：每個物件有 base{p,r,s}、關鍵影格 keys[]。
+Agent 跟使用者討論的是「誰站哪裡、面向哪裡、鏡頭怎麼動」，所以描述檔用這幾個詞：
+
+    {"version": 1, "dur": 6, "aspect": "9:16",
+     "actors": [{"name": "Max", "who": "Max", "height": 0.45, "at": [0, 0], "face": 0,
+                 "path": [{"t": 3, "at": [1.2, 0.5]}]}],
+     "props":  [{"preset": "sofa", "at": [0, -1.2], "face": 0}],
+     "set":    [{"kind": "floor"}, {"kind": "wall", "at": [0, -2.5]}],
+     "camera": {"move": "dolly_in", "speed": "slow", "size": "ms", "angle": "eye"}}   # speed：slow／medium／fast
+
+    at    地面上的位置 [x, z]（公尺，y 朝上；角色預設面向 +z＝朝著預設攝影機）
+    face  面向（度，繞 y 軸）
+    path  走位：在 t 秒走到 at（變成角色的關鍵影格；0 秒自動補原本的位置）
+    camera.move  shot_controls 的運鏡 id（跟送件的提示詞同一份詞彙）；攝影機路徑由編輯器的 camPath() 在開啟時產生
+
+compile() 輸出的場景再交給編輯器的 normalize() 一定吃得下（tests/test_filming_scene.py 用 Node 實際跑 core.js 驗）。
+只用標準庫；不打上游、不花錢。
+"""
 import math
 import re
 
@@ -6,7 +26,7 @@ from . import camera_moves, camera_path, furniture, hold, lights, placement, pos
 VERSION = 1
 MAX_ACTORS, MAX_PROPS, MAX_SET, MAX_PATH = 8, 24, 8, 24
 ASPECTS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
-KEY_HEX = ("#8b5cf6", "#22c55e", "#f97316", "#3b82f6", "#ef4444", "#eab308", "#ec4899", "#14b8a6")
+KEY_HEX = ("#8b5cf6", "#22c55e", "#f97316", "#3b82f6", "#ef4444", "#eab308", "#ec4899", "#14b8a6")  # 同 core.js
 PROP_PRESETS = {"chair": (45, 90, 48), "table": (120, 75, 70), "cafe": (70, 75, 70), "cup": (8, 10, 8), "phone": (7, 15, 1),
                 "bag": (32, 26, 12), "door": (90, 210, 6), "sofa": (200, 85, 90), "bed": (150, 50, 200),
                 "car": (180, 145, 450), "bike": (60, 105, 175), "umbrella": (100, 90, 100), "box": (40, 30, 30)}
@@ -14,18 +34,22 @@ SET_PIECES = {"floor": (1200, 2, 1200), "wall": (400, 300, 12), "box": (100, 100
               "ramp": (200, 60, 200)}
 TOP = {"version", "dur", "aspect", "actors", "props", "set", "camera"}
 
+
 class SceneError(ValueError):
-    pass
+    """描述檔不合法。訊息帶位置（actors[0].at 這種）。"""
+
 
 def _num(v, where, lo, hi):
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
         raise SceneError("%s 要是 %s–%s 的數字" % (where, lo, hi))
     return round(float(v), 3)
 
+
 def _at(v, where):
     if not isinstance(v, (list, tuple)) or len(v) != 2:
         raise SceneError("%s 要是 [x, z]（公尺）" % where)
     return [_num(v[0], where + "[0]", -50, 50), _num(v[1], where + "[1]", -50, 50)]
+
 
 def _text(v, where, limit=40):
     if v is None:
@@ -34,6 +58,7 @@ def _text(v, where, limit=40):
         raise SceneError("%s 要是最多 %d 字的文字" % (where, limit))
     return v
 
+
 def _keys(d, allowed, where):
     if not isinstance(d, dict):
         raise SceneError("%s 要是物件" % where)
@@ -41,10 +66,13 @@ def _keys(d, allowed, where):
     if extra:
         raise SceneError("%s 不認得的欄位 %s" % (where, "、".join(sorted(extra))))
 
+
 def _id(prefix, i):
     return "%s%02d" % (prefix, i)
 
+
 def compile(desc):
+    """描述檔 → previs v1 場景（core.js normalize 的形狀）。不合法拋 SceneError。"""
     _keys(desc, TOP | ({"lights"} if lights.enabled() else set()), "描述檔")
     if desc.get("version") != VERSION:
         raise SceneError("version 要是 %d" % VERSION)
@@ -57,12 +85,12 @@ def compile(desc):
     cam2 = camera_path.cam2_on()
     pose_on = pose.enabled()
     pk_on = pose.keys_on()
-    lock_on = pk_on and pose.lock_on()
-    settle_on = lock_on and pose.settle_on()
-    look_on = pose_on and pose.look_on()
-    rel_on = relate.enabled()
+    lock_on = pk_on and pose.lock_on()             # C8：鎖腳只在 C1 開著時有意義
+    settle_on = lock_on and pose.settle_on()       # C10：走著、跑著直接坐下前先站定（接著照 C8 鎖腳）
+    look_on = pose_on and pose.look_on()           # C3：頭轉向只在有關節的人偶（A8）上有意義
+    rel_on = relate.enabled()                      # D4：face_to／beside
     looks, rels = [], []
-    refs = {}
+    refs = {}                                   # A7 擺放：「set[1]」「props[0]」或道具名稱 → 已經建好的物件
     for i, s in enumerate(desc.get("set") or [{"kind": "floor"}]):
         w = "set[%d]" % i
         _keys(s, {"kind", "at", "face", "size_cm", "name"} if place_on else {"kind", "at", "face", "size_cm"}, w)
@@ -87,7 +115,7 @@ def compile(desc):
     shapes_on = prop_shapes.enabled()
     legs_on = furniture.enabled()
     hold_on = hold.enabled()
-    holds = []
+    holds = []                                  # C2 手持道具（STUDIO_PREVIS_HOLD）：(道具, 角色名稱, 手, 位置) 等角色建好再接上
     for i, p in enumerate(props):
         w = "props[%d]" % i
         if hold_on and isinstance(p, dict) and "hold" in p:
@@ -95,6 +123,7 @@ def compile(desc):
         elif hold_on and isinstance(p, dict) and "hand" in p:
             raise SceneError("%s.hand 要搭配 hold（誰拿著）" % w)
         if shapes_on and isinstance(p, dict) and "shape" in p:
+            # 基本形狀組成的道具（A2，STUDIO_TEXT_PROPS；關著時 shape 是不認得的欄位，跟以前一樣擋）
             _keys(p, {"shape", "name", "at", "face"} | (placement.KEYS if place_on else set()), w)
             try:
                 sp = prop_shapes.normalize(p["shape"])
@@ -117,7 +146,7 @@ def compile(desc):
         o = _obj(_id("p", i), "prop", _text(p.get("name"), w + ".name"), "", "#9ea3aa",
                  [_num(c, w + ".size_cm", 1, 6000) / 100 for c in cm], x, z, p.get("face", 0), w)
         o["preset"] = p["preset"]
-        if legs_on and p["preset"] in furniture.KINDS:
+        if legs_on and p["preset"] in furniture.KINDS:    # B1／B5：桌子、椅子是零件（STUDIO_PREVIS_TABLE_LEGS）
             o["parts"] = furniture.parts(p["preset"], o["size"])
         objs.extend(_placed(o, p, refs, w) if place_on else _reg(o, refs, w, pose_on or pk_on or rel_on))
         _held(holds, objs[-1], w)
@@ -147,7 +176,7 @@ def compile(desc):
             raise SceneError("%s.path 要是最多 %d 個點的陣列" % (w, MAX_PATH))
         if path:
             keys, last = [{"t": 0.0, "p": o["base"]["p"], "r": o["base"]["r"], "s": [1, 1, 1], "e": "io"}], 0.0
-            pkeys = []
+            pkeys = []                          # C1（STUDIO_PREVIS_POSE_KEYS）：走位點帶的姿勢
             for j, k in enumerate(path):
                 wk = "%s.path[%d]" % (w, j)
                 _keys(k, {"t", "at", "face"} | ({"ease"} if cam2 else set()) | ({"pose", "on"} if pk_on else set()), wk)
@@ -168,12 +197,14 @@ def compile(desc):
                     pkey, y = _step_pose(o, k, ref, refs, wk, h, [kx, 0.0, kz], face)
                     prev = pkeys[-1] if pkeys else {"t": 0.0, "pose": o.get("pose") or "stand"}
                     if settle_on and pkey["pose"] == "sit" and prev["pose"] in pose.MOVING:
+                        # C10（STUDIO_PREVIS_WALK_SIT）：走著、跑著直接坐下時，到點前先站定：前一個走路點換成站姿
+                        # （後腳在到點前收回來，不會倒退時伸進椅子底下）；一開場就在走、沒有前一個點時插一個站姿點
                         if pkeys:
                             pkeys[-1] = {"t": prev["t"], "pose": "stand"}
                         elif t > 0.2:
                             pkeys.append({"t": round(max(t - pose.TRANS, t / 2), 3), "pose": "stand"})
                     pkeys.append(dict({"t": t}, **pkey))
-                    if lock_on and pkey["pose"] == "sit":
+                    if lock_on and pkey["pose"] == "sit":       # C8（STUDIO_PREVIS_FOOT_LOCK）：坐下／站起來時腳固定在地上
                         pkeys[-1]["lock"] = True
                 keys.append({"t": t, "p": [kx, y, kz], "r": [0.0, face, 0.0], "s": [1, 1, 1], "e": e})
                 last = t
@@ -192,9 +223,9 @@ def compile(desc):
             relate.apply(rels, objs, refs)
         except relate.RelateError as e:
             raise SceneError(str(e)) from None
-    for o, v, wl in looks:
+    for o, v, wl in looks:                      # C3（STUDIO_PREVIS_LOOK_AT）：角色都建好了才找得到後面的角色
         o["look"] = _look_ref(o, v, objs, refs, wl)
-        o.setdefault("pose", "stand")
+        o.setdefault("pose", "stand")           # 頭要能轉＝有關節的人偶
     if holds:
         _hold_link(holds, [o for o in objs if o["kind"] == "char"])
     cam = desc.get("camera") or {"move": "static"}
@@ -211,7 +242,7 @@ def compile(desc):
         pc.update(_follow(cam, objs))
     note = "" if pc else "這個運鏡 3D 預演做不到，只寫進提示詞（%s）" % cam.get("move")
     out_lights = None
-    if "lights" in desc:
+    if "lights" in desc:                                # A9（STUDIO_PREVIS_LIGHTS）：關著時上面 _keys 就擋了
         try:
             out_lights = lights.normalize(desc["lights"])
         except lights.LightsError as e:
@@ -223,7 +254,9 @@ def compile(desc):
             "note": note}
     return hold.bake(out) if holds else out
 
+
 def _hold_spec(p, w, holds):
+    """C2：拿掉 hold／hand 再照一般道具檢查；拿在手上的道具不給 at，也不跟擺放（on／against／repeat／circle）一起用。"""
     who = _text(p["hold"], w + ".hold")
     if not who:
         raise SceneError("%s.hold 要寫誰拿著（actors 的 name 或 who）" % w)
@@ -236,9 +269,11 @@ def _hold_spec(p, w, holds):
     holds.append([None, who, hand, w])
     return {k: v for k, v in p.items() if k not in ("hold", "hand")}
 
+
 def _held(holds, o, w):
     if holds and holds[-1][3] == w and holds[-1][0] is None:
         holds[-1][0] = o
+
 
 def _hold_link(holds, chars):
     for o, who, hand, w in holds:
@@ -247,7 +282,9 @@ def _hold_link(holds, chars):
             raise SceneError("%s.hold 找不到角色「%s」（要寫 actors 的 name 或 who）" % (w, who))
         o["hold"] = {"id": c["id"], "hand": hand}
 
+
 def _follow(cam, objs):
+    """B3（STUDIO_PREVIS_FOLLOW）：follow＝跟拍哪個角色（name 或 who），follow_smooth＝0–0.9，越大轉得越慢。"""
     if "follow" not in cam:
         if "follow_smooth" in cam:
             raise SceneError("camera.follow_smooth 要搭配 camera.follow")
@@ -259,7 +296,9 @@ def _follow(cam, objs):
         raise SceneError("camera.follow 找不到角色 %r（用 actors 的 name；有 %s）" % (who, "、".join(o["name"] or o["id"] for o in chars)))
     return {"follow": hit["id"], "follow_smooth": _num(cam.get("follow_smooth", 0.5), "camera.follow_smooth", 0, 0.9)}
 
+
 def _cam2(cam):
+    """A10（STUDIO_PREVIS_CAM2）：ease（運鏡緩動）、seed／shake（手持晃動，同一個 seed 逐格相同）、dof（Blender 景深對焦主體）。"""
     out = {}
     if "ease" in cam:
         if cam["ease"] not in camera_path.EASES:
@@ -279,7 +318,9 @@ def _cam2(cam):
             out["dof"] = True
     return out
 
-SEAT_CM = {"chair": 45, "sofa": 42, "bed": 50, "box": 30}
+
+SEAT_CM = {"chair": 45, "sofa": 42, "bed": 50, "box": 30}     # 預設道具是實心方盒：坐／躺的面不是方盒頂面
+
 
 def _reg(o, refs, w, on):
     if on:
@@ -288,18 +329,21 @@ def _reg(o, refs, w, on):
             refs.setdefault(o["name"], o)
     return [o]
 
+
 def _seat(t, a, w):
     if a.get("seat_cm") is not None:
         return _num(a["seat_cm"], w + ".seat_cm", 5, 300) / 100
     if t.get("preset") in SEAT_CM:
         return t["base"]["p"][1] + SEAT_CM[t["preset"]] / 100
-    if t.get("parts"):
+    if t.get("parts"):                        # 基本形狀道具：不超過 6 成高的零件裡最高的頂面（椅面，不是椅背）
         tops = [q["at"][1] + q["size"][1] / 2 for q in t["parts"]]
         low = [v for v in tops if v <= t["size"][1] * 0.6]
         return t["base"]["p"][1] + (max(low) if low else max(tops))
     return placement.top(t)
 
+
 def _pose(o, a, refs, w, h):
+    """A8（STUDIO_PREVIS_POSE）：pose，和 on（坐、躺在某件東西上；其他姿勢就是站在它上面）。"""
     if "pose" in a:
         if a["pose"] not in pose.POSES:
             raise SceneError("%s.pose 只能是 %s" % (w, "／".join(pose.POSES)))
@@ -321,8 +365,8 @@ def _pose(o, a, refs, w, h):
         b["r"][1] = t["base"]["r"][1]
     surf = _seat(t, a, w)
     if o["pose"] == "sit":
-        o["hip"] = round(surf + pose.SEG["thigh"][2] / 2 * max(0.3, h), 3)
-        if furniture.enabled():
+        o["hip"] = round(surf + pose.SEG["thigh"][2] / 2 * max(0.3, h), 3)   # 大腿底面貼著椅面
+        if furniture.enabled():                    # B1b：面前有桌子，前臂擱在桌面上
             rest = _table_rest(o, refs)
             if rest is not None:
                 o["rest"] = rest
@@ -330,7 +374,9 @@ def _pose(o, a, refs, w, h):
         b["p"][1] = round(surf if o["pose"] == "lie" else placement.top(t), 3)
     o["sit_on"] = t["id"]
 
+
 def _look_ref(o, v, objs, refs, w):
+    """look_at：「actors[1]」、角色名稱、或 props[i]／set[i]／道具名稱 → 那個物件的 id。"""
     chars = [c for c in objs if c["kind"] == "char"]
     m = re.fullmatch(r"actors\[(\d+)\]", v) if isinstance(v, str) else None
     tg = (chars[int(m.group(1))] if m and int(m.group(1)) < len(chars) else None) if m else \
@@ -340,6 +386,7 @@ def _look_ref(o, v, objs, refs, w):
     if tg is o:
         raise SceneError("%s 不能看自己" % w)
     return tg["id"]
+
 
 def _step_ref(k, refs, wk):
     if "on" not in k:
@@ -351,7 +398,9 @@ def _step_ref(k, refs, wk):
     except placement.PlaceError as e:
         raise SceneError(str(e)) from None
 
+
 def _step_pose(o, k, ref, refs, wk, h, p, face):
+    """C1：走位點的姿勢 → ({pose, hip?, rest?}, 這一點的高度)。坐、躺、站上去的算法跟 _pose 一樣。"""
     if k["pose"] not in pose.POSES:
         raise SceneError("%s.pose 只能是 %s" % (wk, "／".join(pose.POSES)))
     out = {"pose": k["pose"]}
@@ -370,9 +419,12 @@ def _step_pose(o, k, ref, refs, wk, h, p, face):
             out["rest"] = rest
     return out, 0.0
 
-REACH = (0.15, 0.3, 0.45)
+
+REACH = (0.15, 0.3, 0.45)   # 前臂伸到身體前方的範圍（公尺）：任一點落在哪張桌子的桌面範圍內，就是擱在那張桌上
+
 
 def _table_rest(o, refs):
+    """坐著的人面前那張桌子的桌面高度（人偶自己的座標）；沒有桌子回 None。近的點先算。"""
     b = o["base"]
     yaw = math.radians(b["r"][1])
     tables, seen = [], set()
@@ -391,7 +443,9 @@ def _table_rest(o, refs):
                 return round(tb["p"][1] + t["size"][1] - b["p"][1], 3)
     return None
 
+
 def _placed(o, p, refs, w):
+    """A7 擺放（STUDIO_PREVIS_PLACE）：on／against 定位，repeat／circle 展開。回這個描述項產生的物件（一個或多個）。"""
     try:
         out = placement.apply(o, p, refs, w)
     except placement.PlaceError as e:
@@ -400,6 +454,7 @@ def _placed(o, p, refs, w):
     if out[0]["name"]:
         refs.setdefault(out[0]["name"], out[0])
     return out
+
 
 def _obj(oid, kind, name, who, color, size, x, z, face, where):
     face = _num(face, where + ".face", -360, 360)

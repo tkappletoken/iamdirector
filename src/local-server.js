@@ -39,9 +39,12 @@ function devFfmpegDir({ appRoot, arch, platform, exists }) {
 // Provider modules (plan api_fe38d0 P3, default off): STUDIO_PROVIDER_MODULES lets the external Agent build provider
 // modules by chat (its trial call spends one cheapest job on the user's own key, capped); STUDIO_PROVIDER_LOCAL is
 // "allow local generation tools" (ComfyUI-style modules, loopback only).
+// YouTube publishing and pitch packages (default off): STUDIO_LOCAL_YOUTUBE uploads to the user's channel with their
+// own Google OAuth client (kept in the keystore as source "youtube"); STUDIO_LOCAL_PITCH zips local exports.
 const SERVER_FLAGS = Object.freeze(['STUDIO_TTS_FIRST', 'STUDIO_VOICE_LINE', 'STUDIO_LIPSYNC_SHOT',
   'STUDIO_LOCAL_BLOCKING_SYNC', 'STUDIO_WORK_FRAMES', 'STUDIO_MUTE_MODEL_AUDIO', 'STUDIO_UI_V2_CHAT',
-  'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE', 'STUDIO_PROVIDER_MODULES', 'STUDIO_PROVIDER_LOCAL']);
+  'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE', 'STUDIO_PROVIDER_MODULES', 'STUDIO_PROVIDER_LOCAL',
+  'STUDIO_LOCAL_YOUTUBE', 'STUDIO_LOCAL_PITCH']);
 const DEFAULT_ON = Object.freeze(['SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE']);
 
 // settings.json value -> { NAME: boolean } for exactly the whitelisted names

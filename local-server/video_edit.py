@@ -1,3 +1,36 @@
+"""改片：拿已經生成的一段影片換物件、改動作、換裝、換景、改鏡位，不整段重生（plan manus-12-02_da9c23）。
+
+正式站（studio_admin）與桌面本機（local/studio_local）共用這一份，只用標準庫（同 cast_refs.py、upstream.py）。
+這裡只做純函式：拆白話、組送件內容、算硬上限。打上游、報價、扣點都在呼叫端，走既有的 /videos/generations。
+
+    plan(text)                         白話 → 多段 [{kind, instruction}]，每段一類（Manus 自己承認對話微調會整段重生，
+                                       我們只改被點到的那一段，其他段原樣留在時間軸）
+    build(req, catalog=None)           一段 → 送件內容（model、prompt、input_references、reference_mode、seconds、resolution）
+    cap_for(points, max_points, ...)   硬上限：報價 × CAP_FACTOR（預設 1.5），Agent 給了更低的就用更低的
+    check_cap(points, cap)             報價超過上限 → EditError(402)，呼叫端不送出
+
+四類配方（Seedance 2.x 官方提示詞指南：edit 寫「把 X 換成 Y」、沒提到的不變；reference 是借原片的人與景重拍，
+不能寫「替換、延長」，否則會被判成另一種任務）：
+
+    angle    改鏡位、環繞、俯視   reference   4–30 秒；可先附定裝圖（look_images）再重拍，比直接 edit 穩
+    effect   加特效、換物件       edit        秒數跟原片
+    outfit   換裝                 edit        秒數跟原片
+    scene    換場景、換背景       edit        秒數跟原片
+
+供應商表（PROVIDERS）做成可以再加的形狀：這次只開 appletoken 的 siraya/Seedance-2.5（平台扣點）；
+Runway Aleph 2、Kling O1 先占位、enabled=False，之後走自帶金鑰。
+
+開關（預設都 off；每次現讀）：
+    STUDIO_VIDEO_EDIT       桌面本機
+    STUDIO_VIDEO_EDIT_WEB   網頁
+    STUDIO_SEGMENT_FIX      壞段替換（LibTV P6，網頁與桌面同一個開關）：kind=segment
+off 時端點不存在（404）、畫面不放任何欄位——跟以前一字不差。兩條端點在「改片或壞段替換任一個開著」時存在，
+各自的類別各看各的開關（routes_on／kinds_on）。
+
+壞段替換（segment，P6）：時間軸上標出壞掉的那幾秒 → 壞段前一格（畫面修好之後）當首幀、壞段後一格當尾幀 →
+只補生那幾秒（模型最短秒數以上，套用時裁成剛好）→ 拍好自動換回時間軸，原段留成版本可以切回去。
+補生前先報價、受同一個每段硬上限管。修畫格走既有的生圖（/api/image-generate），不在這裡。
+"""
 import decimal
 import os
 import re
@@ -9,6 +42,9 @@ MODE_OF = {"angle": "reference", "effect": "edit", "outfit": "edit", "scene": "e
 SEGMENT = "segment"
 FRAME_OK = re.compile(r"^(asset://[A-Za-z0-9_.:-]{1,200}|data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+)$")
 MAX_FRAME_CHARS = 2 * 1024 * 1024
+# siraya（Seedance）有首幀時比例跟著首幀圖，帶 aspect_ratio 回 400「For first-frame or first-last-frame generation,
+# the output ratio follows the first-frame image」（AppleToken v2-upstream-error-mapping 的正式站實例，siraya）。
+# 其他家照舊帶：minimax-h3（sailflow）的目錄 combos 就是解析度×比例，首幀照收比例（長片接力靠它）
 RATIO_FOLLOWS_FRAME = re.compile(r"(?i)^siraya/|seedance")
 MODEL_OK = re.compile(r"^[A-Za-z0-9_.:/-]{1,120}$")
 MAX_PROMPT = 2000
@@ -20,15 +56,17 @@ MAX_INSTRUCTION = 300
 MAX_SEGMENTS = 8
 MAX_LOOK_IMAGES = 4
 MAX_LOCKED = 5
-REF_MIN, REF_MAX = 4, 30
+REF_MIN, REF_MAX = 4, 30          # reference／extend：4–30 秒（/v2/models constraints.modes）
 ASSET = re.compile(r"^asset://[A-Za-z0-9_.:-]{1,200}$")
 
 PROVIDERS = {
     "appletoken": {"enabled": True, "payer": "points", "default_model": "siraya/Seedance-2.5",
                    "models": ("siraya/Seedance-2.5",)},
+    # 之後走自帶金鑰（桌面）；這次不接，enabled=False 的來源一律回「還不能用」
     "runway": {"enabled": False, "payer": "own_key", "default_model": "aleph-2", "models": ("aleph-2",)},
     "kling": {"enabled": False, "payer": "own_key", "default_model": "kling-o1-edit", "models": ("kling-o1-edit",)},
 }
+
 
 class EditError(ValueError):
     def __init__(self, code, msg):
@@ -36,27 +74,41 @@ class EditError(ValueError):
         self.code = code
         self.msg = msg
 
+
 def _on(name):
     return os.environ.get(name, "off").strip().lower() == "on"
 
+
 def local_on():
+    """STUDIO_VIDEO_EDIT=on|off（桌面本機，預設 off）。"""
     return _on("STUDIO_VIDEO_EDIT")
 
+
 def web_on():
+    """STUDIO_VIDEO_EDIT_WEB=on|off（網頁，預設 off）。"""
     return _on("STUDIO_VIDEO_EDIT_WEB")
 
+
 def segfix_on():
+    """STUDIO_SEGMENT_FIX=on|off（壞段替換，網頁與桌面同一個，預設 off）。"""
     return _on("STUDIO_SEGMENT_FIX")
 
+
 def kinds_on(web):
+    """這一邊現在開著的類別。"""
     out = set(KINDS) if (web_on() if web else local_on()) else set()
     if segfix_on():
         out.add(SEGMENT)
     return out
 
+
 def routes_on(web):
+    """兩條端點存不存在：改片或壞段替換任一個開著。"""
     return bool(kinds_on(web))
 
+
+# ── 拆白話 ─────────────────────────────────────────────────────────────
+# 順序有意義：先認鏡位（「從左邊拍」不是換景），再認換裝，再認換景，剩下的「換成／加上」都算特效／換物件
 _RULES = (
     ("angle", re.compile(r"環繞|繞.{0,8}(一圈|半圈|圈)|360|俯視|仰視|俯拍|仰拍|鏡位|角度|機位|從(左|右|上|下|後|側)面?(拍|看)|側拍|特寫|拉遠|推近")),
     ("outfit", re.compile(r"穿上|換上|換裝|衣服|上衣|外套|西裝|裙|褲|制服|服裝")),
@@ -65,6 +117,7 @@ _RULES = (
 )
 _SPLIT = re.compile(r"[。；;！!\n]|，?(?:然後|接著|再來|之後|最後)，?")
 
+
 def classify(text):
     t = str(text or "")
     for kind, rx in _RULES:
@@ -72,7 +125,9 @@ def classify(text):
             return kind
     return None
 
+
 def plan(text):
+    """白話 → [{kind, instruction}]。認不出類別的句子放進 unknown（不猜、不送）。"""
     t = str(text or "").strip()
     if not t:
         raise EditError(400, "請寫下要怎麼改")
@@ -92,12 +147,18 @@ def plan(text):
         raise EditError(400, "一次最多改 %d 處" % MAX_SEGMENTS)
     return {"segments": segs, "unknown": unknown}
 
+
+# ── 提示詞 ─────────────────────────────────────────────────────────────
+# edit：<Video_1> 直接寫，不能寫成「參考 <Video_1>」（會被判成 reference）
+# reference：借人與景重拍，不能出現「替換、延長」
 _EDIT_BANNED = re.compile(r"參考|reference", re.I)
 _REF_BANNED = re.compile(r"替換|換成|延長|extend|replace", re.I)
+
 
 def _locked_line(locked):
     items = [str(x).strip()[:80] for x in (locked or []) if str(x).strip()][:MAX_LOCKED]
     return ("保持不變：" + "、".join(items) + "。") if items else ""
+
 
 def prompt_for(kind, instruction, locked=None):
     ins = str(instruction or "").strip()
@@ -116,7 +177,9 @@ def prompt_for(kind, instruction, locked=None):
         p = "以 <Video_1> 的人物、服裝、場景和動作重拍：%s。人物外觀和動作不變。%s" % (ins.rstrip("。"), lock)
     return p.strip()
 
+
 def check_mode(prompt, mode):
+    """配方守衛：提示詞和模式要一致（判錯上游會失敗或扣錯錢）。不一致回原因代碼，一致回 None。"""
     p = str(prompt or "")
     if mode == "edit" and ("<Video_1>" not in p or re.search(r"參考\s*<Video_1>|reference\s*<Video_1>", p, re.I)):
         return "edit_prompt_shape"
@@ -124,9 +187,20 @@ def check_mode(prompt, mode):
         return "reference_prompt_shape"
     return None
 
-SECONDS_TOLERANCE = 0.5
+
+# ── 秒數 ───────────────────────────────────────────────────────────────
+# 原片秒數一律由伺服器量（2026-12-05）：客戶端帶的 source_seconds 只拿來比對，不拿來報價。
+# 少報秒數＝拿到很低的報價、上游照實際長度收、差額平台吞——所以量不到就不報價。
+SECONDS_TOLERANCE = 0.5          # 客戶端帶的值跟量到的差超過這個就記一筆 shadow
+
 
 def mp4_seconds(raw):
+    """mp4／mov（ISO BMFF）的原片秒數；讀不懂或可疑回 None（＝量不到、不報價）。只用標準庫。
+
+    不只信容器層的 mvhd（安全審查 12-05：mvhd 可以寫短、軌道放長，上游照實際長度收）：取這幾個裡最大的——
+    mvhd、每條軌道的 tkhd、mdhd、stts 逐格加總（解碼器實際照它播）、編輯清單 edts/elst 的段落加總
+    （空白停留、重複播放會讓時間軸比媒體長）。分段式（mvex／moof）、兩個以上 moov、
+    沒有軌道，一律當量不到。"""
     if not isinstance(raw, (bytes, bytearray)):
         return None
     UNKNOWN = (0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
@@ -151,6 +225,7 @@ def mp4_seconds(raw):
         return [(c, d) for t, c, d in boxes(start, end) if t == want]
 
     def full(c, v0, v1):
+        """(版本 0 的格式, 版本 1 的格式) → 解出來的欄位。"""
         fmt = v1 if raw[c] == 1 else v0
         return struct.unpack(fmt, raw[c:c + struct.calcsize(fmt)])
 
@@ -217,7 +292,9 @@ def mp4_seconds(raw):
     except (struct.error, IndexError, ValueError):
         return None
 
+
 def seconds_shadow(client_value, measured, source):
+    """客戶端帶的秒數跟伺服器量到的不一致 → 說明（dict），一致或沒帶 → None。照樣以伺服器為準。"""
     try:
         c = float(client_value)
     except (TypeError, ValueError):
@@ -229,7 +306,10 @@ def seconds_shadow(client_value, measured, source):
                      % (c, measured, source))
     return {"client": c, "server": measured, "from": source}
 
+
 def seconds_for(mode, source_seconds, want=None):
+    """edit：跟原片一樣長（上游 seconds:inherit，但仍要送正數，報價與預扣靠它）。
+    reference：4–30 的整數；沒指定就跟原片一樣長。"""
     try:
         src = float(source_seconds)
     except (TypeError, ValueError):
@@ -239,14 +319,17 @@ def seconds_for(mode, source_seconds, want=None):
     if mode == "edit":
         if src < REF_MIN or src > REF_MAX:
             raise EditError(400, "要改的影片長度需在 %d 到 %d 秒之間" % (REF_MIN, REF_MAX))
-        return int(-(-src // 1))
+        return int(-(-src // 1))                                 # 無條件進位
     try:
         s = float(want) if want is not None else src
     except (TypeError, ValueError):
         s = src
     return int(min(REF_MAX, max(REF_MIN, -(-s // 1))))
 
+
+# ── 組送件內容 ─────────────────────────────────────────────────────────
 def _model_modes(model, catalog):
+    """目錄（/v2/models 的 constraints.modes）寫了就照目錄；沒有就回 None（不擋，交給上游）。"""
     for it in catalog or ():
         if not isinstance(it, dict):
             continue
@@ -256,7 +339,11 @@ def _model_modes(model, catalog):
             return m if isinstance(m, dict) else None
     return None
 
+
 def align_seconds(secs, rule):
+    """補生秒數往上對齊到模型收的秒數（studio_tools.seconds_rule 的形狀）→ (秒數, 上限或 None)。
+    往上：生出來的片要 ≥ 壞段才裁得成剛好。超過上限回 (None, 上限)。規則是 table-default（目錄與表都查不到）
+    時不假設範圍，原樣回（交給上游說）——同 ui2 的 __ALIGN_SECONDS__。"""
     if not isinstance(rule, dict) or rule.get("source") == "table-default":
         return secs, None
     allow = sorted(float(x) for x in rule.get("allowed") or ())
@@ -271,7 +358,14 @@ def align_seconds(secs, rule):
         return None, mx
     return out, mx
 
+
 def build_segment(req, rule=None, frames_fn=None):
+    """壞段替換（P6）→ (送件內容, 說明)。模型照原鏡（任何收首幀的影片模型），首幀必填、尾幀選填。
+    frames_fn＝cli/appletoken/core/model_caps.frames_payload（各家吃首尾幀的哪個欄位，只有那一份；templates、MCP、
+    桌面 Agent 都用它）。12-06 u24a：一律送 frame_images 物件 → sailflow/minimax-h3（吃頂層 image_url）報價 400。
+    沒給就不送（不退回物件形狀猜）。
+    rule＝這個模型首幀模式收幾秒（呼叫端用目錄算好：studio_tools.seconds_rule(model, 目錄那一列, frames)）；
+    秒數由這裡往上對齊、超過上限就擋——前端對不齊（12-06 正式站：minimax-h3 補生 1 秒被上游擋）也不會送出去。"""
     model = str(req.get("model") or "")
     if not MODEL_OK.match(model):
         raise EditError(400, "原鏡少了模型，沒辦法補生")
@@ -309,6 +403,8 @@ def build_segment(req, rule=None, frames_fn=None):
     try:
         fields, _notes = frames_fn(model, got.get("first_frame"), got.get("last_frame"))
     except ValueError:
+        # model_caps.CapsError：這一家尾幀的寫法還沒實測過（sailflow／gputw 的 minimax-h3）。不猜尾幀的欄位，
+        # 只接前一格：補生出來照樣裁成剛好，只是結尾不保證接得上後一格（info 帶 last_frame_dropped，畫面講出來）
         fields, _notes = frames_fn(model, got.get("first_frame"), None)
         dropped = True
     payload = dict({"model": model, "prompt": prompt, "seconds": secs}, **fields)
@@ -325,7 +421,10 @@ def build_segment(req, rule=None, frames_fn=None):
         info["last_frame_dropped"] = True
     return payload, info
 
+
 def build(req, catalog=None, kinds=None, measured=None, segment_rule=None, frames_fn=None):
+    """一段改片 → (送件內容, 說明)。送件內容只含上游認得的欄位。kinds＝這一邊開著的類別（None＝不擋，純函式測試用）。
+    measured＝伺服器量到的原片 (秒數, 從哪裡量的)；None＝量不到 → 擋下。請求裡的 source_seconds 只拿來比對（shadow）。"""
     if not isinstance(req, dict):
         raise EditError(400, "格式不對")
     if str(req.get("kind") or "").strip() == SEGMENT:
@@ -378,6 +477,8 @@ def build(req, catalog=None, kinds=None, measured=None, segment_rule=None, frame
     refs = [{"type": "video", "url": src}] + [{"type": "image", "url": u} for u in looks]
     payload = {"model": model, "prompt": prompt, "input_references": refs, "reference_mode": mode,
                "seconds": secs, "resolution": res}
+    # edit：比例與時長跟著原片，帶 aspect_ratio 上游回 400「ratio … not valid … video editing」（12-06 正式站）。
+    # seconds 照送：AppleToken 報價與預扣要正整數，送上游時它自己改成 -1。客戶端帶什麼都一樣，這裡不收
     if mode == "reference" and req.get("aspect_ratio"):
         payload["aspect_ratio"] = str(req["aspect_ratio"])[:10]
     if req.get("seed") is not None:
@@ -391,12 +492,16 @@ def build(req, catalog=None, kinds=None, measured=None, segment_rule=None, frame
         info["shadow"] = shadow
     return payload, info
 
+
 def segment_model(req):
+    """壞段替換這一件的模型與幀數（呼叫端拿去查目錄算秒數規則）；不是壞段替換回 None。"""
     if not isinstance(req, dict) or str(req.get("kind") or "").strip() != SEGMENT:
         return None
     return str(req.get("model") or ""), (2 if req.get("last_frame") else 1)
 
+
 def catalog_row(listing, model):
+    """/v2/models 回應裡這個模型的那一列 constraints（ref／id 都認）；沒有回 None。"""
     data = listing.get("data") if isinstance(listing, dict) else None
     rows = [it for it in (data if isinstance(data, list) else ()) if isinstance(it, dict)]
     hit = [it for it in rows if model and model in (it.get("ref"), it.get("id"))]
@@ -405,12 +510,16 @@ def catalog_row(listing, model):
     c = hit[0].get("constraints")
     return c if isinstance(c, dict) else {}
 
+
 def needs_source(req):
+    """這一件要不要量原片（壞段補生不帶參考影片，不用）。回 asset id 或 None。"""
     if not isinstance(req, dict) or str(req.get("kind") or "").strip() == SEGMENT:
         return None
     src = str(req.get("source") or "").strip()
     return src[len("asset://"):] if ASSET.match(src) else None
 
+
+# ── 硬上限 ─────────────────────────────────────────────────────────────
 def _dec(v):
     if v is None or v == "":
         return None
@@ -422,11 +531,18 @@ def _dec(v):
         raise EditError(400, "上限要大於 0")
     return d
 
+
 def cap_for(points, max_points=None, quoted_points=None):
+    """這一段最多花多少點：取下面幾個裡最小的，**請求帶來的值只能往下壓、不能拉高**（安全審查 12-05）。
+
+        這一次報價 × CAP_FACTOR      伺服器剛拿到的，一定算
+        先前報價 × CAP_FACTOR        quoted_points（兩步走時帶回來）：價格在兩次之間漲超過 1.5 倍就擋
+        max_points                  Agent／人自己設的更低上限
+    """
     base = _dec(points)
     if base is None:
         raise EditError(502, "拿不到報價，沒有送出")
-    q = lambda v: (v * CAP_FACTOR).quantize(decimal.Decimal("0.01"), rounding=decimal.ROUND_DOWN)
+    q = lambda v: (v * CAP_FACTOR).quantize(decimal.Decimal("0.01"), rounding=decimal.ROUND_DOWN)  # noqa: E731
     caps = [q(base)]
     if _dec(quoted_points) is not None:
         caps.append(q(_dec(quoted_points)))
@@ -434,7 +550,9 @@ def cap_for(points, max_points=None, quoted_points=None):
         caps.append(_dec(max_points))
     return min(caps)
 
+
 def check_cap(points, cap):
+    """這次報價超過上限就擋下（呼叫端不送出）。"""
     p = _dec(points)
     if p is None:
         raise EditError(502, "拿不到報價，沒有送出")
@@ -442,14 +560,20 @@ def check_cap(points, cap):
         raise EditError(402, "這段要 %s 點，超過上限 %s 點，沒有送出" % (p.normalize(), cap.normalize()))
     return p
 
+
 def clamp(points, cap):
+    """結算不超過上限。"""
     if cap is None or points is None:
         return points
     return min(decimal.Decimal(str(points)), decimal.Decimal(str(cap)))
 
+
+# ── 上限的紀錄（網頁版，040_video_edit_caps）：結算時照 quote_ref 查 ───────────────
 ROUTES = ("/api/video-edit/plan", "/api/video-edit")
 
+
 def cap_save(conn, user_id, quote_ref, cap, kind, info=None):
+    """記上限；info 帶著量到的原片秒數與 shadow（客戶端帶的值不一致時），之後查得到。"""
     info = info or {}
     sh = info.get("shadow") or {}
     client = sh.get("client") if isinstance(sh.get("client"), (int, float)) else None
@@ -459,11 +583,14 @@ def cap_save(conn, user_id, quote_ref, cap, kind, info=None):
                     (str(quote_ref), str(user_id), cap, kind, info.get("source_seconds"), info.get("seconds_from"),
                      client, bool(sh) if info.get("seconds_from") else None))
 
+
 def cap_clamped(conn, user_id, quote_ref, actual_points, job_id):
+    """結算被上限壓住：記下實際點數（差額＝actual − cap，是平台吸收的），查得到。"""
     with conn.cursor() as cur:
         cur.execute("UPDATE video_edit_caps SET clamped_actual_points = %s, clamped_job_id = %s, clamped_at = now()"
                     " WHERE quote_ref = %s AND user_id = %s::uuid",
                     (actual_points, str(job_id or "")[:200] or None, str(quote_ref), str(user_id)))
+
 
 def cap_get(conn, user_id, quote_ref):
     with conn.cursor() as cur:
