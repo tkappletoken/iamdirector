@@ -17,6 +17,7 @@ const deepLink = require('./deep-link');
 const localPage = require('./local-page');
 const keystoreMod = require('./keystore');
 const localServer = require('./local-server');
+const serverLog = require('./server-log');
 const modeMod = require('./mode');
 const cloudSync = require('./cloud-sync');
 const openh264 = require('./openh264');
@@ -747,6 +748,28 @@ async function showMoveNotice() {
   if (r.response === 1) settings.set({ startAction: 'cloud-list' });
 }
 
+// Shown while the local server is still starting after localServer.READY_SLOW_MS (first launch on a
+// fresh Windows). No preload, no script; closed once the main window exists or startup failed.
+let splash = null;
+function showSplash() {
+  if (splash || win) return;
+  splash = new BrowserWindow({
+    width: 420, height: 260, resizable: false, minimizable: false, maximizable: false, fullscreenable: false,
+    show: false, backgroundColor: '#0b0b0f', title: '我是導演', autoHideMenuBar: true,
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
+      javascript: false, spellcheck: false, navigateOnDragDrop: false },
+  });
+  splash.setMenu(null);
+  splash.once('ready-to-show', () => { if (splash) splash.show(); });
+  splash.on('closed', () => { splash = null; });
+  splash.loadURL(localPage.load('starting.html', {}));
+}
+function closeSplash() {
+  if (splash && !splash.isDestroyed()) splash.close();
+  splash = null;
+}
+
+let pendingSrv = null;
 async function startLocal() {
   const keystore = keystoreMod.create({ safeStorage, fs, userData: app.getPath('userData'), platform: process.platform });
   const runtime = localServer.resolveRuntime({
@@ -761,6 +784,8 @@ async function startLocal() {
     spawn, runtime, keystore, openh264Dir: oh, flags,
     dataDir: path.join(app.getPath('userData'), 'local'),
     gatewayBase: localServer.gatewayOverride(process.env.IAMDIRECTOR_GATEWAY_BASE, app.isPackaged),
+    log: serverLog.create({ fs, dir: app.getPath('logs') }),
+    onSlow: () => { trace('local-server-slow', {}); showSplash(); },
     onExit: (code) => {
       trace('local-server-exit', { code });
       if (localSrv === srv && !quitting && win) {
@@ -769,7 +794,9 @@ async function startLocal() {
       }
     },
   });
+  pendingSrv = srv;
   const port = await srv.ready;
+  pendingSrv = null;
   localSrv = srv;
   activeFlags = flags;
   START_URL = 'http://127.0.0.1:' + port + '/';
@@ -802,7 +829,7 @@ ipcMain.handle('desktop:relaunch', async (e) => {
 });
 
 let quitting = false;
-app.on('will-quit', () => { quitting = true; if (localSrv) localSrv.stop(); });
+app.on('will-quit', () => { quitting = true; if (localSrv) localSrv.stop(); if (pendingSrv) pendingSrv.stop(); });
 
 function openKeyScreen() {
   if (MODE === 'local' && win) win.webContents.send('desktop:open-key');
@@ -824,6 +851,7 @@ app.whenReady().then(async () => {
       await startLocal();
     } catch (err) {
       trace('local-server-failed', { message: String(err && err.message) });
+      if (pendingSrv) { pendingSrv.stop(); pendingSrv = null; }
       const r = await dialog.showMessageBox({ type: 'error', buttons: ['改用雲端版（登入）', '結束'], defaultId: 0, cancelId: 1,
         title: '本機服務沒有啟動', message: '本機服務沒有啟動，暫時不能用本機模式。', detail: String(err && err.message) });
       if (r.response !== 0) { app.exit(1); return; }
@@ -833,6 +861,7 @@ app.whenReady().then(async () => {
   setupSession();
   buildMenu();
   createWindow();
+  closeSplash();
   started = true;
   startNotice = showMoveNotice().catch(() => {});
   updater.start(settings.get);

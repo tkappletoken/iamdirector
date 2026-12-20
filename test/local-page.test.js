@@ -42,3 +42,11 @@ for (const name of ['offline.html', 'login-wait.html']) {
     assert.ok(decode(url).includes('id="params"'));
   });
 }
+
+test('starting.html（0.2.38 啟動中畫面）：沒有任何頁面程式、CSP 不開 script', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'starting.html'), 'utf8');
+  assert.ok(html.includes(lp.MARK));
+  assert.equal([...html.matchAll(/<script>/g)].length, 0);
+  assert.ok(!/script-src/.test(html));
+  assert.ok(html.includes("default-src 'none'"));
+});
