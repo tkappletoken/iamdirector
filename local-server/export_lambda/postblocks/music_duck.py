@@ -1,4 +1,9 @@
+"""配樂自動壓低（PB4 新積木）：A1（人聲、原聲）出現的時候，A2（配樂）自動壓低，人聲停了再回來。
+
+用 sidechaincompress（libavfilter 內建，LGPL ffmpeg 也有）：A1 混成一條當觸發訊號，壓 A2 混成的那一條。
+A1 或 A2 其中一條是空的就什麼都不做（跟沒開一樣）。"""
 from .base import Block
+
 
 class MusicDuck(Block):
     id = "music_duck"

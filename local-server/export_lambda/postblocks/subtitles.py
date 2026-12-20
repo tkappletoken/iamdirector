@@ -1,5 +1,9 @@
+"""字幕：burn＝燒進畫面（字幕層的 ASS）、srt＝軟字幕軌、both、none。字句來自時間軸（sources.cues）。
+
+M1：字幕樣式開成參數（字級、下邊距，都是畫面高度的比例）；預設值＝原本寫死的值，輸出逐字相同。"""
 from .base import Block
 from .subs import SUB_STYLE
+
 
 class Subtitles(Block):
     id = "subtitles"

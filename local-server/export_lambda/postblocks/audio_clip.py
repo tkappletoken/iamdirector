@@ -1,4 +1,8 @@
+"""每一段聲音：atrim／aresample／aformat／volume／adelay，loop 在輸入端循環。
+
+M1：濾鏡由這塊積木自己產生（原本寫在 compile.py）；淡入淡出交給 audio_fade 的 audio_clip 掛勾。"""
 from .base import Block
+
 
 class AudioClip(Block):
     id = "audio_clip"

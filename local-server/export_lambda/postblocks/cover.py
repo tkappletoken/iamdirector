@@ -1,9 +1,18 @@
+"""封面縮圖輸出（M6，optional＝預設關）：成片做好之後，從成片取一格存成封面圖，附一份品管報告。
+
+不動成片的 argv（沒有編譯掛勾）：跟接縫品管一樣，render.run 在 blocks 模式、pipeline 打開這塊時才呼叫
+extract()；取圖或量測壞了只記一筆，成片照常 done。
+    at=null  自動：從成片 30% 的地方起，用 thumbnail 濾鏡在 2 秒內挑最有代表性的一格
+    at=秒數  指定那一格
+品管：signalstats 量平均亮度（YAVG）與亮暗範圍（YHIGH−YLOW）。太暗＝cover_dark，太平（整片同一個顏色，
+例如剛好抓到白閃或黑場）＝cover_flat；不合格給 redo＝{scope: step, target: cover}，換一格重取就好、不用重算成片。"""
 import re
 import subprocess
 
 from .base import Block
 
 _STAT = re.compile(r"lavfi\.signalstats\.(YAVG|YLOW|YHIGH)=([0-9.]+)")
+
 
 class Cover(Block):
     id = "cover"
@@ -17,6 +26,7 @@ class Cover(Block):
               "flat": {"type": "number", "min": 0, "max": 255, "default": 16}}
 
     def argv(self, p, src, demuxer, duration, dest, fps=24):
+        """→ ffmpeg 參數（不含 ffmpeg 本身）。src 是成片（我們自己產生的），照樣強制 demuxer、只准 file。"""
         import render
         if p.get("at") is None:
             at = round(max(0.0, duration * 0.3), 3)
@@ -30,6 +40,7 @@ class Cover(Block):
                 + ["-frames:v", "1", "-vf", vf] + enc + ["-f", "image2", "-update", "1", dest]), at
 
     def extract(self, p, src, demuxer, duration, dest, ffmpeg, fps=24, run=None, timeout=120):
+        """→ (封面路徑或 None, 報告)。run(argv) 可注入（測試用），回 (returncode, stderr)。"""
         argv, at = self.argv(p, src, demuxer, duration, dest, fps)
 
         def real(a):
@@ -49,7 +60,9 @@ class Cover(Block):
         return dest, report(not defects, score, defects, "亮度 %.0f、範圍 %.0f（%s）"
                             % (stats["YAVG"], stats["YHIGH"] - stats["YLOW"], where))
 
+
 def report(ok, score, defects, note):
+    """形狀同 filming.qc_report.report（Lambda 沒有 filming 套件，照抄形狀；同 seam_check）。"""
     return {"block": "cover", "subject": "cover", "ok": ok, "score": None if score is None else round(score, 3),
             "defects": list(defects), "redo": None if ok else {"scope": "step", "target": "cover"},
             "source": "cover", "note": note[:120]}

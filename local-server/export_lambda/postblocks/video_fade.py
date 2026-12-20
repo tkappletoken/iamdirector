@@ -1,4 +1,6 @@
+"""畫面淡入淡出（PB4 新積木）：本體開頭從黑淡入、結尾淡出到黑（AI 揭露片尾不受影響，它接在後面）。"""
 from .base import Block, PipelineError
+
 
 class VideoFade(Block):
     id = "video_fade"

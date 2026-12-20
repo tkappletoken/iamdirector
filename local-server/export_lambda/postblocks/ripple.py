@@ -1,4 +1,10 @@
-from .base import Block, PipelineError, number_list, post_fx_enabled, seam_times
+"""水波轉場（P7 轉場，optional＝預設關；開關 STUDIO_POST_FX）：在指定的接縫前後，畫面像水面一樣波動，
+接縫在波動最大的時候切過去，適合進入回憶。
+
+用 geq 畫兩張位移圖（正弦波，強度在接縫那一刻最大、兩邊漸弱）、displace 推動畫面，只處理接縫前後那一小段，
+疊回原位置（其他格子原樣通過）。geq／displace 都是 LGPL 濾鏡。總長不變。"""
+from .base import Block, PipelineError, number_list, post_fx_enabled, seam_times  # noqa: F401
+
 
 class Ripple(Block):
     id = "ripple"

@@ -1,3 +1,13 @@
+"""glTF 2.0 二進位檔（.glb）的寫入與檢查（plan 3d-forma-blender_03503c A2／A4）。只用標準庫。
+
+    build(parts)     [{"name", "color": "#rrggbb", "positions": [(x,y,z)…], "normals": [...], "indices": [...]}]
+                     → bytes。一個零件一個 node＋mesh（一個 primitive）；同色共用一個材質
+    inspect(data)    → {"nodes", "meshes", "materials", "triangles", "bounds": [[min], [max]]}；格式不對拋 GlbError
+                     （檢查 header、兩個 chunk、4 位元組對齊、每個 accessor 都落在 bufferView 裡、
+                      POSITION 的 min／max 跟實際資料一致、index 不超過頂點數）
+
+座標照 glTF：y 朝上、公尺——跟 3D 預演同一套，不用換軸。顏色照 glTF 規定轉成線性（baseColorFactor）。
+"""
 import json
 import math
 import struct
@@ -8,8 +18,10 @@ FLOAT, USHORT, UINT = 5126, 5123, 5125
 ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER = 34962, 34963
 GENERATOR = "iamdirector previs"
 
+
 class GlbError(ValueError):
     pass
+
 
 def srgb_to_linear(hexv):
     h = str(hexv or "#a7acb3").lstrip("#")
@@ -21,8 +33,10 @@ def srgb_to_linear(hexv):
         out.append(round(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4, 6))
     return out + [1.0]
 
+
 def _pad(b, fill):
     return b + fill * ((4 - len(b) % 4) % 4)
+
 
 def build(parts, name="prop"):
     if not parts:
@@ -74,7 +88,9 @@ def build(parts, name="prop"):
     return (struct.pack("<III", MAGIC, VERSION, total) + struct.pack("<II", len(js), JSON_T) + js +
             struct.pack("<II", len(bn), BIN_T) + bn)
 
+
 class Writer:
+    """通用寫入器（A4 整個場景匯出用）：累積 bufferView／accessor，最後跟 JSON 一起打包。"""
 
     def __init__(self):
         self.blob = bytearray()
@@ -110,9 +126,11 @@ class Writer:
         return (struct.pack("<III", MAGIC, VERSION, total) + struct.pack("<II", len(js), JSON_T) + js +
                 struct.pack("<II", len(bn), BIN_T) + bn)
 
+
 SIZE = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
 CSIZE = {FLOAT: 4, USHORT: 2, UINT: 4, 5121: 1}
 CFMT = {FLOAT: "f", USHORT: "H", UINT: "I", 5121: "B"}
+
 
 def inspect(data):
     if len(data) < 28:

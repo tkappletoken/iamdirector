@@ -1,13 +1,27 @@
+"""伺服器端的作品範本（P2，2026-11-19 核准的設計）。
+
+第一個是「迷因短片」：一鏡到底、鏡頭固定、9:16、11–15 秒；前段情境 → 第 N 秒反轉 → 後段暴走。
+提示詞骨架、negative、只用環境音都寫在這裡，使用者（或 Agent）只填三個欄位——Agent 改不掉 negative：
+送件的 payload 由伺服器從這裡組（/api/works/quote），不收 Agent 自己寫的。
+
+骨架照兩支已上架的實際作品寫（
+「主人不在家的時候」「寵物照的真相」）。後製計畫（字卡、白閃、自動對齊反轉點）跟作品一起存，
+匯出時（export_spec 的 captions／effects／twist）照它組。
+
+網頁版與桌面版本機模式共用這一份，只 import 標準庫。
+"""
 import re
 
 MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,79}$")
 STYLES = ("meme", "memebox")
-CAP_SIZES = ("l", "xl", "xxl")
+CAP_SIZES = ("l", "xl", "xxl")        # 跟 twist.SIZES 一致（tests/test_templates 守）
 RESOLUTIONS = ("720p", "1080p")
+# 專有名字的粗判（只拿來警告）：大寫開頭、不是英文常見的句首字。Max、Luna 會被抓到，The、At 不會
 _NAME = re.compile(r"\b[A-Z][a-z]{1,}\b")
 _COMMON = {"The", "A", "An", "At", "In", "On", "For", "Then", "When", "They", "He", "She", "It", "We", "His", "Her",
            "Their", "This", "That", "After", "Before", "Suddenly", "Both", "Two", "One", "First", "Finally", "And", "But",
            "Static", "Only", "Photorealistic", "Characters", "Everything", "With", "While", "As", "Its", "Our", "There"}
+
 
 class TemplateError(Exception):
     def __init__(self, code, msg):
@@ -15,14 +29,18 @@ class TemplateError(Exception):
         self.code = code
         self.msg = msg
 
+
 MEME = {
     "id": "meme",
     "name": "迷因短片",
     "aspect_ratio": "9:16",
     "seconds": (11, 15),
     "model": "gputw/minimax-h3",
+    # 固定鏡頭、一鏡到底、只要環境音；不要人、不要字（字卡是後製燒上去的）。這一份內建、不能刪，頻道可以用
+    # extra_negative 往後接（實測要的 humans／hands／extra animals／collar／leash／text／watermark 都在裡面）
     "negative_prompt": ("humans, hands, extra animals, collar, leash, text, watermark, subtitles, camera movement, "
                         "camera shake, zoom, cuts, scene change, music"),
+    # gputw/minimax-h3 照解析度計價：沒帶 resolution 上游回 400 validation_error（11-19 第一次實戰卡住）
     "resolution": "720p",
     "fields": {
         "setup": "前段情境（反轉之前，畫面上在做什麼）",
@@ -50,7 +68,10 @@ MEME = {
 FRAME_MAX = 2000
 FRAME_OK = re.compile(r"^(https?://|asset://)\S+$", re.I)
 
+
 def _model_caps():
+    """cli/appletoken/core/model_caps.py（M2：各家吃首尾幀的哪個欄位，只有一份）。用檔案路徑載入，
+    不經 appletoken.core 的 __init__；映像（COPY cli/appletoken/）與桌面版（MCP_PACKAGE_FILES）都在同一個相對位置。"""
     import importlib.util
     import os
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cli", "appletoken", "core", "model_caps.py")
@@ -59,6 +80,7 @@ def _model_caps():
     spec.loader.exec_module(mod)
     return mod
 TEMPLATES = {"meme": MEME}
+
 
 def _text(fields, k, limit, required=False):
     v = fields.get(k)
@@ -73,6 +95,7 @@ def _text(fields, k, limit, required=False):
         raise TemplateError(400, "%s 太長（最多 %d 字）" % (k, limit))
     return v
 
+
 def _num(fields, k, lo, hi, default=None):
     v = fields.get(k, default)
     if v is None:
@@ -80,6 +103,7 @@ def _num(fields, k, lo, hi, default=None):
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
         raise TemplateError(400, "%s 要是 %s–%s 之間的數字" % (k, lo, hi))
     return round(float(v), 2)
+
 
 def _flag(fields, k, default):
     v = fields.get(k, default)
@@ -89,13 +113,18 @@ def _flag(fields, k, default):
         raise TemplateError(400, "%s 要是 true 或 false" % k)
     return v
 
+
 def count_characters(chars):
+    """characters 寫了幾個角色：「小白: …; 橘子: …」這種每一段都是「名字: 描述」的才數得出來（1–9 個）；
+    數不出來回 None（那就不加 Only N animals 那一句，不亂猜）。"""
     parts = [p.strip() for p in re.split(r"[;；\n]", chars or "") if p.strip()]
     if not parts or len(parts) > 9 or not all(re.match(r"^[^:：]{1,40}[:：]\s*\S", p) for p in parts):
         return None
     return len(parts)
 
+
 def meme(fields):
+    """迷因短片：欄位 → {"shot": 送件的 payload（伺服器組，不收外面的）, "post": 後製計畫, "prompt": 分鏡文字}。"""
     if not isinstance(fields, dict):
         raise TemplateError(400, "fields 要是物件")
     unknown = sorted(k for k in fields if k not in MEME["fields"])
@@ -117,7 +146,7 @@ def meme(fields):
     cues = _text(fields, "visual_cues", 120)
     allow_cuts = _flag(fields, "allow_cuts", False)
     ca = fields.get("count_animals")
-    if isinstance(ca, int) and not isinstance(ca, bool):
+    if isinstance(ca, int) and not isinstance(ca, bool):        # 使用回饋 #1-8：直接給數字
         if not 1 <= ca <= 9:
             raise TemplateError(400, "count_animals 要是 true／false，或 1–9 的數字")
         n_animals = ca
@@ -127,7 +156,7 @@ def meme(fields):
     style = fields.get("style") or "meme"
     if style not in STYLES:
         raise TemplateError(400, "style 只能是 %s" % "／".join(STYLES))
-    cap_size = fields.get("cap_size")
+    cap_size = fields.get("cap_size")                      # 11-20 使用回饋：預設字太小；不帶＝跟以前一樣（l）
     if cap_size is not None and cap_size not in CAP_SIZES:
         raise TemplateError(400, "cap_size 只能是 %s" % "／".join(CAP_SIZES))
     model = fields.get("model") or MEME["model"]
@@ -135,6 +164,8 @@ def meme(fields):
         raise TemplateError(400, "model 不合法")
 
     tw = ("%g" % twist_at)
+    # 不帶新欄位時，提示詞與 negative 跟 2026-11-19 第一批真片那一版逐字一樣，只多「Only N animals」這一句
+    # （characters 數得出幾個角色才加；count_animals=false 關掉）。tests/test_templates.py 守著逐字相同
     opening = ("Static locked-off camera, %d-second video, full-body wide framing, no camera movement." % seconds
                if allow_cuts else
                "Static locked-off camera, one continuous %d-second shot, full-body wide framing, "
@@ -152,15 +183,15 @@ def meme(fields):
         "Photorealistic, funny viral video, no text.") if x)
 
     builtin = MEME["negative_prompt"]
-    if allow_cuts:
+    if allow_cuts:                                        # 允許切鏡頭：cuts、scene change 從內建的那一份拿掉
         builtin = builtin.replace(", cuts, scene change", "")
-    if n_animals:
+    if n_animals:                                         # 數得出幾個角色：多出來的動物一律不要
         builtin += ", third animal"
     negative = builtin + (", " + extra_neg if extra_neg else "")
     shot = {"model": model, "prompt": prompt, "seconds": seconds, "aspect_ratio": MEME["aspect_ratio"],
             "resolution": res, "negative_prompt": negative, "generate_audio": True}
     frames = {}
-    for k in ("first_frame", "last_frame"):
+    for k in ("first_frame", "last_frame"):               # M2（長片接力 fb2-long a）：沒給＝shot 一字不差
         v = fields.get(k)
         if v in (None, ""):
             continue
@@ -199,7 +230,11 @@ def meme(fields):
             "prompt": prompt, "seconds": seconds, "negative_prompt": negative, "builtin_negative": builtin,
             "warnings": warnings}
 
+
 def clone_plan(src, name=None, fields=None, shots=None):
+    """複製一部作品（使用回饋 #1 第 5 條）：src＝studio_store.work_get 的結果。
+    範本作品：fields 合併在原本的欄位上（值給 None＝拿掉那一欄），由範本程式重新組；一般作品：shots 不給就沿用原本的。
+    回 (名字, 分鏡, meta 或 None, warnings)。"""
     new_name = (name or "").strip() or ((src.get("name") or "作品")[:56] + " 副本")
     if src.get("template"):
         if shots is not None:
@@ -217,15 +252,22 @@ def clone_plan(src, name=None, fields=None, shots=None):
         raise TemplateError(400, "這部作品不是用範本建的，沒有 fields 可以改：要改請給 shots")
     return new_name, shots if shots is not None else src.get("shots") or [], None, []
 
+
 def build(template, fields):
     t = TEMPLATES.get(template)
     if not t:
         raise TemplateError(400, "沒有這個範本：%s（有 %s）" % (template, "、".join(TEMPLATES)))
     return meme(fields)
 
+
+# ── 迷因短片一鍵匯出（桌面本機與網頁版共用；11-29 功能分歧報告第 2 條）──
 JOB_ID_OK = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
+
 def work_export_request(tp, body):
+    """作品的後製計畫（字卡、白閃、反轉點）＋這一支成片 → 匯出的請求（給 /api/export 那條路）。
+    tp 是 build() 的結果；body 收 project_id、job_id、overrides（只收 captions／effects／twist）、captions:"none"、pipeline。
+    回 (None, 請求) 或 (400, {"error": …})。格式固定照範本（9:16 1080p 裁切填滿）。"""
     jid = body.get("job_id")
     if not isinstance(jid, str) or not JOB_ID_OK.match(jid):
         return 400, {"error": "job_id 不合法"}
@@ -233,10 +275,12 @@ def work_export_request(tp, body):
     ov = body.get("overrides") or {}
     if not isinstance(ov, dict) or any(k not in ("captions", "effects", "twist") for k in ov):
         return 400, {"error": "overrides 只收 captions／effects／twist"}
-    if ov.get("captions") == "none":
+    if ov.get("captions") == "none":                  # 11-20 使用回饋：放錯位置很常見，overrides 裡也認（＝頂層 captions:"none"）
         ov = {k: v for k, v in ov.items() if k != "captions"}
         body = dict(body, captions="none")
     post.update(ov)
+    # 無字版（11-20 使用者：「幽默感不是這樣來的」，笑點靠畫面）：captions:"none" 不燒字卡，白閃與反轉點照舊。
+    # 沒帶＝跟以前一樣照範本的字卡（預設不變）
     if "captions" in body:
         if body["captions"] != "none":
             return 400, {"error": "captions 只能是 \"none\"（不燒字卡）；要改字卡內容請用 overrides.captions"}
@@ -245,6 +289,7 @@ def work_export_request(tp, body):
            "video": [{"job": jid, "in": 0, "out": float(tp["seconds"])}], "audio": [{"lane": "A1", "job": jid, "at": 0, "in": 0,
            "dur": float(tp["seconds"])}], "cues": [], "subtitles": "none", "disclosure": {"on": False},
            "captions": post["captions"], "effects": post["effects"], "twist": post["twist"]}
+    # 後製積木（PB2）：可以多帶 pipeline（積木的開關／順序／簡單參數）
     if "pipeline" in body:
         req["pipeline"] = body["pipeline"]
     return None, req

@@ -1,14 +1,28 @@
+/* 3D 預演編輯器（計畫 897779 P5a／P5b／P5c，2026-11-03）
+ *
+ * 由 ui2.html 的 STUDIO-R4 在使用者第一次按「3D 預演」時 import('/previs/editor.js')——
+ * 工作台開機不載這支、也不載 three.js（約 700 KB），沒開編輯器的人載入速度不變。
+ *
+ * 這支只管畫與操作；場景形狀、內插、運鏡路徑、秒數、分色都在 core.js（Node 測得到）。
+ * 跟工作台的接點全部經過 open(ctx) 帶進來的 ctx（見 ui2.html STUDIO-R4 的 ctxFor()），
+ * 這裡不碰工作台的全域變數，也不自己打任何 /api：存檔、上傳、分色都由 ctx 代辦。
+ *
+ * 所有運算都在瀏覽器（主機很小）：渲染、錄影（WebCodecs H.264 → mp4-muxer 封裝）都是本機做，
+ * 伺服器只收到最後那支 mp4（走既有的 /api/assets，原檔照 n10 另存 S3）。錄影與上傳都不花生成費用。
+ */
 import * as THREE from './vendor/three.module.min.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
 import * as C from './core.js';
 
+// 工作台（ui2 STUDIO-R4）把預演的站位寫回分鏡時用同一份換算（blockingFlat／mergeBlocking／blockingCheck），不另外 import
 export const core = C;
 
 const RAD = Math.PI / 180;
 const $h = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
 const btn = (cls, txt, title, fn) => { const b = $h('button', cls, txt); b.type = 'button'; if (title) b.title = title; if (fn) b.onclick = fn; return b; };
 const shade = (hex, k) => { const c = new THREE.Color(hex); c.multiplyScalar(k); return c; };
+/* 基本形狀道具的單位形狀（外框 1×1×1、中心在原點；＝filming/prop_shapes 的 UNIT，三角形數逐一相同） */
 function sizedGeo(shape, size) {
   const m = C.shapeMesh(shape, size), g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(m.pos.flat(), 3));
@@ -20,7 +34,7 @@ function partGeo(shape) {
   if (shape === 'cyl') return new THREE.CylinderGeometry(0.5, 0.5, 1, 24);
   if (shape === 'cone') return new THREE.ConeGeometry(0.5, 1, 24);
   if (shape === 'sphere') return new THREE.SphereGeometry(0.5, 24, 12);
-  if (shape === 'wedge') {
+  if (shape === 'wedge') {                      // 剖面在 zy：(−½,−½)、(½,−½)、(½,½)，沿 x 擠出（後低前高）
     const sh = new THREE.Shape(); sh.moveTo(-0.5, -0.5); sh.lineTo(0.5, -0.5); sh.lineTo(0.5, 0.5); sh.lineTo(-0.5, -0.5);
     const geo = new THREE.ExtrudeGeometry(sh, { depth: 1, bevelEnabled: false });
     geo.translate(0, 0, -0.5); geo.rotateY(-Math.PI / 2);
@@ -29,6 +43,7 @@ function partGeo(shape) {
   return new THREE.BoxGeometry(1, 1, 1);
 }
 
+/* ═════════════════════════════ 樣式 ═════════════════════════════ */
 const CSS = `
 .pv{position:fixed;inset:0;z-index:400;display:grid;grid-template-rows:56px 1fr 196px;grid-template-columns:232px 1fr 288px;
   grid-template-areas:"top top top" "left view right" "tl tl tl";background:#0b0d10;color:#e4e7eb;
@@ -217,6 +232,9 @@ const CSS = `
 @media (max-width:1100px){.pv{grid-template-columns:200px 1fr 252px}}
 `;
 
+/* 工作台的全域規則（`input,select,textarea,button {width:100%…}`、`button:hover {background…}`、
+ * `label {margin…;text-transform:uppercase}`）會蓋到編輯器裡。每一條 `.pv-*` 選擇器前面補一個 `.pv `，
+ * 權重 (0,2,0) 就一定高過 `button:hover` (0,1,1)，不必在每一條寫 !important。 */
 function scoped(css) {
   return css.split('\n').map(line => {
     if (!line.startsWith('.pv-')) return line;
@@ -225,6 +243,7 @@ function scoped(css) {
   }).join('\n');
 }
 
+/* 18px 線條圖示（stroke＝currentColor） */
 const ICON = {
   sel: '<path d="M5 3l13 7-6 1.6L9.5 18z"/>',
   move: '<path d="M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3"/>',
@@ -243,6 +262,8 @@ const ICON = {
 };
 const svg = k => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' + ICON[k] + '</svg>';
 
+// 對準角色：景別只收後端機位模組收的那幾種
+// 運鏡疊加微調的 5 個欄位（範圍跟 core.js 的 ADJUST 一樣；core 會再夾一次）
 const CAM_ADJ = [
   ['d_scale', '距離', 0.5, 2, 0.05, v => '×' + v.toFixed(2)],
   ['y_off', '機位升降', -3, 3, 0.1, v => (v > 0 ? '+' : '') + v.toFixed(1) + ' m'],
@@ -257,7 +278,7 @@ const RIG_SIZES2 = { ms: '中景', ws: '遠景' };
 const RIG_NOTES = { ots_widened: '兩人身高差太多，焦距放廣讓兩個頭都入鏡（比要的景別寬；近景建議改單人鏡）',
                     ots_weak_fg: '前景的人拉不到畫面邊上（建議改近景或特寫，或讓兩人站開一點）' };
 
-let CUR = null;
+let CUR = null;      // 一次只開一個編輯器
 
 export async function open(ctx, sid) {
   if (CUR) { CUR.switchShot(sid); return CUR; }
@@ -278,6 +299,7 @@ class Editor {
     this.saveTimer = null; this.dirty = false;
   }
 
+  /* ───────────────────────── 掛上去 ───────────────────────── */
   async mount(sid) {
     if (!document.getElementById('pvCss')) { const s = document.createElement('style'); s.id = 'pvCss'; s.textContent = scoped(CSS); document.head.append(s); }
     const root = this.root = $h('div', 'pv');
@@ -329,14 +351,14 @@ class Editor {
     const want = C.alignDur(Number(sh.seconds) > 0 ? sh.seconds : 5, n => this.ctx.align(n));
     const raw = await this.ctx.load(this.sid);
     this.scene = raw ? C.normalize(raw, { dur: want.dur, aspect: this.ctx.aspect() }) : this.starter(sh, want.dur);
-    this.applyLights();
+    this.applyLights();   // 燈光（A9）：場景沒有 lights 時什麼都不動
     if (!raw) { this.dirty = true; this.queueSave(); }
     this.durNote = want.note;
-    this.snapList = undefined;
+    this.snapList = undefined;                 // 還原點清單換一鏡要重抓（沒有還原點功能時用不到）
     this.undo = []; this.redo = [];
     this.sel = null; this.selKey = null; this.t = 0; this.playing = false;
     this.rebuildMeshes();
-    if (this.ctx.clearOn === true) this.clear = C.clearance(this.scene, this.clearOpts());
+    if (this.ctx.clearOn === true) this.clear = C.clearance(this.scene, this.clearOpts());   // 碰撞與出畫（設定開關 #pvClear 打開才有）
     this.applyAspect();
     this.renderTop(); this.renderLeft(); this.renderRight(); this.renderTracks();
     this.applyTime();
@@ -344,8 +366,11 @@ class Editor {
     this.coach();
   }
 
+  /** 第一次打開某一鏡：照分鏡把角色擺好、地板與背牆放好、攝影機照運鏡欄位產生路徑。
+   *  入門者一打開就是一個能用的起點，而不是一片空白。 */
   starter(sh, dur) {
     const s = C.normalize({ dur, aspect: this.ctx.aspect() });
+    // 寫了 @ 的素材表，加上描述裡直接點名、但沒寫 @ 的角色（R3 檢查清單的「只附了一個人的表」那種）
     const used = this.ctx.usedCards(sh).slice();
     this.ctx.cast().forEach(c => { if (c && c.name && (c.kind || 'char') === 'char' && !used.includes(c) && String(sh.prompt || '').includes(c.name)) used.push(c); });
     const chars = used.filter(c => (c.kind || 'char') === 'char').slice(0, 6);
@@ -373,6 +398,7 @@ class Editor {
     return s;
   }
 
+  /* ───────────────────────── three.js ───────────────────────── */
   initThree() {
     const r = this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     r.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
@@ -399,6 +425,7 @@ class Editor {
     this.workCam.position.set(7.5, 5.2, 9.5);
     this.shotCam = new THREE.PerspectiveCamera(40, 16 / 9, 0.05, 400);
 
+    // 攝影機在工作視角裡的樣子：機身＋視錐＋注視點
     this.camRig = new THREE.Group();
     const body = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.16, 0.3), new THREE.MeshBasicMaterial({ color: 0xe8a33d }));
     body.position.z = 0.15; body.userData.pick = 'cam';
@@ -406,6 +433,7 @@ class Editor {
     lens.rotation.x = Math.PI / 2; lens.position.z = -0.03; lens.userData.pick = 'cam';
     this.camRig.add(body, lens);
     this.helpers.add(this.camRig);
+    // 視錐只畫到 2.5 m：拿真的攝影機（far 400 m）去畫，四條線會橫越整個場景
     this.vizCam = new THREE.PerspectiveCamera(40, 16 / 9, 0.12, 2.5);
     this.camHelper = new THREE.CameraHelper(this.vizCam);
     this.camHelper.setColors(new THREE.Color(0xe8a33d), new THREE.Color(0x8a5f22), new THREE.Color(0xe8a33d), new THREE.Color(0xe8a33d), new THREE.Color(0x8a5f22));
@@ -415,6 +443,7 @@ class Editor {
     this.helpers.add(this.lookDot);
     this.camPathLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineDashedMaterial({ color: 0xe8a33d, dashSize: 0.18, gapSize: 0.1, transparent: true, opacity: 0.8 }));
     this.helpers.add(this.camPathLine);
+    // 走位軌跡用青色（淺灰地板上白線看不見；琥珀色留給攝影機路徑）
     this.trail = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x1fb5c9, transparent: true, opacity: 0.95, depthTest: false }));
     this.trail.renderOrder = 5;
     this.ghosts = new THREE.Group(); this.helpers.add(this.ghosts);
@@ -440,12 +469,13 @@ class Editor {
       this.orbitCam.enabled = !e.value && this.view === 'cam';
       if (e.value) { this.pause(); this.beginEdit(); this.dragBefore = this.poseOfSel(); }
       else this.commit();
-      if (!e.value) this.liveBlocking();
+      if (!e.value) this.liveBlocking();     // 拖完就同步（ctx 有 blockingLive 才做事；沒有時直接 return）
     });
     tc.addEventListener('objectChange', () => { this.fromGizmo(); this.paintRead(); });
     tc.addEventListener('mouseUp', () => { this.$read.style.display = 'none'; });
     r.domElement.addEventListener('pointermove', e => { const b = r.domElement.getBoundingClientRect(); this.ptr = [e.clientX - b.left, e.clientY - b.top]; });
 
+    // 點選：按下到放開移動不到 4px 才算點（不然是在轉視角）
     dom.addEventListener('pointerdown', e => { this.down = [e.clientX, e.clientY]; });
     dom.addEventListener('pointerup', e => {
       if (!this.down || tc.dragging) return;
@@ -457,6 +487,7 @@ class Editor {
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(this.$view);
 
+    // 地板格線貼圖（1 公尺一格）
     const cv = document.createElement('canvas'); cv.width = cv.height = 256;
     const g2 = cv.getContext('2d');
     g2.fillStyle = '#b9bdc3'; g2.fillRect(0, 0, 256, 256);
@@ -477,6 +508,7 @@ class Editor {
     this.layoutFrame();
   }
 
+  /** 物件 → three 的 Group。角色三塊每面不同明度：正面最亮、背面最暗（旋轉鏡頭看得出正反）。 */
   buildMesh(o) {
     const grp = new THREE.Group();
     grp.userData.id = o.id;
@@ -484,6 +516,7 @@ class Editor {
     const faces = hex => [mat(hex, 0.74), mat(hex, 0.74), mat(hex, 0.92), mat(hex, 0.5), mat(hex, 1), mat(hex, 0.38)];
     const add = (geo, m, y) => { const ms = new THREE.Mesh(geo, m); ms.position.y = y; ms.castShadow = true; ms.receiveShadow = true; ms.userData.pick = o.id; grp.add(ms); return ms; };
     if (o.kind === 'char' && o.pose) {
+      // 有姿勢的人偶（A8）：11 塊關節方盒，跟 Blender／碰撞檢查同一份（core.js posedParts）
       C.posedParts(o.size[1], o.pose, o.hip, o.rest).forEach(p => {
         const ms = add(partGeo('box'), faces(o.color), 0);
         ms.scale.set(p.size[0], p.size[1], p.size[2]);
@@ -507,14 +540,16 @@ class Editor {
       geo.translate(0, 0, -o.size[0] / 2); geo.rotateY(-Math.PI / 2);
       add(geo, mat(o.color, 1), 0);
     } else if (o.kind === 'prop' && o.parts) {
+      // 基本形狀組成的道具（A2）：每個零件照 prop_shapes 的單位形狀（外框 1×1×1）縮放、轉、擺
       o.parts.forEach(p => {
-        const sized = C.SIZED_SHAPES.includes(p.shape);
+        const sized = C.SIZED_SHAPES.includes(p.shape);      // capsule／torus（A3）：照實際尺寸生成，不縮放
         const ms = add(sized ? sizedGeo(p.shape, p.size) : partGeo(p.shape), mat(p.color, 1), 0);
         if (!sized) ms.scale.set(p.size[0], p.size[1], p.size[2]);
         ms.rotation.set(p.rot[0] * RAD, p.rot[1] * RAD, p.rot[2] * RAD);
         ms.position.set(p.at[0], p.at[1], p.at[2]);
       });
     } else {
+      // 道具與方塊：綁了素材表的道具用分色（正反面分明度），其餘中性灰
       const m = o.kind === 'prop' && o.who ? faces(o.color) : mat(o.color, 1);
       add(new THREE.BoxGeometry(o.size[0], o.size[1], o.size[2]), m, o.size[1] / 2);
     }
@@ -542,6 +577,7 @@ class Editor {
     this.resize();
   }
 
+  /** 把 t 這一刻的姿態套到場景上 */
   applyTime() {
     const t = this.t;
     this.scene.objs.forEach(o => {
@@ -551,7 +587,7 @@ class Editor {
       g.position.set(s.p[0], s.p[1], s.p[2]);
       g.rotation.set(s.r[0] * RAD, s.r[1] * RAD, s.r[2] * RAD);
       g.scale.set(s.s[0], s.s[1], s.s[2]);
-      if (o.kind === 'char' && (o.pose_keys || o.look)) C.posedAt(o, t, this.scene.objs).forEach((p, i) => {
+      if (o.kind === 'char' && (o.pose_keys || o.look)) C.posedAt(o, t, this.scene.objs).forEach((p, i) => {      // C1：姿勢隨時間切換，11 塊照 t 擺
         const ms = g.children[i]; if (!ms) return;
         ms.rotation.set(p.rot[0] * RAD, p.rot[1] * RAD, p.rot[2] * RAD);
         ms.position.set(p.at[0], p.at[1], p.at[2]);
@@ -560,8 +596,9 @@ class Editor {
     if (!(this.tc.dragging && (this.sel === 'cam' || this.sel === 'look')) && !this.pilot) this.applyCam(C.sampleCam(this.scene.cam, t));
     if (this.sel && this.sel !== 'cam' && this.sel !== 'look') { const g = this.meshes.get(this.sel); if (g) this.selBox.setFromObject(g); }
     if (this.ctx.clearOn === true) this.paintClear();
-    if (this.ctx.planOn === true) this.paintPlan();
+    if (this.ctx.planOn === true) this.paintPlan();   // 俯視、立面小視窗（F3，伺服器開了 manifest 才有 planOn）
   }
+  /* ───────────── 俯視／前／側小視窗（ctx.planOn 才會被叫到；plan 3d-forma-blender F3，圖在 core.js floorPlanSvg／elevationSvg） ───────────── */
   paintPlan() {
     if (!this.$plan) {
       const w = this.$plan = $h('div', 'pv-plan');
@@ -582,7 +619,7 @@ class Editor {
     }
     const now = performance.now();
     clearTimeout(this.planLate);
-    if (this.playing && now - (this.planPaint || 0) < 100) { this.planLate = setTimeout(() => this.paintPlan(), 110); return; }
+    if (this.playing && now - (this.planPaint || 0) < 100) { this.planLate = setTimeout(() => this.paintPlan(), 110); return; }   // 播放中每秒最多畫 10 次，停下來時補畫最後一格
     this.planPaint = now;
     this.$plan.querySelectorAll('button[data-view]').forEach(b => { const on = b.dataset.view === this.planView; b.style.background = on ? '#0f172a' : '#fff'; b.style.color = on ? '#fff' : '#0f172a'; });
     this.$planTip.textContent = this.planView === 'top' ? '平面圖' : '立面圖';
@@ -610,6 +647,7 @@ class Editor {
     v.fov = k.fov; v.aspect = k.aspect; v.updateProjectionMatrix(); v.updateMatrixWorld();
     this.camHelper.update();
   }
+  /* ───────────────────────── 每一幀 ───────────────────────── */
   frame(now) {
     this.raf = requestAnimationFrame(this.frame.bind(this));
     if (this.playing) {
@@ -624,6 +662,7 @@ class Editor {
     this.draw();
     this.paintTags();
   }
+  /** 角色頭上的名牌（工作視角）：顏色對應誰，一眼看得出來。DOM 疊在畫面上，不進匯出。 */
   paintTags() {
     const show = this.view === 'work';
     const w = this.$view.clientWidth, h = this.$view.clientHeight;
@@ -656,6 +695,7 @@ class Editor {
       this.helpers.visible = true; this.camHelper.visible = this.camRig.visible = true;
       S.background = this.BG_WORK;
       r.setViewport(0, 0, w, h); r.render(S, this.workCam);
+      // 右上角的鏡頭畫面（跟匯出同一個樣子）
       const pr = this.pipRect;
       if (pr) {
         r.setScissorTest(true);
@@ -680,6 +720,7 @@ class Editor {
     }
   }
 
+  /* ───────────────────────── 視埠上的覆蓋層 ───────────────────────── */
   buildViewOverlay() {
     const v = this.$view;
     const tools = $h('div', 'pv-tools');
@@ -709,10 +750,12 @@ class Editor {
   layoutFrame() {
     const w = this.$view.clientWidth, h = this.$view.clientHeight;
     if (!w || !h || !this.ar) return;
+    // 鏡頭視角：畫框留邊、置中
     const padT = 62, padB = 44, padX = 70;
     let fw = w - padX * 2, fh = fw / this.ar;
     if (fh > h - padT - padB) { fh = h - padT - padB; fw = fh * this.ar; }
     this.frameRect = { x: Math.round((w - fw) / 2), y: Math.round(padT + (h - padT - padB - fh) / 2), w: Math.round(fw), h: Math.round(fh) };
+    // 工作視角右上角的小畫面
     let pw = Math.round(Math.min(320, w * 0.3)), ph = Math.round(pw / this.ar);
     if (ph > h * 0.42) { ph = Math.round(h * 0.42); pw = Math.round(ph * this.ar); }
     this.pipRect = { x: w - pw - 14, y: 14, w: pw, h: ph };
@@ -720,8 +763,9 @@ class Editor {
     this.$pip.classList.toggle('narrow', pw < 220);
     const f = this.frameRect;
     Object.assign(this.$frame.style, { left: f.x + 'px', top: f.y + 'px', width: f.w + 'px', height: f.h + 'px' });
-    if (this.ctx.safeOn === true) this.paintSafe();
+    if (this.ctx.safeOn === true) this.paintSafe();   // 設定開關 #pvSafe 打開才有
   }
+  /* 直式安全框（C5）：9:16 時在鏡頭畫面上標出平台字幕、按鈕會蓋住的地方（＝core.js SAFE_ZONES） */
   paintSafe() {
     this.$frame.querySelectorAll('.sz').forEach(e => e.remove());
     if (!this.scene || this.scene.aspect !== '9:16') return;
@@ -734,6 +778,7 @@ class Editor {
   setMode(m) {
     this.mode = m;
     this.tc.setMode(m);
+    // 旋轉只開 Y 軸：走位只需要轉向，三軸自由旋轉在入門者手上幾乎一定會把人偶翻倒
     const rot = m === 'rotate';
     this.tc.showX = !rot; this.tc.showZ = !rot; this.tc.showY = true;
     if (this.sel === 'cam' || this.sel === 'look') { this.tc.setMode('translate'); this.tc.showX = this.tc.showZ = true; }
@@ -777,6 +822,7 @@ class Editor {
     c.append(row); this.$view.append(c);
   }
 
+  /* ───────────────────────── 上排 ───────────────────────── */
   renderTop() {
     const T = this.$top; T.innerHTML = '';
     const b = $h('div', 'pv-brand'); b.append($h('b', null, 'PREVIS'), $h('span', null, '3D 預演'));
@@ -800,6 +846,8 @@ class Editor {
     this.$save = $h('span', 'pv-save', '已存');
     meta.append(dur, asp, this.$save);
     T.append(meta);
+    // M7-0 用灰模當首尾幀（伺服器 STUDIO_PREVIS_LOCK_UI 開著，工作台才給 attachLock）：關著時一個按鈕都不多
+    if (typeof this.ctx.attachLock === 'function') T.append(btn('pv-btn', '用灰模當首尾幀', '把這一鏡第一格和最後一格的灰模畫面設成首尾幀，生成時構圖和站位照灰模走。設了首尾幀，這一鏡送件時不附參考圖。不花生成費用', () => this.lockFlow()));
     T.append(btn('pv-go', '匯出成動作來源', '在瀏覽器裡錄成 mp4，上傳成素材放進這一鏡的「動作來源」槽。不花生成費用', () => this.exportFlow()));
     T.append(btn('pv-x', '✕', '關閉（Esc）。改動會自動存', () => this.close()));
     this.paintSave();
@@ -849,6 +897,7 @@ class Editor {
     this.commit(); this.renderTop(); this.renderTracks(); this.applyTime();
   }
 
+  /* ───────────────────────── 左欄：新增與清單 ───────────────────────── */
   renderLeft() {
     const L = this.$left; L.innerHTML = '';
     const s1 = $h('div', 'pv-sec');
@@ -881,10 +930,12 @@ class Editor {
     L.append(s3);
   }
   spot() {
+    // 新東西放在注視點前方、不疊在別人身上
     const T = this.curCam ? this.curCam.look : [0, 0, 0];
     const n = this.scene.objs.filter(o => o.kind !== 'floor').length;
     return [Math.round((T[0] + ((n % 5) - 2) * 0.9) * 100) / 100, 0, Math.round((T[2] + 0.6) * 100) / 100];
   }
+  /* 新道具擺在空位（B4）：設定開關 #pvPlace 打開才找，沒勾時原樣回傳（位置跟以前一樣） */
   freePlace(o) {
     if (this.ctx.placeOn === true) o.base.p = C.freeSpot(this.scene, o, o.base.p);
     return o;
@@ -936,15 +987,17 @@ class Editor {
         const b = btn('', zh, '', () => {
           this.closePop();
           const o = C.makeObj('prop', { name: zh, preset: id, cm, p: this.spot() });
+          // 設定開關 #pvPose 打開時，桌子是桌面＋四腳（B1）：坐在桌邊不會被當成穿模；沒勾時跟以前一樣是方盒
           if (this.ctx.poseOn === true) { const tp = C.furnitureParts(id, o.size); if (tp) o.parts = tp; }
           this.addObj(this.freePlace(o));
         });
         b.append($h('span', 'd', cm.join('×'))); p.append(b);
       });
-      if (this.ctx.primsOn === true) this.primGroup(p);
-      if (this.ctx.textProp) this.textPropGroup(p);
+      if (this.ctx.primsOn === true) this.primGroup(p);   // 設定開關 #pvPrims 打開才有
+      if (this.ctx.textProp) this.textPropGroup(p);       // 伺服器開了「打字生道具」才有這個鍵
     });
   }
+  /* 打字生道具：先報價、看價格，再按一次才做（扣點）；做好的道具加進場景，算一步復原 */
   textPropGroup(p) {
     const tp = this.ctx.textProp;
     p.append($h('div', 'gh', '打字生道具'));
@@ -971,7 +1024,7 @@ class Editor {
           const q = await tp.quote(text);
           qid = q.id; go.textContent = '做出來';
           note.textContent = q.price + '。按「做出來」才計費';
-          if (note.scrollIntoView) note.scrollIntoView({ block: 'nearest' });
+          if (note.scrollIntoView) note.scrollIntoView({ block: 'nearest' });   // 選單捲到底時價格那行不會被切掉
         } else {
           const id = qid; qid = null;
           note.textContent = '製作中…';
@@ -1002,6 +1055,7 @@ class Editor {
     });
   }
 
+  /* ───────────────────────── 選取 ───────────────────────── */
   objOf(id) { return this.scene.objs.find(o => o.id === id); }
   select(id) {
     if (id && id !== 'cam' && id !== 'look' && !this.objOf(id)) id = null;
@@ -1044,6 +1098,7 @@ class Editor {
     this.world.traverse(o => { if (o.isMesh) targets.push(o); });
     if (this.view === 'work') { targets.push(this.camRig.children[0], this.camRig.children[1], this.lookDot); }
     const hits = ray.intersectObjects(targets, false);
+    // 地板在最底下：點到地板以外的東西優先
     const hit = hits.find(h => { const o = this.objOf(h.object.userData.pick); return !o || o.kind !== 'floor'; }) || hits[0];
     this.select(hit ? hit.object.userData.pick : null);
   }
@@ -1069,13 +1124,17 @@ class Editor {
     this.orbit.update();
   }
 
+  /* ───────────────────────── 編輯（全部經過這裡，才有復原與存檔） ───────────────────────── */
   beginEdit() {
-    this.fixDone = null;
+    this.fixDone = null;     // 修好的預覽列（F1）：做了別的編輯就收起來，免得「復原」復原到別的步驟
     const snap = JSON.stringify(this.scene);
     if (this.undo[this.undo.length - 1] !== snap) this.undo.push(snap);
     if (this.undo.length > 60) this.undo.shift();
     this.redo = [];
   }
+  /** 拖完就同步（設定頁 #pvBlocking 的子選項 #pvBlockingLive，預設關；兩個都開時 ctx 才有 blockingLive 這個鍵）：
+   *  拖曳結束時用 blockingOf（0 秒、攝影機看出去）換算站位交給工作台寫回那一鏡的導演控制。
+   *  一次拖曳只叫一次；換算結果跟上一次送出的相同（例如拖的是道具、站位沒變）就不送。 */
   liveBlocking() {
     if (typeof this.ctx.blockingLive !== 'function') return;
     const bk = C.blockingOf(this.scene, 0);
@@ -1108,6 +1167,8 @@ class Editor {
     if (this.sel === 'cam' || this.sel === 'look') return C.sampleCam(this.scene.cam, this.t);
     const o = this.objOf(this.sel); return o ? C.sampleObj(o, this.t) : null;
   }
+  /** 物件的新姿態寫回資料。自動打幀：在播放頭打一幀（沒有任何關鍵幀時先把原位記在 0 秒）。
+   *  關掉自動打幀：有關鍵幀時整段一起平移／轉向；沒有關鍵幀就是改靜止位置。 */
   writeObj(o, pose, before) {
     const t = C.snap(this.t);
     if (this.autokey && (o.keys.length || t > 0)) {
@@ -1144,6 +1205,7 @@ class Editor {
     const o = this.objOf(this.sel); if (!o) return;
     const g = this.meshes.get(o.id);
     const prev = C.sampleObj(o, this.t);
+    // Y 軸轉向從四元數直接算，再接續前一個角度（避免越過 ±180° 時跳一圈）
     const q = g.quaternion;
     let yaw = 2 * Math.atan2(q.y, q.w) / RAD;
     while (yaw - prev.r[1] > 180) yaw -= 360;
@@ -1164,6 +1226,7 @@ class Editor {
     this.curCam = pose;
   }
   keyNow() {
+    // K：在播放頭替選取的東西打一幀（不管有沒有動）
     const id = this.sel;
     if (!id) { this.toast('先選一個物件或攝影機，再打關鍵幀'); return; }
     this.beginEdit();
@@ -1180,7 +1243,7 @@ class Editor {
       this.beginEdit();
       if (id === 'cam') this.scene.cam.keys = this.scene.cam.keys.filter(k => Math.abs(k.t - t) > 1e-4);
       else { const o = this.objOf(id); if (o) { if (o.keys.length === 1) o.base = { p: o.keys[0].p, r: o.keys[0].r, s: o.keys[0].s }; o.keys = o.keys.filter(k => Math.abs(k.t - t) > 1e-4); } }
-      if (id === 'cam' && !this.scene.cam.keys.length) { }
+      if (id === 'cam' && !this.scene.cam.keys.length) { /* 最後一幀刪掉時停在那個姿態 */ }
       this.selKey = null; this.commit(); this.applyTime(); this.renderRight();
       return;
     }
@@ -1200,6 +1263,7 @@ class Editor {
     this.addObj(C.normalize({ objs: [c] }).objs[0]);
   }
 
+  /* ───────────────────────── 右欄：屬性 ───────────────────────── */
   renderRight() {
     const R = this.$right; R.innerHTML = '';
     if (this.sel === 'cam' || this.sel === 'look') return this.camPanel(R);
@@ -1238,8 +1302,8 @@ class Editor {
       s.append(bind);
     }
     R.append(s);
-    if (this.ctx.poseOn === true && o.kind === 'char') this.poseSection(R, o);
-    if (this.ctx.placeOn === true && o.kind !== 'char' && o.kind !== 'floor') this.placeSection(R, o);
+    if (this.ctx.poseOn === true && o.kind === 'char') this.poseSection(R, o);                        // 設定開關 #pvPose 打開才有
+    if (this.ctx.placeOn === true && o.kind !== 'char' && o.kind !== 'floor') this.placeSection(R, o);  // 設定開關 #pvPlace 打開才有
 
     if (o.kind === 'char' || (o.kind === 'prop' && o.who)) {
       const c = $h('div', 'pv-sec');
@@ -1280,7 +1344,7 @@ class Editor {
     const kat = o.keys.find(k => Math.abs(k.t - C.snap(this.t)) < 1e-4);
     const row = $h('div', 'pv-row');
     row.append(btn('pv-btn pri', kat ? '◆ 更新這一幀' : '◆ 在 ' + C.fmtT(this.t) + ' 打一幀', 'K', () => this.keyNow()));
-    if (kat && this.ctx.cam2On === true) row.append(this.easePick(kat));
+    if (kat && this.ctx.cam2On === true) row.append(this.easePick(kat));      // 設定開關 #pvCam2 打開才有
     else if (kat) {
       const io = btn('pv-btn', kat.e === 'io' ? '緩入緩出 ✓' : '等速', '到這一幀的那一段：等速或緩入緩出', () => { this.beginEdit(); kat.e = kat.e === 'io' ? 'lin' : 'io'; this.commit(); this.renderRight(); });
       row.append(io);
@@ -1305,6 +1369,7 @@ class Editor {
     r2.append(btn('pv-btn dng', '刪除', 'Delete', () => this.delSel()));
     act.append(r2); R.append(act);
   }
+  /** 沒選東西時：這一鏡在講什麼、動作來源狀態、分色摘要（入門者知道自己在做哪一鏡） */
   shotPanel(R) {
     const sh = this.shot, n = this.ctx.shots().indexOf(sh) + 1;
     const s = $h('div', 'pv-sec');
@@ -1323,19 +1388,20 @@ class Editor {
       chars.forEach(o => { const r = $h('div'); r.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:4px'; const sw = $h('span'); sw.style.cssText = 'width:12px;height:12px;border-radius:3px;background:' + o.color; r.append(sw, document.createTextNode(this.ctx.keyName(o.color) + '＝' + o.who)); k.append(r); });
       s.append(k);
     }
-    if (this.ctx.clearOn === true) this.clearSection(s);
-    if (this.ctx.boardOn === true) this.boardButton(s);
-    if (typeof this.ctx.glbExport === 'function') this.glbSection(s);
-    if (this.ctx.lightsOn === true) this.lightsSection(s);
-    if (typeof this.ctx.snaps === 'object') this.snapSection(s);
+    if (this.ctx.clearOn === true) this.clearSection(s);  // 設定開關 #pvClear 打開才有（ctx 才有這個鍵）
+    if (this.ctx.boardOn === true) this.boardButton(s);   // 整場分鏡板（F2，伺服器開了 manifest 才有 boardOn）
+    if (typeof this.ctx.glbExport === 'function') this.glbSection(s);   // 設定開關 #pvGlb 打開才有（網頁版要伺服器也開著）
+    if (this.ctx.lightsOn === true) this.lightsSection(s);   // 設定開關 #pvLights 打開才有
+    if (typeof this.ctx.snaps === 'object') this.snapSection(s);   // 還原點：伺服器開了才有
     s.append(Object.assign($h('div', 'pv-note'), { textContent: '在畫面或左邊清單點一個物件，這裡會出現它的位置、轉向與綁定的角色卡。' }));
     R.append(s);
   }
-  clearOpts() {
+  /* ───────────── 碰撞與出畫（ctx.clearOn 才會被叫到；plan 3d-forma-blender A1，算法在 core.js clearance） ───────────── */
+  clearOpts() {        // 擋住臉（C4，#pvOccl）、直式安全框（C5，#pvSafe）、3D 方盒（C9，#pvObb）：沒勾時跟以前一樣
     const o = {};
     if (this.ctx.occlOn === true) o.occlusion = true;
     if (this.ctx.safeOn === true) o.safe = true;
-    if (this.ctx.obbOn === true) o.obb = true;
+    if (this.ctx.obbOn === true) o.obb = true;      // 斜放的手腳照實際形狀算（C9，#pvObb）
     return Object.keys(o).length ? o : undefined;
   }
   refreshClear() {
@@ -1356,7 +1422,7 @@ class Editor {
     const list = (this.clear || {}).issues || [];
     const box = $h('div', 'pv-kn'); box.style.marginTop = '12px';
     box.append($h('b', null, list.length ? '要注意的地方（' + list.length + '）' : '沒有穿模，角色都在畫面裡'));
-    const fixOn = this.ctx.fixOn === true;
+    const fixOn = this.ctx.fixOn === true;   // 提醒一鍵修好（F1，伺服器開了 manifest 才有 fixOn）：沒有時跟以前一字不差
     if (fixOn && this.fixDone) this.fixBar(box);
     list.slice(0, 12).forEach(it => {
       const b = btn('pv-btn', it.text, '跳到這個時間並選取', () => { this.seek(it.from); this.select(it.a); });
@@ -1371,13 +1437,14 @@ class Editor {
     if (list.length > 12) box.append($h('div', 'pv-note', '還有 ' + (list.length - 12) + ' 筆'));
     s.append(box);
   }
+  /* ───────────── 提醒一鍵修好（ctx.fixOn 才會被叫到；plan 3d-forma-blender F1，算法在 core.js fixSuggest） ───────────── */
   fixPlan() {
     const sc = Object.assign({}, this.shot.cam || {}, { move: this.scene.cam.move || (this.shot.cam || {}).move || 'static' });
     if (this.ctx.camAdjOn === true && this.scene.cam.adjust) sc.adjust = this.scene.cam.adjust;
     if (this.ctx.cam2On === true) Object.assign(sc, this.cam2Opts());
     return sc;
   }
-  fixPath(s, sc) {
+  fixPath(s, sc) {          // ＝genPath 算路徑的那一段，換成算在 s 上、不動畫面
     const ch = s.objs.filter(o => o.kind === 'char' && o.keys.length);
     const fol = ch.length ? (t => { const p = C.sampleObj(ch[0], t).p; return [p[0], ch[0].size[1] * 0.8 + p[1], p[2]]; }) : null;
     const tgo = this.ctx.frameGroup === true ? { frameGroup: true } : {};
@@ -1411,6 +1478,7 @@ class Editor {
     this.renderRight();
     this.seek(it.from);
   }
+  /* ───────────── 整場分鏡板＋鏡頭清單＋剪輯表（ctx.boardOn 才會被叫到；plan 3d-forma-blender F2，算法在 core.js boardSvg） ───────────── */
   boardButton(s) {
     const r = $h('div', 'pv-row'); r.style.marginTop = '12px';
     r.append(btn('pv-btn', '整場分鏡板', '把每一鏡排成一張板，可以下載分鏡板、鏡頭清單與剪輯表', () => this.openBoard()));
@@ -1462,7 +1530,7 @@ class Editor {
       d.append(hd, bd, ft);
     });
   }
-  csvNames(moveZh, rows) {
+  csvNames(moveZh, rows) {   // 給人下載的鏡頭清單：景別、角度、運鏡寫中文（跟分鏡表上看到的一樣）
     const pick = k => { const m = {}; rows.forEach(r => { const z = this.ctx.camLabel(k, r[k]); if (z) m[r[k]] = z; }); return m; };
     return { size: pick('size'), angle: pick('angle'), move: moveZh };
   }
@@ -1475,9 +1543,10 @@ class Editor {
     r.append(row);
     box.append(r);
   }
+  /* ───────────── 燈光預設（plan 3d-forma-blender A9；定義在 core.js resolveLights，跟 Blender 同一份） ───────────── */
   applyLights() {
     const L = this.scene && this.scene.lights;
-    if (!L && !this.lightRig) return;
+    if (!L && !this.lightRig) return;                       // 沒用過燈光預設：原本的半球光＋平行光一個都不動
     if (this.lightRig) { this.scene3.remove(this.lightRig); this.lightRig = null; }
     this.hemi.visible = this.sun.visible = !L;
     if (!L) return;
@@ -1495,6 +1564,7 @@ class Editor {
     });
     this.lightRig = g; this.scene3.add(g);
   }
+  /* ───────────── 下載整個場景 .glb（ctx.glbExport 才會被叫到；plan 3d-forma-blender A4，組檔在 filming/scene_glb） ───────────── */
   glbSection(s) {
     const b = btn('pv-btn', this.glbBusy ? '準備中…' : '下載 3D 場景（.glb）', '物件、人偶、攝影機和動作都在裡面，可以用 Blender 打開', () => this.glbDownload());
     b.disabled = !!this.glbBusy;
@@ -1509,6 +1579,8 @@ class Editor {
       .catch(e => { this.toast('下載失敗：' + ((e && e.message) || e)); })
       .finally(() => { this.glbBusy = false; this.renderRight(); });
   }
+  /* ───────────── 進階選項（plan 3d-forma-blender ui-round；每一塊只在設定頁對應的勾選框打開時才被叫到） ───────────── */
+  /** 這個物件在播放頭的樣子（擺放、坐下都從現在的位置算） */
   atNow(o) { const q = C.sampleObj(o, this.t); return Object.assign({}, o, { base: { p: q.p, r: q.r, s: q.s } }); }
   placeTo(o, p, r) { const before = C.sampleObj(o, this.t); this.writeObj(o, { p, r, s: before.s }, before); }
   pickTarget(list, val, label) {
@@ -1517,6 +1589,7 @@ class Editor {
     list.forEach((t, i) => { const op = $h('option', null, t.name || (KZ[t.kind] + ' ' + (i + 1))); op.value = t.id; if (t.id === val) op.selected = true; x.append(op); });
     return x;
   }
+  /* 姿勢（#pvPose；人偶的關節與坐下高度在 core.js posedParts／sitOn，跟 Blender 同一份） */
   poseSection(R, o) {
     const s = $h('div', 'pv-sec');
     s.append($h('div', 'pv-h', '姿勢'));
@@ -1558,6 +1631,7 @@ class Editor {
     }
     R.append(s);
   }
+  /* 擺放（#pvPlace；算法在 core.js placeOn／placeAgainst／placeRepeat／placeCircle，跟描述檔的 on／against／repeat／circle 同一份） */
   placeSection(R, o) {
     const s = $h('div', 'pv-sec');
     s.append($h('div', 'pv-h', '擺放'));
@@ -1592,6 +1666,7 @@ class Editor {
     s.append(r4);
     R.append(s);
   }
+  /** 複製品一次加進場景（一步復原）；first 有給就連原本那個一起搬 */
   addCopies(o, list, first) {
     const room = C.MAX_OBJS - this.scene.objs.length;
     if (list.length > room) { this.toast('一個場景最多 ' + C.MAX_OBJS + ' 個物件'); return; }
@@ -1609,6 +1684,7 @@ class Editor {
     this.commit(); this.applyTime(); this.renderRight();
     this.toast('多了 ' + list.length + ' 個');
   }
+  /* 燈光（#pvLights；定義在 core.js resolveLights，跟 Blender 同一份） */
   lightsSection(s) {
     const L = this.scene.lights;
     const box = $h('div', 'pv-kn'); box.style.marginTop = '12px';
@@ -1640,6 +1716,7 @@ class Editor {
     }
     s.append(box);
   }
+  /* 速度變化與手持晃動（#pvCam2；算法在 core.js camPath 的 ease／seed／shake） */
   easePick(kat) {
     const x = $h('select'); x.setAttribute('aria-label', '到這一幀的速度');
     [['lin', '等速'], ['io', '緩入緩出'], ['in', '慢慢開始'], ['out', '慢慢停下']].forEach(([v, zh]) => { const op = $h('option', null, zh); op.value = v; if (v === (kat.e || 'lin')) op.selected = true; x.append(op); });
@@ -1666,6 +1743,7 @@ class Editor {
       m.append(r2);
     }
   }
+  /* 基本形狀（#pvPrims；網格在 core.js shapeMesh 與 three 的單位形狀，跟 Blender 同一份） */
   primGroup(p) {
     p.append($h('div', 'gh', '基本形狀（寬×高×深 公分）'));
     [['box', '方塊', [40, 40, 40]], ['cyl', '圓柱', [40, 60, 40]], ['sphere', '球', [40, 40, 40]], ['cone', '圓錐', [40, 60, 40]],
@@ -1679,12 +1757,14 @@ class Editor {
       b.append($h('span', 'd', cm.join('×'))); p.append(b);
     });
   }
+  /** 只有一個形狀的道具：改尺寸時形狀跟著改（圓環的高要比寬、深小） */
   fitPrim(o) {
     if (!o.parts || o.parts.length !== 1) return;
     const q = o.parts[0];
     if (q.shape === 'torus') o.size[1] = Math.min(o.size[1], o.size[0] * 0.95, o.size[2] * 0.95);
     q.size = o.size.slice(); q.at = [0, o.size[1] / 2, 0];
   }
+  /* ───────────── 還原點（ctx.snaps 才會被叫到；plan 3d-forma-blender A5，存在伺服器上） ───────────── */
   snapSection(s) {
     const box = $h('div', 'pv-kn'); box.style.marginTop = '12px';
     box.append($h('b', null, '還原點'));
@@ -1728,6 +1808,7 @@ class Editor {
       this.toast('已回到 ' + c.when);
     } catch (e) { this.snapBusy = false; this.toast('沒回去：' + ((e && e.message) || e)); this.renderRight(); }
   }
+  /** 拖曳時跟著游標的數值（位置公尺、轉向度數、縮放倍數） */
   paintRead() {
     if (!this.ptr || !this.tc.dragging) return;
     let txt = '';
@@ -1792,13 +1873,13 @@ class Editor {
     });
     sel.onchange = () => { this.pickMove = sel.value; };
     const r2 = $h('div', 'pv-row'); r2.append(sel); m.append(r2);
-    if (this.ctx.followOn === true) this.followSection(m);
-    if (this.ctx.cam2On === true) this.cam2Section(m, sel);
+    if (this.ctx.followOn === true) this.followSection(m);    // 跟拍（F4，伺服器開了 manifest 才有 followOn；放在「產生攝影機路徑」前面）
+    if (this.ctx.cam2On === true) this.cam2Section(m, sel);   // 設定開關 #pvCam2 打開才有（放在「產生攝影機路徑」前面）
     const r3 = $h('div', 'pv-row');
     r3.append(btn('pv-btn pri', '產生攝影機路徑', '照上面的運鏡、景別、角度與速度，產生起始的攝影機關鍵幀（會取代目前的攝影機路徑，可以復原）', () => this.genPath(sel.value)));
     m.append(r3);
-    if (this.ctx.rigOn === true) this.rigSection(m);
-    if (this.ctx.camAdjOn === true) this.adjSection(m);
+    if (this.ctx.rigOn === true) this.rigSection(m);      // 設定開關 #pvRig 打開才有（ctx 才有這個鍵）
+    if (this.ctx.camAdjOn === true) this.adjSection(m);   // 設定開關 #pvCamAdj 打開才有（ctx 才有這個鍵）
     if (this.pathNote) m.append($h('div', 'pv-note', this.pathNote));
     m.append($h('div', 'pv-note', '最後 1 秒停穩不動（研究：終點沒交代時最後一秒會晃）。產生之後可以在時間軸上拖關鍵幀、或在鏡頭視角直接修。'));
     if (cam.keys.length) {
@@ -1808,6 +1889,7 @@ class Editor {
     }
     R.append(m);
   }
+  /* ───────────── 跟拍（ctx.followOn 才會被叫到；plan 3d-forma-blender F4，算法在 core.js followPath＝camera_path.follow_path） ───────────── */
   followSection(m) {
     const chars = this.scene.objs.filter(o => o.kind === 'char');
     const cur = this.followPick && chars.some(o => o.id === this.followPick.id) ? this.followPick : null;
@@ -1831,22 +1913,26 @@ class Editor {
   }
   genPath(move, adjust) {
     const sc = Object.assign({}, this.shot.cam || {}, { move });
+    // 運鏡疊加微調（開關 #pvCamAdj 打開才有）：adjust 有給＝滑桿剛放開，跟重產路徑算同一步復原
     const adjOn = this.ctx.camAdjOn === true;
     const adj = adjOn ? (adjust !== undefined ? C.camAdjust(adjust) : (this.scene.cam.adjust || null)) : null;
     if (adj) sc.adjust = adj;
-    if (this.ctx.cam2On === true) Object.assign(sc, this.cam2Opts());
+    if (this.ctx.cam2On === true) Object.assign(sc, this.cam2Opts());   // 速度變化、手持晃動（#pvCam2）
     const fol = (() => {
       const ch = this.scene.objs.filter(o => o.kind === 'char' && o.keys.length);
       if (!ch.length) return null;
       return t => { const p = C.sampleObj(ch[0], t).p; return [p[0], ch[0].size[1] * 0.8 + p[1], p[2]]; };
     })();
+    // 姿勢瞄準（#pvPose）、自動取景分群（E8，伺服器開了 manifest 才有 frameGroup）：兩個都沒有時跟以前一字不差（opts＝undefined）
     const tgo = this.ctx.frameGroup === true ? { frameGroup: true } : {};
     const pc = { target: C.subjectTarget(this.scene, 0, sc.size, this.ctx.poseOn === true ? { poseAim: true, ...tgo } : (tgo.frameGroup ? tgo : undefined)), dur: this.scene.dur, follow: fol };
+    // 景別照角色身高（第 3 塊，開關打開才有）：先把主角身高更新成現在最高的角色，再照身高÷1.7 縮放
     if (this.ctx.rigOn === true && this.scene.subject_height != null) {
       const h = this.tallest();
       if (h) this.scene.subject_height = h;
       pc.scale = C.subjectScale(this.scene);
     }
+    // 照人數拉寬（E9，伺服器開了 manifest 才有 frameFit）＝camera_path.apply：主要那一群都要入鏡，裝不下就往後退
     let fitNote = '';
     if (this.ctx.frameFit === true) {
       const ch = this.scene.objs.filter(o => o.kind === 'char');
@@ -1864,12 +1950,13 @@ class Editor {
     c.keys = res.keys.length > 1 ? res.keys : [];
     const k0 = res.keys[0];
     if (k0) c.base = { p: k0.p, look: k0.look, mm: k0.mm, roll: k0.roll };
-    if (this.ctx.followOn === true) this.applyFollow(c, sc);
+    if (this.ctx.followOn === true) this.applyFollow(c, sc);   // 跟拍（F4，伺服器開了 manifest 才有 followOn）
     this.pathNote = res.note;
     this.commit(); this.applyTime(); this.renderRight(); this.paintHud();
     this.toast('攝影機路徑：' + ((this.ctx.camMoves()[move] || {}).zh || move) + ' · ' + c.keys.length + ' 個關鍵幀');
   }
 
+  /* ───────────── 運鏡疊加微調（ctx.camAdjOn 才會被叫到） ───────────── */
   adjSection(m) {
     const cur = Object.assign({}, CAM_ADJ_ZERO, this.scene.cam.adjust || {});
     const hd = $h('div', 'pv-h'); hd.append(document.createTextNode('運鏡微調'), $h('em', null, this.scene.cam.adjust ? '已調整' : '沒有調整'));
@@ -1891,6 +1978,7 @@ class Editor {
     m.append($h('div', 'pv-note', '微調疊在運鏡算好的每一個關鍵幀上，以攝影機看的那一點為中心。放開滑桿就照目前的運鏡重產路徑（會取代手動修過的關鍵幀，可以復原）。'));
   }
 
+  /* ───────────── 對準角色、主角身高（ctx.rigOn 才會被叫到） ───────────── */
   tallest() {
     const hs = this.scene.objs.filter(o => o.kind === 'char').map(o => o.size[1]).filter(h => h >= 0.05 && h <= 3);
     return hs.length ? Math.round(Math.max(...hs) * 1000) / 1000 : null;
@@ -1908,7 +1996,7 @@ class Editor {
     hr.append(cb, document.createTextNode(' 景別照角色身高（小角色不會拍成遠景）'));
     m.append(hr);
     if (this.scene.subject_height != null) m.append($h('div', 'pv-note', '主角身高 ' + Math.round(this.scene.subject_height * 100) + ' cm（取最高的角色）：按「產生攝影機路徑」時，景別與移動量照這個比例縮放。'));
-    if (typeof this.ctx.rig !== 'function') return;
+    if (typeof this.ctx.rig !== 'function') return;     // 對準角色只在桌面版（網頁版沒有那支端點）
     const chars = this.scene.objs.filter(o => o.kind === 'char');
     m.append($h('div', 'pv-h', '對準角色'));
     if (chars.length < 2) { m.append($h('div', 'pv-note', '過肩、反打、雙人鏡要兩個角色：先在左邊加第二個角色。')); return; }
@@ -1962,6 +2050,7 @@ class Editor {
       .finally(() => { this.rigBusy = false; this.renderRight(); });
   }
 
+  /* ───────────────────────── 時間軸 ───────────────────────── */
   buildTimelineShell() {
     const T = this.$tl;
     const tr = $h('div', 'pv-tr');
@@ -2089,11 +2178,13 @@ class Editor {
   play() { if (this.t >= this.scene.dur - 1e-3) this.t = 0; this.playing = true; this.tc.enabled = false; this.paintTime(); }
   pause() { if (!this.playing) return; this.playing = false; this.tc.enabled = true; this.t = C.snap(this.t); this.applyTime(); this.paintTime(); this.renderRight(); }
 
+  /* 選取物件的軌跡（白線＋關鍵幀點）與攝影機路徑（琥珀虛線） */
   paintTrail() {
     this.trailDots.clear();
     this.ghosts.children.slice().forEach(g => { this.ghosts.remove(g); g.traverse(x => { if (x.material) x.material.dispose(); }); });
     const o = this.objOf(this.sel);
     if (!o || o.keys.length < 2) { this.trail.visible = false; return; }
+    // 洋蔥皮：每個關鍵幀放一個半透明的殘影（最多 8 個），走位與轉向一眼看得懂
     const src = this.meshes.get(o.id);
     if (src) o.keys.slice(0, 8).forEach(k => {
       const g = src.clone(true);
@@ -2114,6 +2205,7 @@ class Editor {
     this.camPathLine.geometry.setFromPoints(pts); this.camPathLine.computeLineDistances(); this.camPathLine.visible = true;
   }
 
+  /* ───────────────────────── 鍵盤 ───────────────────────── */
   key(e) {
     if (!this.root.isConnected) return;
     const tag = (e.target && e.target.tagName) || '';
@@ -2146,6 +2238,7 @@ class Editor {
     if (used) { e.preventDefault(); e.stopPropagation(); }
   }
 
+  /* ───────────────────────── 存檔 ───────────────────────── */
   queueSave() {
     this.paintSave();
     clearTimeout(this.saveTimer);
@@ -2173,6 +2266,7 @@ class Editor {
     else if (bytes) el.title = '跟著專案與分鏡存在本站（' + Math.round(bytes / 1024) + ' KB）';
   }
 
+  /* ───────────────────────── 匯出（P5c） ───────────────────────── */
   closeModal() { if (this.$modal) { const v = this.$modal.querySelector('video'); if (v && v.src) URL.revokeObjectURL(v.src); this.$modal.remove(); this.$modal = null; } }
   modal(build) {
     this.closeModal();
@@ -2181,6 +2275,7 @@ class Editor {
     this.root.append(m);
     return d;
   }
+  /** 錄影：先試 WebCodecs（逐幀、不受分頁卡頓影響、輸出 H.264 mp4）；不支援才退回 MediaRecorder（即時錄、常見是 webm）。 */
   async record(onProg) {
     const { w, h } = C.exportSize(this.scene.aspect);
     const N = C.frameCount(this.scene.dur, C.FPS);
@@ -2265,6 +2360,57 @@ class Editor {
     const type = (rec.mimeType || mime || 'video/webm').split(';')[0];
     return { blob: new Blob(parts, { type }), ext: type === 'video/mp4' ? 'mp4' : 'webm', mime: type, via: 'MediaRecorder ' + (rec.mimeType || mime) };
   }
+  /** M7-0：攝影機畫面的第一格（和最後一格）→ PNG＋小縮圖。最後一格跟錄成的動作來源同一格（第 N−1 幀）。 */
+  async stills(withLast) {
+    const { w, h } = C.exportSize(this.scene.aspect);
+    const N = C.frameCount(this.scene.dur, C.FPS);
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const r = new THREE.WebGLRenderer({ canvas: cv, antialias: true, preserveDrawingBuffer: true });
+    r.setPixelRatio(1); r.setSize(w, h, false);
+    r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap; r.toneMapping = THREE.NeutralToneMapping;
+    const cam = this.shotCam.clone(); cam.aspect = w / h; cam.updateProjectionMatrix();
+    const t0 = this.t, was = this.playing; this.playing = false;
+    const S = this.scene3;
+    const grab = async (t, name) => {
+      this.t = t; this.applyTime();
+      cam.position.copy(this.shotCam.position); cam.quaternion.copy(this.shotCam.quaternion); cam.fov = this.shotCam.fov; cam.updateProjectionMatrix();
+      this.helpers.visible = false; S.background = this.BG_SHOT;
+      r.render(S, cam);
+      this.helpers.visible = true;
+      const blob = await new Promise((res, rej) => cv.toBlob(b => (b ? res(b) : rej(new Error('瀏覽器沒有產生圖片'))), 'image/png'));
+      const tc = document.createElement('canvas'); tc.width = 180; tc.height = Math.round(180 * h / w);
+      tc.getContext('2d').drawImage(cv, 0, 0, tc.width, tc.height);
+      return [new File([blob], name, { type: 'image/png' }), tc.toDataURL('image/jpeg', 0.7)];
+    };
+    try {
+      const n = this.ctx.shots().findIndex(s => s.sid === this.sid) + 1;
+      const [first, firstThumb] = await grab(0, '3D預演-第' + n + '鏡-首幀.png');
+      const out = { first, firstThumb, w, h };
+      if (withLast) [out.last, out.lastThumb] = await grab((N - 1) / C.FPS, '3D預演-第' + n + '鏡-尾幀.png');
+      return out;
+    } finally {
+      r.dispose();
+      this.t = t0; this.applyTime(); this.playing = was;
+    }
+  }
+  async lockFlow() {
+    if (this.locking) return;
+    this.flushSave();
+    const n = this.ctx.shots().findIndex(s => s.sid === this.sid) + 1;
+    const slots = C.lockSlots(this.ctx.lockCaps());
+    if (!slots.includes('first_frame')) { this.toast('這個模型不收首幀，沒辦法用灰模鎖構圖'); return; }
+    this.locking = true;
+    try {
+      this.toast('正在算第 ' + n + ' 鏡的灰模畫面…');
+      let got;
+      try { got = await this.stills(slots.includes('last_frame')); } catch (e) { this.toast('灰模畫面算不出來：' + (e && e.message || e)); return; }
+      try {
+        await this.ctx.attachLock(this.sid, got, { w: got.w, h: got.h });
+        this.renderTop();
+        this.toast('第 ' + n + ' 鏡已用灰模當' + (got.last ? '首尾幀' : '首幀') + '：生成時構圖和站位照灰模走');
+      } catch (e) { this.toast('上傳失敗：' + (e && e.message || e)); }
+    } finally { this.locking = false; }
+  }
   async exportFlow() {
     this.flushSave();
     const n = this.ctx.shots().findIndex(s => s.sid === this.sid) + 1;
@@ -2310,6 +2456,7 @@ class Editor {
       row('錄法', res.via);
       side.append(dl);
       if (res.ext !== 'mp4') side.append(Object.assign($h('div', 'pv-note warn'), { textContent: '退回 webm 的原因：' + (res.why || '瀏覽器不支援 mp4 編碼') + '。部分模型只收 mp4 參考影片；需要時用新版 Chrome／Edge 重錄。' }));
+      // 即時錄影（MediaRecorder）跟著畫面更新走：分頁被切到背景會掉幀，webm 也不寫長度
       if (/^MediaRecorder/.test(res.via)) side.append(Object.assign($h('div', 'pv-note warn'), { textContent: '這支是即時錄的：錄影時切到別的分頁會掉幀，長度可能比 ' + this.scene.dur + ' 秒短' + (res.ext === 'webm' ? '，而且 webm 檔不帶長度資訊' : '') + '。' }));
       if (big) side.append(Object.assign($h('div', 'pv-note warn'), { textContent: '超過 20 MB，上游收不了：縮短長度或改小比例後重錄。' }));
       if (!videoOk.ok) side.append(Object.assign($h('div', 'pv-note warn'), { textContent: videoOk.why + '：放進動作來源後，這個模型送件時不會附它（換一個收參考影片的模型就會附）。' }));
@@ -2327,6 +2474,7 @@ class Editor {
         try {
           const file = new File([res.blob], name, { type: res.mime });
           const who = [...new Set((this.scene.objs || []).filter(o => o.who && (o.kind === 'char' || o.kind === 'prop')).map(o => o.who))];
+          // 站位（場面調度）：0 秒時的攝影機看出去的左中右／前中後、面向、走到哪。用不用由工作台決定（設定開關，預設關）
           const bk = C.blockingOf(this.scene, 0);
           const meta = { dur: this.scene.dur, w: res.w, h: res.h, note: C.motionNote(this.scene), keys: keys.keys, added: keys.added, who,
                          blocking: bk.blocking, blockingNotes: bk.notes };

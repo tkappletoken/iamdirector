@@ -1,9 +1,20 @@
+"""管線 → ffmpeg argv（PB1）。
+
+照 render.plan() 的順序呼叫各積木的掛勾，每塊積木只交出自己那一段；**不寫任何檔**（要寫的檔放在
+回傳的 files 裡，由呼叫端決定要不要寫）——blocks／shadow 模式要先跟 legacy 對照，對得上才採用。
+
+階段順序（固定）：
+    text 決定（字幕層要不要燒、沒有 libass 時退成軟字幕）→ 每段 V1（source 積木填 head／rate／frame／tail）
+    → timeline（拼接、補黑）→ overlay（照管線陣列的順序：白閃、迷因字卡…）→ append（AI 揭露片尾）
+    → 字幕層（一份 subs.ass）→ 聲音（每段＋混音）→ 軟字幕軌 → 輸出參數
+"""
 import os
 
 from . import subs
 from .base import STAGES, PipelineError
 
 CHAIN_SLOTS = ("head", "rate", "frame", "tail")
+
 
 class Ctx:
     def __init__(self, spec, files, probes, caps, workdir, strict, fontsdir, container, caption_fontsdir, size=None):
@@ -26,13 +37,15 @@ class Ctx:
         self.idx = 0
         self.vlabels = []
         self.last = None
-        self.files = {}
+        self.files = {}                # {路徑: 內容}——不寫，交給呼叫端
         self.text = {"mode": "none", "card": [], "trows": [], "style": {}}
-        self.alast = "aout"
-        self.soft = False
+        self.alast = "aout"            # 聲音最後一個標籤（M6：變速在 finish 掛勾接 atempo；沒有人動就是 aout）
+        self.soft = False              # 這次有沒有軟字幕軌（M6：變速要知道）
+
 
 def compile_pipeline(pipe, files, probes, caps, workdir, strict=True, fontsdir=None, container="mp4",
                      caption_fontsdir=None):
+    """→ {argv, total, warnings, srt_text, out, size, files}。形狀跟 render.plan() 一樣，多一個 files。"""
     import render
     from . import REGISTRY
     spec = pipe["spec"]
@@ -48,7 +61,8 @@ def compile_pipeline(pipe, files, probes, caps, workdir, strict=True, fontsdir=N
             if fn is not None:
                 fn(p, c, *args)
 
-    each("setup")
+    each("setup")                                      # 執行前的設定（M1：轉場積木在這裡告訴拼接要不要交叉淡化）
+    # ── 字幕層要不要燒（跟 plan() 開頭同一段）──
     each("text")
     mode, cues = c.text["mode"], spec["subtitles"]["cues"]
     card, trows = c.text["card"], c.text["trows"]
@@ -69,6 +83,7 @@ def compile_pipeline(pipe, files, probes, caps, workdir, strict=True, fontsdir=N
             soft_titles = [{"start": q["start"], "end": q["end"], "text": q["text"]} for q in trows]
         need_ass = False
 
+    # ── 每段 V1 ──
     for k, v in enumerate(spec["video"]):
         if not (probes.get(v["key"]) or {}).get("has_video"):
             raise render.RenderError("V1 第 %d 段讀不到影像（素材壞了或不是影片）" % (k + 1))
@@ -83,12 +98,14 @@ def compile_pipeline(pipe, files, probes, caps, workdir, strict=True, fontsdir=N
         c.idx += 1
 
     each("timeline")
+    # 迷因的相對時間（twist／end）要先在 run() 解析；沒解析就不燒，也不准靜默略過（跟 plan() 同一道）
     meme = [x for blk, p in blocks if blk.id in ("meme_captions", "white_flash") for x in (p.get("items") or [])]
     if any(not isinstance(x.get(k), float) for x in meme for k in ("start", "end")):
         raise render.RenderError("字卡／特效的時間還沒解析成秒數（要先跑 resolve_meme）")
     each("overlay")
     each("append")
 
+    # ── 字幕層：一份 subs.ass ──
     if need_ass:
         ass_path = os.path.join(workdir, "subs.ass")
         c.files[ass_path] = subs.ass(cues, card, c.W, c.H, c.t["body"], c.t["card"], burn_cues=want_burn, titles=trows,
@@ -99,13 +116,14 @@ def compile_pipeline(pipe, files, probes, caps, workdir, strict=True, fontsdir=N
         c.graph.append("[%s]%s[vout]" % (c.last, opt))
         c.last = "vout"
 
+    # ── 聲音（M1：每段交給 audio_clip、拓撲交給 mix；兩塊都是必要積木）──
     clip, mixer = _block(blocks, "audio_clip"), _block(blocks, "mix")
     if not clip or not mixer:
         raise PipelineError("聲音要有 audio_clip 與 mix 兩塊")
     alabels = ["[sil]"]
     c.graph.append(mixer[0].silence(mixer[1], c))
     fader = next((blk for blk, _p in blocks if blk.id == "audio_fade"), None)
-    aligner = _block(blocks, "dub_align")
+    aligner = _block(blocks, "dub_align")            # M6（optional）：沒開＝這一段的濾鏡跟以前一字不差
     duck = _block(blocks, "music_duck")
     lanes = {}
     for k, a in enumerate(spec["audio"]):
@@ -122,9 +140,11 @@ def compile_pipeline(pipe, files, probes, caps, workdir, strict=True, fontsdir=N
         lanes.setdefault(a.get("lane") or "A1", []).append("[a%d]" % k)
         c.idx += 1
     c.graph += mixer[0].graph(mixer[1], c, alabels, lanes, duck)
+    # M6：混完之後的整部處理（變速）。沒有積木寫 finish 就什麼都不做（argv 一字不差）
     c.soft = bool(want_soft or soft_card or soft_titles)
     each("finish")
 
+    # ── 軟字幕軌 ──
     soft_idx = None
     if want_soft or soft_card or soft_titles:
         srt_text = subs.srt(sorted((cues if want_soft else []) + soft_titles, key=lambda q: q["start"]), soft_card)
@@ -134,6 +154,7 @@ def compile_pipeline(pipe, files, probes, caps, workdir, strict=True, fontsdir=N
         soft_idx = c.idx
         c.idx += 1
 
+    # ── 輸出（M1：參數交給 encode）──
     if container not in ("mp4", "webm"):
         raise render.RenderError("不支援的輸出格式：%r" % container)
     enc = _block(blocks, "encode")
@@ -154,14 +175,21 @@ def compile_pipeline(pipe, files, probes, caps, workdir, strict=True, fontsdir=N
         result["steps"] = _segments(c, multi, soft_idx, webm, enc, out)
     return result
 
+
 def _segments(c, multi, soft_idx, webm, enc, out):
+    """有 passes＞1 的積木時切段（PB4；M1 起可以有好幾塊）：
+        ① 整條 filtergraph 照常算，輸出成無損中間檔（ffv1＋pcm 的 mkv，LGPL ffmpeg 內建）
+        ② 每一塊：量（-f null，capture 從 stderr 讀值）→ 套用；不是最後一塊就再寫一份無損中間檔（影像直接複製）
+        ③ 最後一塊套用時照原本的編碼參數輸出成片（軟字幕在這一趟才接）
+    第一塊的佔位符是 @@input_i@@ 這種（跟 PB4 一樣）；第二塊起加前綴 @@p2.input_i@@，capture 帶 prefix＝p2.。
+    中間檔放在暫存目錄（跟成片同一個），render.run 跑完照常整個刪掉。"""
     import os as _os
     import render
     argv = list(c.argv)
     cut = argv.index("-filter_complex")
     head = argv[:cut]
     srt_in = []
-    if soft_idx is not None:
+    if soft_idx is not None:                           # 軟字幕不進中間檔，最後一趟再接（它是 -filter_complex 前最後加的輸入）
         srt_in = render.in_args(_os.path.join(c.workdir, "subs.srt"), "srt")
         if head[-len(srt_in):] != srt_in:
             raise RuntimeError("切段時找不到軟字幕的輸入")
@@ -188,9 +216,11 @@ def _segments(c, multi, soft_idx, webm, enc, out):
         steps.append({"argv": last})
     return steps
 
+
 def _prefix_holes(text, prefix):
     import re
     return re.sub(r"@@([A-Za-z0-9_]+)@@", lambda m: "@@%s%s@@" % (prefix, m.group(1)), text)
+
 
 def _block(blocks, bid):
     for blk, p in blocks:
@@ -198,13 +228,16 @@ def _block(blocks, bid):
             return blk, p
     return None
 
+
 def _param(blocks, bid, name, fallback):
     for blk, p in blocks:
         if blk.id == bid and p.get(name) is not None:
             return p[name]
     return fallback
 
+
 def check_order(blocks):
+    """階段順序固定；只有 overlay 的積木之間照陣列順序。放錯階段回錯誤，不偷偷重排。"""
     from . import REGISTRY
     rank = {s: i for i, s in enumerate(STAGES)}
     prev = -1

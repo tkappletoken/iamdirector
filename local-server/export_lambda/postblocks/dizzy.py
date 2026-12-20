@@ -1,7 +1,15 @@
-from .base import Block, PipelineError, number_list, post_fx_enabled, shot_spans
+"""頭暈（P7 特效，optional＝預設關；開關 STUDIO_POST_FX）：指定的那幾鏡開頭閃一下白、畫面晃動帶點模糊、配一段心跳聲。
+
+只用 LGPL 濾鏡（split／trim／crop／scale／gblur／overlay／drawbox／aevalsrc／adelay／amix），桌面版附的 ffmpeg 也有。
+畫面：把那一段複製出來、放大一點再用正弦函數左右上下晃、輕微模糊，疊回原位置（overlay eof_action=pass：
+  那一段以外的格子原樣通過）；開頭用 drawbox 閃白 0.1 秒。
+聲音：心跳（兩下一組，每 0.8 秒一次）用 aevalsrc 合成，不用素材；在聲音混完之後（finish 掛勾）疊進去，總長不變。
+放在 overlay 階段：排在字卡、白閃前面時字卡不會跟著晃。"""
+from .base import Block, PipelineError, number_list, post_fx_enabled, shot_spans  # noqa: F401
 
 SHAKE = {"light": (0.92, 0.025), "medium": (0.9, 0.04), "strong": (0.86, 0.06)}
 BEAT = ("0.9*sin(2*PI*48*t)*exp(-30*mod(t,0.8))+0.7*sin(2*PI*42*t)*exp(-30*mod(t+0.58,0.8))")
+
 
 class Dizzy(Block):
     id = "dizzy"

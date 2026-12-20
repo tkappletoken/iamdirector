@@ -1,4 +1,6 @@
+"""聲音淡入淡出：每段頭尾 afade（串接成片的原聲 0.15 秒，接縫不會「啪」一聲）。秒數來自時間軸那一段的 fade。"""
 from .base import Block
+
 
 class AudioFade(Block):
     id = "audio_fade"

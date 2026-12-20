@@ -48,6 +48,35 @@ test('攔截：不該攔的不攔（callback、已帶 desktop=1、別的網域�
   ]) assert.equal(x.loginProvider(u, isApp), null, u);
 });
 
+test('不攔：桌面本機 YouTube 上架的授權頁（redirect_uri 回本機 127.0.0.1 的 /youtube/callback），交給系統瀏覽器', () => {
+  const auth = (redirect, extra = '') => 'https://accounts.google.com/o/oauth2/v2/auth?client_id=1&state=s&redirect_uri='
+    + encodeURIComponent(redirect) + extra;
+  for (const port of ['53123', '1', '65535']) {
+    const u = auth('http://127.0.0.1:' + port + '/youtube/callback');
+    assert.equal(x.loginProvider(u, isApp), null, u);
+    assert.equal(x.isLoopbackYoutubeAuth(new URL(u)), true, u);
+    assert.equal(policy.isSafeExternal(u), true, '不攔之後走 shell.openExternal');
+  }
+});
+
+test('照攔：redirect_uri 不是本機的 /youtube/callback 就還是雲端登入（防止借道繞過）', () => {
+  const auth = (redirect, host = 'accounts.google.com', p = '/o/oauth2/v2/auth') => 'https://' + host + p
+    + '?client_id=1&redirect_uri=' + encodeURIComponent(redirect);
+  for (const u of [
+    auth('https://iamdirector.app/auth/google/callback'),
+    auth('http://localhost:5000/youtube/callback'),
+    auth('http://127.0.0.1.evil.com:5000/youtube/callback'),
+    auth('https://127.0.0.1:5000/youtube/callback'),
+    auth('http://127.0.0.1:5000/youtube/callback/x'),
+    auth('http://127.0.0.1:5000/auth/google/callback'),
+    auth('http://127.0.0.1/youtube/callback'),
+    auth('http://u:p@127.0.0.1:5000/youtube/callback'),
+    auth('http://127.0.0.1:5000/youtube/callback?next=1'),
+    auth('http://127.0.0.1:5000/youtube/callback', 'accounts.google.com', '/signin/oauth'),
+    'https://accounts.google.com/o/oauth2/v2/auth?client_id=1',
+  ]) assert.equal(x.loginProvider(u, isApp), 'google', u);
+});
+
 test('交給瀏覽器的網址：desktop=1＋challenge，只轉站內 next', () => {
   const u = new URL(x.externalStartUrl(PROD, 'google', 'C'.repeat(43), 'https://iamdirector.app/auth/google?next=/w/9&evil=1'));
   assert.equal(u.origin + u.pathname, 'https://iamdirector.app/auth/google');

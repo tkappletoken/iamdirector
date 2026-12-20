@@ -1,3 +1,13 @@
+"""ComfyUI 現成範例（影片分析報告 P4，使用者 11-30 選 C）：把使用者自己的工作流組成一份供應商模組。
+
+使用者在 ComfyUI 用「Export (API)」存出工作流 JSON（API 格式：{"節點 id": {"class_type", "inputs"}}），
+再指定哪個節點的哪個欄位對應提示詞、參考圖、秒數、種子（例如 {"prompt": "6.text", "seed": "3.seed"}）。
+對應到的欄位換成 {"$from": "$.prompt", "default": 原本的值}：送件有給就用給的，沒給就保留工作流原本的值。
+
+組出來的模組只連 127.0.0.1:<連接埠>（local＝true、不用金鑰），送件 /prompt、查結果 /history、取回 /view；
+之後照 P5 的匯入規則走（provider_flow.Flow.comfyui → import_）：存成草稿、預設停用，試打成功才能存。
+只用標準庫。
+"""
 import copy
 
 from provider_decl import ModuleError
@@ -25,6 +35,7 @@ ERRORS = [
      "msg": "ComfyUI 的佇列等太久還沒做完：可能前面還有別的工作或卡住了，請到 ComfyUI 的佇列（Queue）看一下"},
 ]
 
+
 def _ops(modality):
     out = "$.{id}.outputs.*.*[0]."
     return {modality: {
@@ -37,7 +48,9 @@ def _ops(modality):
         "fetch": {"method": "GET", "path": "/view",
                   "query": {"filename": "{filename}", "subfolder": "{subfolder}", "type": "{type}"}}}}
 
+
 def build(workflow, mapping, port=DEFAULT_PORT, pid="comfyui", modality="image"):
+    """工作流＋欄位對應＋連接埠 → 模組 JSON。寫錯就丟 ModuleError（逐條列出）。不改呼叫端的工作流。"""
     errs = []
     if not (isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535):
         errs.append("連接埠要是 1–65535 的整數（ComfyUI 預設 %d）" % DEFAULT_PORT)
@@ -76,7 +89,9 @@ def build(workflow, mapping, port=DEFAULT_PORT, pid="comfyui", modality="image")
                         "modality": modality, "params": {"workflow": wf}}],
             "ops": _ops(modality), "errors": copy.deepcopy(ERRORS)}
 
+
 def unmap(doc):
+    """build 的反向：{"workflow", "map", "port", "modality"}；不是 ComfyUI 範例組出來的回 None。"""
     try:
         m = doc["models"][0]
         wf = copy.deepcopy(m["params"]["workflow"])
