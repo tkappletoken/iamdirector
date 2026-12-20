@@ -165,5 +165,10 @@
         "to": "THIRD_PARTY_NOTICES.md"
       }
     ]
+  },
+  "overrides": {
+    "@electron/osx-sign": {
+      "isbinaryfile": "5.0.7"
+    }
   }
 }
