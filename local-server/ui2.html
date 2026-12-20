@@ -1183,12 +1183,12 @@ pre.err { color:var(--ng); }
           <button type="button" id="srvFlags5Relaunch" class="ghost" hidden style="margin-top:6px">重新開啟 App 套用</button>
         </div>
         <!-- SERVER-FLAGS-5:END -->
-        <!-- 本機伺服器的功能開關第六批（YouTube 上架與投稿包）：同一條（桌面殼的 serverFlags）；殼認得那個名字才畫，舊殼整塊不出現。預設關 -->
+        <!-- 本機伺服器的功能開關第六批（YouTube 上架與投稿包）：同一條（桌面殼的 serverFlags）；殼認得那個名字才畫，舊殼整塊不出現。桌面預設開（使用者 12-21） -->
         <div id="srvFlags6Wrap" hidden style="margin-top:14px">
           <div class="printed" style="font-weight:600">上架與投稿（測試中）</div>
           <div class="chk" id="sfLocalYoutubeRow" hidden style="margin-top:6px"><input type="checkbox" id="sfLocalYoutube"><label for="sfLocalYoutube">上架 YouTube<span class="note"> · 用你自己的 Google 用戶端，把匯出成品或成片上傳到你的頻道；不花錢</span></label></div>
           <div class="chk" id="sfLocalPitchRow" hidden style="margin-top:6px"><input type="checkbox" id="sfLocalPitch"><label for="sfLocalPitch">投稿包<span class="note"> · 把匯出成品打包成短劇平台的投稿包（成片、字幕、作品資料、規格檢查）；不花錢</span></label></div>
-          <div class="hint" id="srvFlags6Note">預設關。改了要重新開啟 App 才生效。</div>
+          <div class="hint" id="srvFlags6Note">改了要重新開啟 App 才生效。</div>
           <button type="button" id="srvFlags6Relaunch" class="ghost" hidden style="margin-top:6px">重新開啟 App 套用</button>
         </div>
         <!-- SERVER-FLAGS-6:END -->
@@ -7220,7 +7220,9 @@ document.addEventListener('keydown', e => {
     // 是開發用語，畫面上一律說「連不上」，細節放進 dataset.debug。
     const raw = conn.textContent.replace(/^●\s*/, '');
     // 本機模式那句（「用你自己的 API 金鑰生成，作品存在這台電腦…」）一樣是下一步，原樣留著（11-16 F1）
-    const head = good ? '已連線' : /付款與金鑰|作品存在這台電腦/.test(raw) ? raw : /等平台開通本站點數/.test(raw) ? raw : '連不上';
+    // 12-21：開頁到 loadModels 回來之前是初始的「檢查連線中」，不是連不上（桌面版重開時閃約 3 秒「連不上」）
+    const head = good ? '已連線' : raw === '檢查連線中' ? raw
+      : /付款與金鑰|作品存在這台電腦/.test(raw) ? raw : /等平台開通本站點數/.test(raw) ? raw : '連不上';
     const extra = [];
     // ⚠ 這裡曾經多接一句「N 項未搬」（提案的模擬圖上有），2026-09-08 拿掉。
     //   兩個理由，第二個是量出來的：
