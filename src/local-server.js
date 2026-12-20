@@ -43,13 +43,16 @@ function devFfmpegDir({ appRoot, arch, platform, exists }) {
 // Provider modules (plan api_fe38d0 P3, default off): STUDIO_PROVIDER_MODULES lets the external Agent build provider
 // modules by chat (its trial call spends one cheapest job on the user's own key, capped); STUDIO_PROVIDER_LOCAL is
 // "allow local generation tools" (ComfyUI-style modules, loopback only).
-// YouTube publishing and pitch packages (default off): STUDIO_LOCAL_YOUTUBE uploads to the user's channel with their
-// own Google OAuth client (kept in the keystore as source "youtube"); STUDIO_LOCAL_PITCH zips local exports.
+// YouTube publishing and pitch packages (on by default, like the web site): STUDIO_LOCAL_YOUTUBE uploads to the user's
+// channel with their own Google OAuth client (kept in the keystore as source "youtube"); STUDIO_LOCAL_PITCH zips local
+// exports. The server turns these two on by itself (studio_local.desktop_defaults), so turning one off sends "off".
 const SERVER_FLAGS = Object.freeze(['STUDIO_TTS_FIRST', 'STUDIO_VOICE_LINE', 'STUDIO_LIPSYNC_SHOT',
   'STUDIO_LOCAL_BLOCKING_SYNC', 'STUDIO_WORK_FRAMES', 'STUDIO_MUTE_MODEL_AUDIO', 'STUDIO_UI_V2_CHAT',
   'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE', 'STUDIO_PROVIDER_MODULES', 'STUDIO_PROVIDER_LOCAL',
   'STUDIO_LOCAL_YOUTUBE', 'STUDIO_LOCAL_PITCH']);
-const DEFAULT_ON = Object.freeze(['SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE']);
+const DEFAULT_ON = Object.freeze(['SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE', 'STUDIO_LOCAL_YOUTUBE', 'STUDIO_LOCAL_PITCH']);
+// Names the server itself defaults on for the desktop: leaving one out would not turn it off, so off is sent as "off".
+const SERVER_DEFAULT_ON = Object.freeze(['STUDIO_LOCAL_YOUTUBE', 'STUDIO_LOCAL_PITCH']);
 
 // settings.json value -> { NAME: boolean } for exactly the whitelisted names
 // (missing/invalid = the default: true for DEFAULT_ON, false for the rest).
@@ -73,7 +76,10 @@ function serverEnv(parent, flags, { platform = process.platform, caFile = null }
     IMAGE_RECOVER: parent.IMAGE_RECOVER || 'shadow' };
   if (platform === 'win32' && caFile) env.SSL_CERT_FILE = caFile;
   const on = pickFlags(flags);
-  for (const k of SERVER_FLAGS) if (on[k]) env[k] = 'on';
+  for (const k of SERVER_FLAGS) {
+    if (on[k]) env[k] = 'on';
+    else if (SERVER_DEFAULT_ON.includes(k)) env[k] = 'off';
+  }
   return env;
 }
 
@@ -207,4 +213,4 @@ function gatewayOverride(value, isPackaged) {
   return /^http:\/\/127\.0\.0\.1:\d{1,5}\/[A-Za-z0-9/_-]*$/.test(value) ? value : null;
 }
 
-module.exports = { READY_SLOW_MS, READY_TIMEOUT_MS, resolveRuntime, serverEnv, pickFlags, SERVER_FLAGS, DEFAULT_ON, start, needsToken, gatewayOverride, TOKEN_HEADER: 'X-Local-Token' };
+module.exports = { READY_SLOW_MS, READY_TIMEOUT_MS, resolveRuntime, serverEnv, pickFlags, SERVER_FLAGS, DEFAULT_ON, SERVER_DEFAULT_ON, start, needsToken, gatewayOverride, TOKEN_HEADER: 'X-Local-Token' };
