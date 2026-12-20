@@ -62,51 +62,44 @@ def sfx_on():
     return (os.environ.get(SFX_ENV) or "").strip().lower() == "on"
 
 
-# 觸發詞：動作的文字裡出現這些詞才配那一支（音效庫的標籤是給人搜尋用的，太寬：「街燈在玻璃上」會配到玻璃碎裂）。
-# 只收動作與情緒類；id 一定要在 sfx_library.json 裡（tests/test_auto_sfx.py 守）
-SFX_CUES = {
-    "door-open": ("推門", "推開門", "開門", "打開門", "推開店門"),
-    "door-close": ("關門", "關上門", "甩上門"),
-    "door-knock": ("敲門", "敲了敲門"),
-    "running": ("奔跑", "跑步", "跑向", "跑過", "衝向"),
-    "car-skid": ("急剎", "急煞", "緊急煞車"),
-    "car-horn": ("按喇叭", "喇叭聲"),
-    "bus-brake": ("公車剎車", "公車煞車", "公車停下"),
-    "glass-break": ("打破玻璃", "玻璃碎", "摔碎", "打碎", "砸碎"),
-    "punch": ("揮拳", "一拳", "出拳", "打了他"),
-    "body-fall": ("跌倒", "摔倒", "倒在地", "倒地"),
-    "page-turn": ("翻書", "翻頁", "翻開書"),
-    "phone-vibrate": ("手機震動", "收到訊息", "訊息通知"),
-    "phone-ring": ("電話響", "鈴聲響", "手機響"),
-    "water-pour": ("倒水", "倒茶", "倒咖啡"),
-    "light-switch": ("開燈", "關燈"),
-    "camera-shutter": ("拍照", "按下快門"),
-    "typing": ("打字", "敲鍵盤"),
-    "heartbeat": ("心跳",),
-    "gasp": ("倒抽一口氣", "驚呼"),
-    "sigh": ("嘆氣", "嘆了口氣"),
-    "ding": ("門鈴",),
-    "applause": ("歡呼",),
-    "cheer": ("鼓掌",),
-}
+SFX_MIN_CUE = 2                   # 觸發詞至少兩個字：單字（「門」「水」）太寬，會配錯
+
+
+def _cues(it):
+    """一支音效的觸發詞：有 cues 用 cues（來源那一層給的），沒有就用它的標籤（使用者自己標的）。"""
+    got = it.get("cues")
+    if not isinstance(got, (list, tuple)):
+        got = it.get("tags") or ()
+    return [c for c in got if isinstance(c, str) and len(c.strip()) >= SFX_MIN_CUE]
 
 
 def sfx_pick(text, items):
-    """一段動作的文字 → 最合的那一支音效 id；沒有或打平（看不出是哪一支）回 None。
-    只看 SFX_CUES：命中的觸發詞越長越優先（「倒抽一口氣」勝過「倒水」不會同時命中的情況下也一樣），打平就不放。
-    items 是音效清單（只配清單裡有、而且是動作或情緒類的）。"""
+    """一段動作的文字 → 最合的那一支音效 id；沒有或看不出是哪個動作回 None。
+
+    items 是「可用音效清單」：每支至少有 id，觸發詞見 _cues()；音效從哪裡來由呼叫的那一層決定，這裡不寫死任何來源。
+    有分類（cat）的只配動作與情緒類（環境音、轉場不自動放）；沒分類的（使用者自己的）都可以。
+    規則：命中的觸發詞越長越優先；最長的有兩個不同的詞（「推門又關門」）＝看不出是哪個動作，不放；
+    同一個詞有好幾支時，origin＝"mine"（使用者自己的）優先，其餘照清單順序。"""
     t = str(text or "")
-    have = {it.get("id") for it in items or () if isinstance(it, dict) and it.get("cat", it.get("category")) in SFX_CATS}
-    best, top, tie = None, 0, False
-    for sid, cues in SFX_CUES.items():
-        if sid not in have:
+    top, hits = 0, []
+    for it in items or ():
+        if not isinstance(it, dict) or not isinstance(it.get("id"), str) or not SFX_ID.match(it["id"]):
             continue
-        score = max((len(c) for c in cues if c in t), default=0)
-        if score > top:
-            best, top, tie = sid, score, False
-        elif score and score == top:
-            tie = True
-    return None if tie or not best else best
+        cat = it.get("cat", it.get("category"))
+        if cat is not None and cat not in SFX_CATS:
+            continue
+        got = [c for c in _cues(it) if c in t]
+        if not got:
+            continue
+        cue = max(got, key=len)
+        if len(cue) > top:
+            top, hits = len(cue), [(cue, it)]
+        elif len(cue) == top:
+            hits.append((cue, it))
+    if not hits or len({c for c, _ in hits}) > 1:
+        return None
+    mine = [it for _, it in hits if it.get("origin") == "mine"]
+    return (mine or [it for _, it in hits])[0]["id"]
 
 
 def sfx_ops(prompt, seconds, dur, at, items):

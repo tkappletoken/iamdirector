@@ -31,6 +31,8 @@ FILES = (
     "outpaint.py",                                   # 畫面外擴（本機 /api/image-outpaint 用到才載入）
     "job_timings.py",                                # 實際耗時 → 預估等待時間（STUDIO_ETA_HINT）
     "auto_edit.py",                                  # 一鍵粗剪與剪輯指令（STUDIO_AUTO_EDIT）
+    "my_sfx.py",                                     # 我的音效（匯入、改名、標籤、刪除）
+    "sfx_providers.py",                              # 串接外部音效庫（使用者自己的金鑰）
     "line_timing.py",                                # 分鏡分段秒數與台詞提醒（STUDIO_LINE_TIMING）
     "scene_angles.py",                               # 場景表的多角度與全景（STUDIO_SCENE_ANGLES）
     "sfx_library.py", "sfx_library.json",            # 音效庫與配樂對拍（STUDIO_SFX_LIBRARY）；音檔讀 STUDIO_SFX_DIR，不在這份清單

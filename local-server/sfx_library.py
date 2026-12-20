@@ -43,6 +43,41 @@ WORK_FPS = 50                          # 運算一律降到每秒 50 格：輸�
 TEMPO_SECONDS = 60                     # 速度只用前 60 秒算自相關（O(n×拍長)）；逐拍追蹤是線性的，照舊跑整段
 
 
+# 自動配音效的觸發詞（auto_edit 的「可用音效清單」裡每支的 cues）：動作文字出現這些詞才配那一支。
+# 音效庫的標籤是給人搜尋用的，太寬（「街燈在玻璃上」會配到玻璃碎裂），所以另外列。只收動作與情緒類，
+# id 一定要在 sfx_library.json（tests/test_auto_sfx.py 守）。這份是平台音效庫自己的；共用的 auto_edit 不寫死任何來源
+CUES = {
+    "door-open": ("推門", "推開門", "開門", "打開門", "推開店門"),
+    "door-close": ("關門", "關上門", "甩上門"),
+    "door-knock": ("敲門", "敲了敲門"),
+    "running": ("奔跑", "跑步", "跑向", "跑過", "衝向"),
+    "car-skid": ("急剎", "急煞", "緊急煞車"),
+    "car-horn": ("按喇叭", "喇叭聲"),
+    "bus-brake": ("公車剎車", "公車煞車", "公車停下"),
+    "glass-break": ("打破玻璃", "玻璃碎", "摔碎", "打碎", "砸碎"),
+    "punch": ("揮拳", "一拳", "出拳", "打了他"),
+    "body-fall": ("跌倒", "摔倒", "倒在地", "倒地"),
+    "page-turn": ("翻書", "翻頁", "翻開書"),
+    "phone-vibrate": ("手機震動", "收到訊息", "訊息通知"),
+    "phone-ring": ("電話響", "鈴聲響", "手機響"),
+    "water-pour": ("倒水", "倒茶", "倒咖啡"),
+    "light-switch": ("開燈", "關燈"),
+    "camera-shutter": ("拍照", "按下快門"),
+    "typing": ("打字", "敲鍵盤"),
+    "heartbeat": ("心跳",),
+    "gasp": ("倒抽一口氣", "驚呼"),
+    "sigh": ("嘆氣", "嘆了口氣"),
+    "ding": ("門鈴",),
+    "applause": ("歡呼",),
+    "cheer": ("鼓掌",),
+}
+
+
+def auto_items(items):
+    """給 auto_edit.rough_cut 的可用音效清單：catalog 的 items 補上 CUES（沒列觸發詞的那幾支 cues 是空的＝不自動配）。"""
+    return [dict(it, cues=list(CUES.get(it.get("id"), ()))) for it in items or ()]
+
+
 class SfxError(Exception):
     def __init__(self, code, msg):
         super().__init__(msg)

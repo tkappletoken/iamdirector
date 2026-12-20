@@ -36108,6 +36108,15 @@ function agFilmModel(st, items) {
     if (pane.querySelector('.sfx-lib')) return;
     const box = h('section', 'sfx-lib');
     box.setAttribute('aria-label', '音效庫');
+    box.append(h('h4', '', '音效庫'));
+    const paint = libInto(box);
+    const empty = pane.querySelector('.cv-audio-empty');
+    if (empty) empty.hidden = true;                 // 藏，不刪
+    pane.prepend(box);
+    paint();
+  }
+  // 平台音效庫的清單（搜尋、分類、試聽、拖放）：網頁版的音效庫本身，也是網頁版「我的音效」開著時的「平台音效庫」分頁
+  function libInto(box) {
     const q = h('input');
     q.type = 'search'; q.placeholder = '搜尋：剎車、雨聲、心跳…'; q.setAttribute('aria-label', '搜尋音效');
     const chips = h('div', 'sfx-chips');
@@ -36154,17 +36163,350 @@ function agFilmModel(st, items) {
       });
     }
     q.addEventListener('input', paint);
-    box.append(h('h4', '', '音效庫'), q, chips,
+    box.append(q, chips,
       h('p', 'sfx-hint', '拖到時間軸就會放上去；可以放心用在上架的影片。有配樂時會對齊最近的重拍，按住 Alt（Mac 是 Option）可以自由擺放。'), list);
+    return paint;
+  }
+  /* ───────────── 桌面版：我的音效＋串接（manifest 的 sfx.mine；網頁版沒有這個鍵，走上面的 mount） ─────────────
+   * 我的音效：匯入檔案／資料夾（wav、mp3、ogg、m4a，存在本機）、改名、標籤（自動配音效靠標籤比對動作）、刪除（askDelete）。
+   * 串接：用自己的金鑰接外部音效庫（清單照伺服器的註冊表），搜尋後「加入我的音效」，授權跟著存。 */
+  const EXT = /\.(wav|mp3|ogg|m4a)$/i, MAX_MB = 30;
+  function mineCss() {
+    const s = document.createElement('style');
+    s.textContent = [
+      '.sfx-tabs{display:flex;gap:6px;margin-bottom:10px}',
+      '.sfx-tabs button{width:auto;min-height:32px;padding:4px 14px;border-radius:8px;border:1px solid var(--edge2);background:transparent;color:var(--pencil);font-size:var(--fs-s)}',
+      '.sfx-tabs button[aria-selected=true]{border-color:var(--rolling);color:var(--rolling)}',
+      '.sfx-acts{display:flex;gap:8px;margin-bottom:10px}',
+      '.sfx-acts button{flex:none;white-space:nowrap;width:auto;min-height:32px;padding:4px 12px;font-size:var(--fs-s)}',
+      '.sfx-row.mine{grid-template-columns:32px 1fr 40px 56px;cursor:grab}',
+      '.sfx-row.mine .nm{background:none;border:0;padding:0;text-align:left;width:auto;min-height:0;border-radius:0;cursor:text}',
+      '.sfx-row.mine input{min-height:28px;padding:2px 6px;font-size:var(--fs-s)}',
+      '.sfx-row.mine .del{width:auto;min-height:28px;padding:2px 8px;border-radius:6px;background:transparent;border:1px solid var(--edge2);color:var(--pencil);font-size:12px}',
+      '.sfx-tags{grid-column:2/5;display:flex;flex-wrap:wrap;gap:4px;align-items:center}',
+      '.sfx-tags span{padding:1px 8px;border-radius:999px;border:1px solid var(--edge2);color:var(--pencil);font-size:12px}',
+      '.sfx-tags span button{width:auto;min-height:0;padding:0 0 0 4px;background:none;border:0;color:var(--faint);font-size:12px;border-radius:0}',
+      '.sfx-tags .add{width:auto;min-height:22px;padding:0 8px;border-radius:999px;background:transparent;border:1px dashed var(--edge2);color:var(--faint);font-size:12px}',
+      '.sfx-tags input{width:90px;min-height:22px;padding:0 6px;font-size:12px}',
+      '.sfx-tags .lic{border-style:dashed;color:var(--faint)}',
+      '.sfx-prov{padding:10px;border:1px solid var(--edge);border-radius:8px;background:var(--ink);margin-bottom:10px}',
+      '.sfx-prov h5{margin:0 0 8px;font:600 var(--fs-s)/1.3 inherit;color:var(--paper)}',
+      '.sfx-prov .k{display:flex;gap:6px;margin-bottom:8px}',
+      '.sfx-prov .k{align-items:center}',
+      '.sfx-row.shop{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      '.sfx-row.shop .nm{flex:1;min-width:6em}',
+      '.sfx-row.shop .note{flex-basis:100%;order:3}',
+      '.sfx-row.shop.pack{border-color:var(--accent,#6FB7E8)}',
+      '.sfx-row.shop .buy{flex:none;white-space:nowrap;width:auto;min-height:32px;padding:4px 12px;font-size:var(--fs-s)}',
+      '.sfx-prov .k input{flex:1;min-width:0}',
+      '.sfx-prov .k button{flex:none;white-space:nowrap;width:auto;min-height:32px;padding:4px 12px;font-size:var(--fs-s)}',
+      '.sfx-res{display:grid;grid-template-columns:1fr auto;gap:2px 8px;align-items:center;padding:6px 8px;border:1px solid var(--edge);border-radius:8px}',
+      '.sfx-res .nm{color:var(--paper);font-size:var(--fs-s);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.sfx-res .meta{grid-column:1;color:var(--faint);font-size:12px}',
+      '.sfx-res button{grid-row:1/3;grid-column:2;width:auto;min-height:30px;padding:3px 10px;font-size:12px}'
+    ].join('');
+    document.head.append(s);
+  }
+  function readData(f) {
+    return new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => bad(r.error); r.readAsDataURL(f); });
+  }
+  function mineMount(tries) {
+    const pane = document.getElementById('pane-audio');
+    if (!pane) { if (tries < 40) setTimeout(() => mineMount(tries + 1), 250); return; }
+    if (pane.querySelector('.sfx-lib')) return;
+    mineCss();
+    LIB.mine_items = LIB.mine_items || [];
+    const box = h('section', 'sfx-lib');
+    box.setAttribute('aria-label', '音效庫');
+    const tabs = h('div', 'sfx-tabs');
+    tabs.setAttribute('role', 'tablist');
+    const body = h('div');
+    let tab = 'mine';
+    [['mine', '我的音效'], ['link', '串接']].concat(LIB.store ? [['shop', '商城']] : LIB.platform ? [['lib', '平台音效庫']] : []).forEach(([k, label]) => {
+      const b = h('button', '', label);
+      b.type = 'button';
+      b.setAttribute('role', 'tab');
+      b.dataset.tab = k;
+      b.setAttribute('aria-selected', String(k === tab));
+      b.onclick = () => { tab = k; tabs.querySelectorAll('button').forEach(x => x.setAttribute('aria-selected', String(x === b))); draw(); };
+      tabs.append(b);
+    });
+    function draw() { stop(); body.textContent = ''; if (tab === 'mine') drawMine(); else if (tab === 'lib') libInto(body)(); else if (tab === 'shop') drawShop(); else drawLink(); }
+
+    /* 商城（網頁版；STUDIO_SFX_STORE）：用本站點數買平台音效，買到的送進「我的音效」。
+     * 購買按兩下：第一下變成「確定用 N 點買？」，4 秒內再按才送（不用原生 confirm）。每一次購買帶一個新的編號，重送不重扣。 */
+    const newToken = () => {
+      const b = new Uint8Array(16); crypto.getRandomValues(b); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+      const x = Array.from(b, v => v.toString(16).padStart(2, '0')).join('');
+      return x.slice(0, 8) + '-' + x.slice(8, 12) + '-' + x.slice(12, 16) + '-' + x.slice(16, 20) + '-' + x.slice(20);
+    };
+    let SHOP = null;
+    async function loadShop() {
+      const r = await fetch('/api/shop').then(x => x.json().then(d => ({ ok: x.ok, d }))).catch(e => ({ ok: false, d: e }));
+      if (!r.ok) { SHOP = { error: errMsg(r.d) }; return; }
+      SHOP = { products: r.d.products || [] };
+    }
+    function got(d) {
+      (d.delivered || []).forEach(it => { if (!LIB.mine_items.some(x => x.id === it.id)) LIB.mine_items.push(it); });
+      if (d.deliver_error) say('買好了，但還沒放進我的音效：' + d.deliver_error + '。可以按「取回」再試。');
+    }
+    function drawShop() {
+      if (!SHOP) { body.append(h('div', 'sfx-empty', '讀取中…')); loadShop().then(() => { if (tab === 'shop') draw(); }); return; }
+      if (SHOP.error) { body.append(h('div', 'sfx-empty', SHOP.error)); return; }
+      const list = h('div', 'sfx-list');
+      body.append(h('p', 'sfx-hint', '用本站點數買下，就會放進「我的音效」，可以用在上架的影片。'), list);
+      if (!SHOP.products.length) { list.append(h('div', 'sfx-empty', '商城還沒有商品')); return; }
+      SHOP.products.forEach(p => {
+        const r = h('div', 'sfx-row shop' + (p.kind === 'pack' ? ' pack' : ''));
+        r.dataset.sku = p.sku;
+        if (p.sfx_id) {
+          const play = h('button', '', '▶'); play.type = 'button'; play.setAttribute('aria-label', '試聽 ' + p.title);
+          play.onclick = () => {
+            if (playing === r) return stop();
+            stop();
+            player.src = fileUrl(p.sfx_id);
+            player.play().then(() => { playing = r; r.classList.add('playing'); play.textContent = '■'; })
+              .catch(e => say('播不出來：' + errMsg(e)));
+          };
+          r.append(play);
+        }
+        r.append(h('span', 'nm', p.kind === 'pack' ? p.title + '（' + p.count + ' 支）' : p.title));
+        const b = h('button', 'buy'); b.type = 'button';
+        if (p.owned) {
+          b.textContent = '取回';
+          b.title = '已經擁有：再放進我的音效一次，不扣點';
+          b.onclick = async () => {
+            b.disabled = true;
+            const a = await post('/api/shop/claim', { sku: p.sku });
+            b.disabled = false;
+            if (!a.ok) { say('取不回來：' + errMsg(a.d)); return; }
+            got(a.d);
+            say((a.d.delivered || []).length ? '已放進我的音效' : '我的音效裡已經有了', true);
+          };
+          r.append(h('span', 'meta', '已擁有'), b);
+        } else {
+          const label = p.pay + ' 點';
+          b.textContent = label;
+          let armed = 0, token = null;
+          b.onclick = async () => {
+            if (!armed) {
+              armed = setTimeout(() => { armed = 0; b.textContent = label; }, 4000);
+              b.textContent = '確定用 ' + p.pay + ' 點買？';
+              return;
+            }
+            clearTimeout(armed); armed = 0;
+            token = token || newToken();            // 同一次購買重按（網路斷了重送）用同一個編號：不重扣
+            b.disabled = true; b.textContent = '購買中…';
+            const a = await post('/api/shop/buy', { sku: p.sku, token: token });
+            b.disabled = false;
+            if (!a.ok) { b.textContent = label; say('沒有買成：' + errMsg(a.d)); if (a.d && a.d.code) token = null; return; }   // 商城明確拒絕才換編號；連不上就留著，重按不重扣
+            token = null;
+            got(a.d);
+            say('買好了：' + p.title + '（' + a.d.paid + ' 點）', true);
+            await loadShop();
+            if (tab === 'shop') draw();
+          };
+          if (p.pay !== p.price) r.append(h('span', 'meta note', '原價 ' + p.price + ' 點，扣掉已擁有的'));
+          r.append(b);
+        }
+        list.append(r);
+      });
+    }
+
+    /* 我的音效 */
+    const pickFiles = h('input'); pickFiles.type = 'file'; pickFiles.multiple = true; pickFiles.accept = '.wav,.mp3,.ogg,.m4a,audio/*'; pickFiles.hidden = true;
+    const pickDir = h('input'); pickDir.type = 'file'; pickDir.multiple = true; pickDir.hidden = true; pickDir.setAttribute('webkitdirectory', '');
+    async function importFiles(files) {
+      const list = Array.from(files || []).filter(f => EXT.test(f.name));
+      let added = 0, same = 0, bad = 0;
+      for (const f of list) {
+        if (f.size > MAX_MB * 1024 * 1024) { bad++; continue; }
+        let data;
+        try { data = await readData(f); } catch (e) { bad++; continue; }
+        const r = await post('/api/my-sfx/import', { name: f.name, data: data });
+        if (!r.ok || !r.d.item) { bad++; if (list.length === 1) say('匯入不了：' + errMsg(r.d)); continue; }
+        if (r.d.created) { LIB.mine_items.push(r.d.item); added++; } else same++;
+      }
+      if (!list.length) say('沒有可以匯入的音效檔（wav、mp3、ogg、m4a）');
+      else say('匯入 ' + added + ' 支' + (same ? '，' + same + ' 支已經有了' : '') + (bad ? '，' + bad + ' 支匯入不了' : ''), !bad);
+      if (tab === 'mine') draw();
+    }
+    pickFiles.onchange = () => { importFiles(pickFiles.files); pickFiles.value = ''; };
+    pickDir.onchange = () => { importFiles(pickDir.files); pickDir.value = ''; };
+    async function save(it, patch) {
+      const r = await post('/api/my-sfx/update', Object.assign({ id: it.id }, patch));
+      if (!r.ok || !r.d.item) { say('沒有存到：' + errMsg(r.d)); return false; }
+      Object.assign(it, r.d.item);
+      return true;
+    }
+    function drawMine() {
+      const acts = h('div', 'sfx-acts');
+      const bf = h('button', '', '匯入檔案'); bf.type = 'button'; bf.onclick = () => pickFiles.click();
+      const bd = h('button', '', '匯入資料夾'); bd.type = 'button'; bd.onclick = () => pickDir.click();
+      acts.append(bf, bd, pickFiles, pickDir);
+      const q = h('input'); q.type = 'search'; q.placeholder = '搜尋名稱或標籤'; q.setAttribute('aria-label', '搜尋我的音效');
+      const list = h('div', 'sfx-list');
+      body.append(acts, q, h('p', 'sfx-hint', '拖到時間軸就會放上去。標籤寫動作（例如「推門」「打字」），一鍵粗剪會照標籤自動配音效。'), list);
+      function paint() {
+        stop();
+        list.textContent = '';
+        const words = q.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        const items = LIB.mine_items.filter(it => words.every(w => (it.name + ' ' + (it.tags || []).join(' ')).toLowerCase().indexOf(w) >= 0));
+        if (!items.length) { list.append(h('div', 'sfx-empty', LIB.mine_items.length ? '找不到符合的音效' : '還沒有音效。匯入檔案或資料夾，或到「串接」搜尋。')); return; }
+        items.forEach(it => list.append(row(it, paint)));
+      }
+      q.addEventListener('input', paint);
+      paint();
+    }
+    function row(it, repaint) {
+      const r = h('div', 'sfx-row mine');
+      r.draggable = true;
+      r.dataset.id = it.id;
+      const play = h('button', '', '▶');
+      play.type = 'button';
+      play.setAttribute('aria-label', '試聽 ' + it.name);
+      play.onclick = () => {
+        if (playing === r) return stop();
+        stop();
+        player.src = fileUrl(it.id);
+        player.play().then(() => { playing = r; r.classList.add('playing'); play.textContent = '■'; })
+          .catch(e => say('播不出來：' + errMsg(e)));
+      };
+      const nm = h('button', 'nm', it.name);
+      nm.type = 'button';
+      nm.title = '點一下改名';
+      nm.onclick = () => {
+        const inp = h('input'); inp.value = it.name; inp.setAttribute('aria-label', '音效名稱'); inp.maxLength = 60;
+        let done = false;
+        const fin = async ok => {
+          if (done) return; done = true;
+          const v = inp.value.trim();
+          if (ok && v && v !== it.name) await save(it, { name: v });
+          repaint();
+        };
+        inp.addEventListener('keydown', e => { if (e.key === 'Enter') fin(true); if (e.key === 'Escape') fin(false); });
+        inp.addEventListener('blur', () => fin(true));
+        nm.replaceWith(inp); inp.focus(); inp.select();
+      };
+      const del = h('button', 'del', '刪除');
+      del.type = 'button';
+      del.onclick = async () => {
+        if (!(await askDelete({ title: '刪除這個音效？', note: '「' + it.name + '」會從我的音效移除；已經放在時間軸上的不受影響。', ok: '刪除' }))) return;
+        const res = await post('/api/my-sfx/delete', { id: it.id });
+        if (!res.ok) { say('刪不掉：' + errMsg(res.d)); return; }
+        const i = LIB.mine_items.indexOf(it); if (i >= 0) LIB.mine_items.splice(i, 1);
+        repaint();
+      };
+      const tags = h('div', 'sfx-tags');
+      (it.tags || []).forEach(t => {
+        const c = h('span', '', t);
+        const x = h('button', '', '×'); x.type = 'button'; x.setAttribute('aria-label', '移除標籤 ' + t);
+        x.onclick = async () => { if (await save(it, { tags: it.tags.filter(v => v !== t) })) repaint(); };
+        c.append(x); tags.append(c);
+      });
+      const add = h('button', 'add', '＋標籤'); add.type = 'button';
+      add.onclick = () => {
+        const inp = h('input'); inp.placeholder = '例如：推門'; inp.maxLength = 20; inp.setAttribute('aria-label', '新增標籤');
+        let done = false;
+        const fin = async ok => {
+          if (done) return; done = true;
+          const v = inp.value.trim();
+          if (ok && v) await save(it, { tags: (it.tags || []).concat(v.split(/[,，、\s]+/).filter(Boolean)) });
+          repaint();
+        };
+        inp.addEventListener('keydown', e => { if (e.key === 'Enter') fin(true); if (e.key === 'Escape') fin(false); });
+        inp.addEventListener('blur', () => fin(true));
+        add.replaceWith(inp); inp.focus();
+      };
+      tags.append(add);
+      if (it.license) { const l = h('span', 'lic', it.license + (it.author ? ' · ' + it.author : '')); l.title = it.source_url || ''; tags.append(l); }
+      r.append(play, nm, h('span', 'sec', fmt(it.seconds)), del, tags);
+      r.addEventListener('dragstart', e => { e.dataTransfer.setData('text/plain', 'sfx:' + it.id); e.dataTransfer.effectAllowed = 'copy'; });
+      return r;
+    }
+
+    /* 串接 */
+    function drawLink() {
+      (LIB.providers || []).forEach(p => body.append(provCard(p)));
+    }
+    function provCard(p) {
+      const card = h('div', 'sfx-prov');
+      card.dataset.provider = p.id;
+      card.append(h('h5', '', p.label));
+      const k = h('div', 'k');
+      if (p.last4) {
+        k.append(h('span', 'sfx-hint', '已存 ••••' + p.last4));
+        const rm = h('button', '', '移除'); rm.type = 'button';
+        rm.onclick = async () => {
+          if (!(await askDelete({ title: '移除金鑰？', note: '移除之後要重新貼上才能搜尋 ' + p.label + '。已經加進我的音效的不受影響。', ok: '移除' }))) return;
+          const r = await post('/api/sfx-link/key/delete', { provider: p.id });
+          if (!r.ok) { say('移除不了：' + errMsg(r.d)); return; }
+          LIB.providers = r.d.providers || LIB.providers; draw();
+        };
+        k.append(rm);
+      } else {
+        const inp = h('input'); inp.type = 'password'; inp.placeholder = 'API key'; inp.autocomplete = 'off'; inp.setAttribute('aria-label', p.label + ' API key');
+        const sv = h('button', '', '儲存'); sv.type = 'button';
+        sv.onclick = async () => {
+          sv.disabled = true;
+          const r = await post('/api/sfx-link/key', { provider: p.id, key: inp.value });
+          sv.disabled = false;
+          if (!r.ok) { say('沒有存到：' + errMsg(r.d)); return; }
+          LIB.providers = r.d.providers || LIB.providers;
+          if (r.d.persist_note) say(r.d.persist_note);
+          draw();
+        };
+        k.append(inp, sv);
+        card.append(k, h('p', 'sfx-hint', p.key_hint));
+        return card;
+      }
+      card.append(k);
+      const q = h('input'); q.type = 'search'; q.placeholder = '搜尋：door、rain、heartbeat…'; q.setAttribute('aria-label', '搜尋 ' + p.label);
+      const res = h('div', 'sfx-list');
+      q.addEventListener('keydown', async e => {
+        if (e.key !== 'Enter' || !q.value.trim()) return;
+        res.textContent = '';
+        res.append(h('div', 'sfx-empty', '搜尋中…'));
+        const r = await post('/api/sfx-link/search', { provider: p.id, q: q.value });
+        res.textContent = '';
+        if (!r.ok) { res.append(h('div', 'sfx-empty', errMsg(r.d))); return; }
+        const rows = r.d.results || [];
+        if (!rows.length) { res.append(h('div', 'sfx-empty', '找不到符合的音效')); return; }
+        rows.forEach(x => {
+          const it = h('div', 'sfx-res');
+          const b = h('button', '', '加入我的音效'); b.type = 'button';
+          b.onclick = async () => {
+            b.disabled = true;
+            const a = await post('/api/sfx-link/add', { provider: p.id, pid: x.pid });
+            if (!a.ok || !a.d.item) { b.disabled = false; say('加不進去：' + errMsg(a.d)); return; }
+            if (a.d.created) LIB.mine_items.push(a.d.item);
+            b.textContent = '已加入';
+          };
+          it.append(h('span', 'nm', x.name), b, h('span', 'meta', x.license + ' · ' + x.author + (x.seconds ? ' · ' + fmt(x.seconds) : '')));
+          res.append(it);
+        });
+      });
+      card.append(q, res);
+      return card;
+    }
+
+    box.append(h('h4', '', '音效庫'), tabs, body);
     const empty = pane.querySelector('.cv-audio-empty');
     if (empty) empty.hidden = true;                 // 藏，不刪
     pane.prepend(box);
-    paint();
+    draw();
+    // 清單與串接狀態現讀（網頁版的頁面不帶這兩樣；桌面版帶了也照樣讀一次，兩邊同一條路）
+    fetch('/api/my-sfx').then(r => r.json().then(d => ({ ok: r.ok, d }))).then(({ ok, d }) => {
+      if (!ok) { say('讀不到我的音效：' + errMsg(d)); return; }
+      LIB.mine_items = d.mine_items || [];
+      LIB.providers = d.providers || [];
+      if (tab !== 'lib') draw();
+    }).catch(e => say('讀不到我的音效：' + errMsg(e)));
   }
-  mount(0);
+  if (LIB.mine) mineMount(0); else mount(0);
 
   /* ───────────── 放上時間軸 ───────────── */
-  const byId = id => (LIB.items || []).find(it => it.id === id);
+  const byId = id => (LIB.items || []).concat(LIB.mine_items || []).find(it => it.id === id);
   window.__TL_SFX_DROP__ = async (id, lane, at, opt) => {
     hideGuide();
     const it = byId(id), tl = TL();
@@ -36436,7 +36778,7 @@ function agFilmModel(st, items) {
   document.head.append(st);
   const panel = h('div', 'ae-ops');
   panel.hidden = true;
-  const sfxName = id => { const it = (Array.isArray(S.sfx) ? S.sfx : (S.sfx && S.sfx.items) || []).find(x => x && x.id === id); return it ? it.name : id; };
+  const sfxName = id => { const it = (Array.isArray(S.sfx) ? S.sfx : ((S.sfx && S.sfx.items) || []).concat((S.sfx && S.sfx.mine_items) || [])).find(x => x && x.id === id); return it ? it.name : id; };
   function line(r) {
     const o = r.o;
     if (o.op === 'add_shot') { const j = jobOf(o.uid); return '排上第 ' + (r.pos + (r.ok ? 0 : 1)) + ' 段　' + (String((j && ((j.payload && j.payload.prompt) || j.prompt)) || '').slice(0, 18) || '片段') + (o.in != null && o.out != null ? '　' + fmt(o.in) + '–' + fmt(o.out) : ''); }

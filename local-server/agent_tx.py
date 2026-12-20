@@ -27,7 +27,10 @@ MAX_KEYS = 32                  # 一個還原點最多幾個鍵
 LABEL_RE = re.compile(r"^[A-Za-z0-9_\-一-鿿]{1,40}$")
 KEY_RE = re.compile(r"^[a-z0-9_-]{1,32}$")       # 同 studio_store.KEY_RE
 # 伺服器自己寫的紀錄類鍵：不是使用者或 Agent 的內容，留版本只是浪費
-SKIP_KEYS = frozenset({"image_recover_log", "image_timeouts", "job_media"})
+SKIP_KEYS = frozenset({"image_recover_log", "image_timeouts", "job_media", "my_sfx", "my_sfx_stored"})
+# 只有伺服器寫的鍵：誰都不能用還原點／rollback／undo 動它（本人也不行）。my_sfx_stored 是我的音效的 S3 累計用量，
+# 退回舊版本＝把上限退回去（my_sfx_web；/api/store 對這兩個鍵也回 403）
+SERVER_KEYS = frozenset({"my_sfx", "my_sfx_stored"})
 ORIGINS = ("write", "delete", "checkpoint", "rollback")
 OPS = ("checkpoint", "rollback", "undo", "list")
 
@@ -128,7 +131,10 @@ def _keys(body, board_key):
 
 
 def _guard(keys, may_write):
-    """呼叫者（Agent／權杖）本來就寫不到的鍵，不能借還原點或 undo 繞過去寫。may_write 是 None＝本人（不限）。"""
+    """呼叫者（Agent／權杖）本來就寫不到的鍵，不能借還原點或 undo 繞過去寫。may_write 是 None＝本人（不限，SERVER_KEYS 除外）。"""
+    srv = sorted(set(keys) & SERVER_KEYS)
+    if srv:
+        raise TxError(403, "key_not_allowed", "這幾個鍵只有伺服器能改：%s" % "、".join(srv))
     if may_write is None:
         return
     bad = sorted({k for k in keys if not may_write(k)})
@@ -139,7 +145,7 @@ def _guard(keys, may_write):
 def checkpoint(conn, uid, body, board_key, may_write=None):
     label = _label(body.get("label"))
     keys = _keys(body, board_key)
-    _guard(keys, may_write)
+    _guard(keys, may_write)                             # SERVER_KEYS 不進還原點：rollback 才退不回去
     batch = "ckp_" + secrets.token_hex(8)
     with conn.cursor() as cur:
         for k in keys:

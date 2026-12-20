@@ -444,9 +444,19 @@ def ledger_ready(conn):
         return bool(cur.fetchone()[0])
 
 
+def store_ready(conn):
+    """這條連線的庫有沒有 store_purchases（043，素材商城）。桌面本機（SQLite）沒有 → False。"""
+    if getattr(conn, "LOCAL_SQLITE", False):
+        return False
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.store_purchases') IS NOT NULL")
+        return bool(cur.fetchone()[0])
+
+
 def used_today(conn, user_id, m, now=None):
     """今天（Asia/Taipei）已經核准或送出的卡，同一種錢加總。被拒、過期、失敗的不算。
-    庫裡有 042 時再加上 Agent 直送的非影片件（agent_spend_ledger，042）——它們沒有卡，但一樣是使用者給 Agent 的錢。"""
+    庫裡有 042 時再加上 Agent 直送的非影片件（agent_spend_ledger，042）——它們沒有卡，但一樣是使用者給 Agent 的錢。
+    點數這一種，庫裡有 043 時再加上素材商城今天成交的（store_purchases）。"""
     with conn.cursor() as cur:
         cur.execute("SELECT payer, points, upstream_cost FROM approval_cards WHERE user_id = %s::uuid"
                     " AND status IN ('approved', 'submitted') AND decided_at >= %s",
@@ -457,6 +467,12 @@ def used_today(conn, user_id, m, now=None):
             cur.execute("SELECT payer, points, upstream_cost FROM agent_spend_ledger WHERE user_id = %s::uuid"
                         " AND created_at >= %s", (str(user_id), day_start(now)))
             rows = list(rows) + list(cur.fetchall())
+    if m == "points" and store_ready(conn):
+        # 素材商城（043）今天成交的也是使用者花的點數：同一個每日上限
+        with conn.cursor() as cur:
+            cur.execute("SELECT price_points FROM store_purchases WHERE user_id = %s::uuid AND created_at >= %s",
+                        (str(user_id), day_start(now)))
+            rows = list(rows) + [("points", r[0], None) for r in cur.fetchall()]
     total = decimal.Decimal(0)
     for payer, pts, up in rows:
         if measure(payer) != m:

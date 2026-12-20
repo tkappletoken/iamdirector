@@ -86,6 +86,8 @@ def sha256_file(path):
 import approvals       # noqa: E402
 import cast_refs       # noqa: E402
 import sfx_library     # noqa: E402  —— 音效庫與配樂對拍（STUDIO_SFX_LIBRARY，預設關；跟網頁版同一份）
+import my_sfx          # noqa: E402  —— 我的音效（匯入、改名、標籤、刪除）：桌面版的音效庫只有自己的＋串接，沒有平台音效庫
+import sfx_providers   # noqa: E402  —— 串接外部音效庫（使用者自己的金鑰；跟網頁版同一份註冊表）
 import post_fx         # noqa: E402  —— LibTV P7：空鏡頭建議與三種效果（跟網頁版同一份；STUDIO_POST_FX 預設關）
 import video_edit      # noqa: E402  改片（plan manus-12-02_da9c23）：跟網頁版同一份，開關 STUDIO_VIDEO_EDIT 預設 off
 import templates       # noqa: E402
@@ -240,7 +242,8 @@ DRAIN_MAX = 64 * 1024 * 1024             # 提早回應時最多讀掉多少沒�
 BODY_LIMITS = {"/api/assets": 24 * 1024 * 1024, "/api/image-generate": 24 * 1024 * 1024,
                "/api/export": 24 * 1024 * 1024, "/api/local/work-import": 2 * 1024 * 1024,
                "/api/qc": 3 * 1024 * 1024,
-               "/api/transcribe": 14 * 1024 * 1024}   # body.audio（表演筆記錄音，原始上限 ASR_MAX）；src 那條照舊只有幾十個字
+               "/api/transcribe": 14 * 1024 * 1024,
+               "/api/my-sfx/import": 42 * 1024 * 1024}   # 一支音效最多 30MB（my_sfx.MAX_BYTES），base64 之後約 40MB   # body.audio（表演筆記錄音，原始上限 ASR_MAX）；src 那條照舊只有幾十個字
 MEDIA_MAX = 4 * 1024 ** 3              # 單一媒體檔的理智上限（跟雲端 cloud_sync.FILE_MAX 一樣；寫入是串流的）
 # 本機媒體的型別白名單（安全審查 11-16）：回傳是同源，不收 svg／html 這類會跑腳本的型別
 MEDIA_MIME = re.compile(r"^(video/(mp4|quicktime|webm)|audio/(mpeg|mp3|mp4|aac|wav|x-wav|wave|flac|ogg)"
@@ -358,6 +361,10 @@ LOCAL_API = (
     "/api/local/mcp-direct",
     # 音效庫與配樂對拍（LibTV P5，STUDIO_SFX_LIBRARY 預設關）：關著時頁面清單拿掉、端點 404。音檔讀本機 STUDIO_SFX_DIR
     "/api/sfx/file", "/api/sfx/place", "/api/sfx/beats",
+    # 我的音效＋串接（跟 STUDIO_SFX_LIBRARY 同一個開關；桌面開箱就開）：關著時頁面清單拿掉、端點 404。
+    # 路徑不帶 /local：網頁版之後接同一組（畫面兩邊一致），現在網頁版還沒有
+    "/api/my-sfx", "/api/my-sfx/import", "/api/my-sfx/update", "/api/my-sfx/delete",
+    "/api/sfx-link/key", "/api/sfx-link/key/delete", "/api/sfx-link/search", "/api/sfx-link/add",
     # 用對話建立供應商模組（plan api_fe38d0 P3／P5）：draft／probe／save／export／import，Agent 經 MCP 直接執行；STUDIO_PROVIDER_MODULES 預設關，關著回 404
     "/api/local/providers",
 )
@@ -606,6 +613,9 @@ ACTIVITY_MAX = 200
 OPEN_FRESH = 45
 ACTIVITY_TOOLS = {"timeline_place": "place", "timeline_trim": "trim", "export_request": "export"}
 
+MY_SFX_API = tuple(p for p in LOCAL_API if p.startswith(("/api/my-sfx", "/api/sfx-link/")))
+SFX_KEY_PREFIX = "sfx-"                 # 串接音效庫的金鑰在 keystore 的來源名稱：sfx-<那一家>（跟供應商模組分開，不會撞名）
+
 MISSING = {
     "/api/upload": "本機素材改用下方的「素材」", "/api/uploads": "本機素材改用下方的「素材」",
     "/api/rates": "費率由 AppleToken 決定", "/api/timing": "測試站自用的生成耗時統計，本機不收集",
@@ -747,6 +757,7 @@ class State:
         self.ffmpeg_dir = None
         self.openh264_dir = None          # 桌面版交來、已驗過雜湊的 Cisco OpenH264 所在資料夾（Linux）
         self.ffprobe = None
+        self._my_sfx = None
         self.youtube_secret = None        # 殼 keystore 的 youtube 來源（init 帶來；STUDIO_LOCAL_YOUTUBE 開著才收）
         self._youtube = None              # local_youtube.LocalYouTube（開關開著、第一次用到才建）
         self._pitch = None                # local_pitch.LocalPitch（同上）
@@ -1184,6 +1195,12 @@ class State:
                                       "full_adds": sorted("%s %s" % x for x in AGENT_FULL if x != AGENT_TX_ROUTE or agent_tx.on())},
                                      "agent_scope.json")
 
+    def my_sfx(self):
+        """我的音效：<資料夾>/sfx/（index.json＋內容定址的音檔）。不在雲端同步的範圍（同步只帶作品用到的媒體）。"""
+        if self._my_sfx is None:
+            self._my_sfx = my_sfx.DirStore(os.path.join(self.data_dir, "sfx"))
+        return self._my_sfx
+
     def set_key(self, key):
         with self.lock:
             self._key = key or None
@@ -1459,11 +1476,14 @@ class Controller:
                     keys = msg.get("keys")
                     if local_youtube.on() and isinstance(keys, dict) and isinstance(keys.get(local_youtube.SOURCE), str):
                         self.state.youtube_secret = keys[local_youtube.SOURCE]       # YouTube 的用戶端與授權（開關開著才收）
-                    if provider_registry.on() and isinstance(keys, dict):     # 其他來源（開關開著才收）
+                    if isinstance(keys, dict):                               # 其他來源（各自的開關開著才收）
                         for src, v in keys.items():
-                            if isinstance(src, str) and isinstance(v, str) and v \
-                                    and not (src == local_youtube.SOURCE and local_youtube.on()) \
-                                    and src != provider_registry.DEFAULT and provider_registry.SOURCE_RE.match(src):
+                            if not (isinstance(src, str) and isinstance(v, str) and v
+                                    and not (src == local_youtube.SOURCE and local_youtube.on())
+                                    and src != provider_registry.DEFAULT and provider_registry.SOURCE_RE.match(src)):
+                                continue
+                            sfx_src = src.startswith(SFX_KEY_PREFIX) and src[len(SFX_KEY_PREFIX):] in sfx_providers.PROVIDERS
+                            if (sfx_src and sfx_library.on()) or (not sfx_src and provider_registry.on()):
                                 self.state.set_source_key(src, v, verified=False)
                     self.state.set_openh264(msg.get("openh264_dir"))
                     self.ready.set()
@@ -1684,7 +1704,7 @@ class Handler(BaseHTTPRequestHandler):
             "email": "", "name": "本機", "login_source": "local", "local": True,
             "has_password": False, "subscription_open": False, "points_enabled": False,
             "api_base": st.base, "api_is_public": st.base == DEFAULT_BASE,
-            "api": [p for p in LOCAL_API if (p not in sfx_library.API or sfx_library.on()) and (p != "/api/agent-tx" or agent_tx.on())
+            "api": [p for p in LOCAL_API if (p not in sfx_library.API and p not in MY_SFX_API or sfx_library.on()) and (p != "/api/agent-tx" or agent_tx.on())
                     and (p != "/api/scene-spec" or scene_spec.on()) and (p not in TEXT_PROP_POST or text_prop.on())], "missing": dict(MISSING),
             # 確認單列導演控制時要知道運鏡／六欄會不會真的加進提示詞（cast_refs 在 legacy 會丟掉 controls）
             "cast_refs": cast_refs.mode(),
@@ -1721,8 +1741,8 @@ class Handler(BaseHTTPRequestHandler):
         manifest.update(scene_spec.editor_flags())     # 預演編輯器跟 build 共用的開關（E8 自動取景分群…）：關著是空的
         if cast_refs.profile_on():                # 角色資料、聲音樣本、使用權：跟網頁版同名開關，預設關
             manifest["cast_profile"] = True
-        if sfx_library.on():                      # 音效庫與配樂對拍：跟網頁版同名開關、同一份清單，預設關
-            manifest["sfx"] = sfx_library.catalog()
+        if sfx_library.on():                      # 音效庫：桌面版只有「我的音效」＋「串接」（沒有平台音效庫），開關跟網頁版同名
+            manifest["sfx"] = self._my_sfx_catalog()
         if video_edit.routes_on(web=False):       # 改片（STUDIO_VIDEO_EDIT）或壞段替換（STUDIO_SEGMENT_FIX），預設關：api 與畫面一字不差
             manifest["api"] += list(video_edit.ROUTES)
         if video_edit.local_on():
@@ -1980,10 +2000,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._audio_content(one("sha"))
         if path == "/api/sfx/file" and sfx_library.on():
             try:
-                raw, mime, _it = sfx_library.read(one("id"))
-            except sfx_library.SfxError as e:
+                raw, mime, _it = self.state.my_sfx().read(one("id"))
+            except my_sfx.MySfxError as e:
                 return self._json(e.code, {"error": e.msg})
             return self._send(200, raw, mime)
+        if path == "/api/my-sfx" and sfx_library.on():
+            return self._json(200, self._my_sfx_catalog())
         if path == "/api/local/work-bundle":
             return self._work_bundle(one("project_id"))
         if path == "/api/local/media":
@@ -2338,17 +2360,21 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if path == "/api/sfx/beats":
                     return self._json(200, sfx_library.beats(body.get("onsets"), body.get("fps")))
-                raw, mime, it = sfx_library.read(body.get("id"))
-            except sfx_library.SfxError as e:
+                raw, mime, it = self.state.my_sfx().read(body.get("id"))
+            except (sfx_library.SfxError, my_sfx.MySfxError) as e:
                 return self._json(e.code, {"error": e.msg})
-            return self._json(200, {"id": it["id"], "name": it["name"], "seconds": it["seconds"],
+            secs = it.get("seconds") or self._sfx_seconds(raw, it.get("ext") or "") or 1.0   # 時間軸那一段要有長度
+            return self._json(200, {"id": it["id"], "name": it["name"], "seconds": secs,
                                     "audio": self._store_audio(raw, mime)})
+        if path in MY_SFX_API and path != "/api/my-sfx" and sfx_library.on():
+            return self._my_sfx_post(path, body)
         if path == "/api/export":
             return self._export_start(body)
         if path == "/api/local/work-import":
             return self._work_import(body)
         if path == "/api/auto-edit" and auto_edit.mode() == "on":       # 只算剪輯指令：不打上游、不花錢、不寫庫
-            items = sfx_library.catalog()["items"] if auto_edit.sfx_on() and sfx_library.on() else None   # 第 3 項：同網頁版
+            # 第 3 項：桌面的可用音效＝我的音效（標籤就是觸發詞）；沒有任何音效就不放
+            items = self._my_sfx_catalog()["mine_items"] if auto_edit.sfx_on() and sfx_library.on() else None
             return self._json(*auto_edit.rough_cut(body, items))
         if path == "/api/line-timing" and line_timing.mode() == "on":   # 只做計算：不打上游、不花錢、不寫庫
             return self._json(*line_timing.analyze(body))
@@ -5485,6 +5511,93 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return round(v, 3) if v > 0 else None
 
+    # ── 我的音效＋串接（桌面版的音效庫；共用規則在 my_sfx.py／sfx_providers.py）──────────────
+    def _my_sfx_catalog(self):
+        st = self.state
+        items = [my_sfx.public(it) for it in st.my_sfx().items()]
+        return {"categories": [], "items": [], "mine": True, "mine_items": items,
+                "providers": sfx_providers.listing(lambda pid: last4(st.key_for(SFX_KEY_PREFIX + pid) or "") or "")}
+
+    def _sfx_seconds(self, raw, ext):
+        """時長：WAV 自己讀；其他格式有 ffprobe 才量（量不到留空，不猜）。"""
+        got = my_sfx.wav_seconds(raw)
+        st = self.state
+        if got is not None or not st.ffprobe:
+            return got
+        fd, tmp = tempfile.mkstemp(suffix="." + ext)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            r = subprocess.run([st.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", tmp],
+                               capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+            return float(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def _my_sfx_post(self, path, body):
+        st = self.state
+        store = st.my_sfx()
+        try:
+            if path == "/api/my-sfx/import":
+                data = body.get("data")
+                if not isinstance(data, str) or not data:
+                    raise my_sfx.MySfxError(400, "沒有收到檔案")
+                if data.startswith("data:"):
+                    data = data.split(",", 1)[-1]
+                try:
+                    raw = base64.b64decode(data, validate=False)
+                except (ValueError, TypeError):
+                    raise my_sfx.MySfxError(400, "檔案內容讀不出來")
+                ext = my_sfx.sniff(raw)
+                it = my_sfx.new_item(raw, body.get("name"), self._sfx_seconds(raw, ext) if ext else None)
+                it, created = store.add(raw, it)
+                return self._json(200, {"item": my_sfx.public(it), "created": created})
+            if path == "/api/my-sfx/update":
+                it = store.update(body.get("id"), name=body.get("name"), tags=body.get("tags"))
+                return self._json(200, {"item": my_sfx.public(it)})
+            if path == "/api/my-sfx/delete":
+                store.remove(body.get("id"))
+                return self._json(200, {"removed": True})
+            prov = sfx_providers.get(body.get("provider"))
+            src = SFX_KEY_PREFIX + prov.id
+            if path == "/api/sfx-link/key/delete":
+                st.set_source_key(src, None)
+                if st.desktop:
+                    st.desktop.request({"op": "clear_key", "source": src})
+                return self._json(200, self._my_sfx_catalog())
+            if path == "/api/sfx-link/key":
+                key = body.get("key")
+                key = key.strip() if isinstance(key, str) else ""
+                if not 8 <= len(key) <= 256 or re.search(r"\s", key):
+                    raise my_sfx.MySfxError(400, "金鑰格式不對（8–256 個字元、中間不能有空白）")
+                prov.search("door", key)                       # 驗一次：不認得的金鑰不存
+                st.set_source_key(src, key)
+                stored = st.desktop.request({"op": "store_key", "key": key, "source": src}) if st.desktop else {}
+                out = dict(self._my_sfx_catalog(), persisted=bool(stored.get("persisted")))
+                if not stored.get("persisted"):
+                    out["persist_note"] = "金鑰只在這次開著時有效，關掉後要重新貼上"
+                return self._json(200, out)
+            key = st.key_for(src)
+            if not key:
+                raise my_sfx.MySfxError(400, "還沒有設定 %s 的金鑰" % prov.label)
+            if path == "/api/sfx-link/search":
+                return self._json(200, {"results": prov.search(body.get("q"), key)})
+            if path == "/api/sfx-link/add":
+                raw, row = prov.fetch(str(body.get("pid") or ""), key)
+                ext = my_sfx.sniff(raw)
+                it = my_sfx.new_item(raw, row["name"], row.get("seconds") or (self._sfx_seconds(raw, ext) if ext else None),
+                                     extra=dict(row, tags=[t for t in row.get("tags") or [] if len(t) >= 2][:my_sfx.MAX_TAGS]))
+                it, created = store.add(raw, it)
+                return self._json(200, {"item": my_sfx.public(it), "created": created})
+        except (my_sfx.MySfxError, sfx_providers.ProviderError) as e:
+            return self._json(e.code, {"error": e.msg})
+        return self._json(404, {"error": "not found"})
+
     def _store_audio(self, raw, ctype):
         """音檔存到本機（內容定址），回跟正式站同一個形狀：url 一定是 /api/audio/content?sha=
         （匯出的 normalize 只認這個形狀；data: 網址前端會標成「重新整理就聽不到」）。"""
@@ -6251,10 +6364,33 @@ def serve(data_dir, base=DEFAULT_BASE, port=0, ui_path=None, stdin=None, stdout=
     return httpd, st
 
 
+# 網頁正式站已經開著、桌面本機也跑得動的開關（功能對齊，plan_0455e0 ①，使用者 12-17「全部照建議」）。
+# 桌面殼只傳 SERVER_FLAGS 那幾個名字，其餘開關在桌面一直是關的；這裡讓桌面開箱跟網頁一樣。
+# 不在這組：STUDIO_SFX_LIBRARY（桌面的音效庫是「我的音效＋串接」，在 desktop_defaults 跟 DESKTOP_ON 一起開，不受 PARITY=off 影響）、
+# STUDIO_VIDEO_EDIT_WEB（網頁專用的名字，桌面看 STUDIO_VIDEO_EDIT）。
+# 整組退回舊行為：STUDIO_DESKTOP_PARITY=off（tests/test_desktop_parity.py 守著清單與退回）。
+DESKTOP_PARITY_ON = (
+    "STUDIO_CAST_PROFILE", "STUDIO_PROMPT_CLEAN",
+    "STUDIO_MOTION_REF", "STUDIO_AUDIO_PROMPT_FIELDS", "STUDIO_ETA_HINT",
+    "STUDIO_REF_LABELS", "STUDIO_LINE_TIMING", "STUDIO_SCENE_ANGLES", "STUDIO_SCRIPT_FIRST",
+    "STUDIO_POST_FX", "STUDIO_VIDEO_EDIT", "STUDIO_SEGMENT_FIX",
+    "STUDIO_AGENT_TX", "STUDIO_SCENE_SPEC", "STUDIO_MCP_LEAN",
+    "STUDIO_PREVIS_BUILD", "STUDIO_PREVIS_CAM2", "STUDIO_PREVIS_CLEARANCE", "STUDIO_PREVIS_DRAFT",
+    "STUDIO_PREVIS_FOLLOW", "STUDIO_PREVIS_GLB", "STUDIO_PREVIS_LIGHTS", "STUDIO_PREVIS_LINT",
+    "STUDIO_PREVIS_PLACE", "STUDIO_PREVIS_POSE", "STUDIO_PREVIS_POSE_AIM", "STUDIO_PREVIS_PRIMS",
+    "STUDIO_PREVIS_TABLE_LEGS", "STUDIO_PREVIS_FIX_UI",
+    "STUDIO_TEXT_PROPS", "STUDIO_TEXT_PROP_AI",
+)
+
+
 def desktop_defaults(environ):
-    """桌面版開箱就開的開關（auto_edit.DESKTOP_ON）：沒設才補 on，明寫的值不動。只在 main() 呼叫——
+    """桌面版開箱就開的開關（auto_edit.DESKTOP_ON、音效庫＋DESKTOP_PARITY_ON）：沒設才補 on，明寫的值不動。只在 main() 呼叫——
     測試在程序內起伺服器（serve()），不經過這裡，所以照舊預設關。"""
-    for k in auto_edit.DESKTOP_ON:
+    for k in auto_edit.DESKTOP_ON + (my_sfx.ENV,):    # my_sfx.ENV＝STUDIO_SFX_LIBRARY：桌面的音效庫是「我的音效＋串接」
+        environ.setdefault(k, "on")
+    if environ.get("STUDIO_DESKTOP_PARITY", "on").strip().lower() == "off":
+        return
+    for k in DESKTOP_PARITY_ON:
         environ.setdefault(k, "on")
 
 
