@@ -80,6 +80,7 @@ test('stderr 一行一行寫進 logs 目錄，金鑰被遮掉；行數照舊算'
   box.child.stderr.write('saved ' + KEY + 'NEW99 ok\nno newline at end');
   await tick(10);
   box.child.emit('exit', 0);
+  assert.ok(fs.existsSync(path.join(dir, serverLog.NAME)), 'stderr 沒有寫進紀錄檔');
   const text = fs.readFileSync(path.join(dir, serverLog.NAME), 'utf8');
   assert.ok(text.includes('Traceback (most recent call last):'));
   assert.ok(!text.includes(KEY), '初始金鑰（跨兩個 chunk）不能出現');
@@ -113,4 +114,12 @@ test('redact：常見金鑰形狀都遮掉、一般文字不動', () => {
   assert.ok(!r('{"token": "' + 'zzzzzzzzzzzzzz' + '"}').includes('zzzzzzzzzzzzzz'));
   assert.ok(!r('use sk-' + 'A'.repeat(20)).includes('A'.repeat(20)));
   assert.equal(r('hello SECRETVALUE1 bye', ['SECRETVALUE1']), 'hello *** bye');
+});
+
+test('main.js 接線：startLocal 把 stderr 紀錄與慢啟動提示都接給本機服務（少接一個，上面的功能在 App 裡就不會發生）', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
+  const call = (src.match(/localServer\.start\(\{[\s\S]*?\n  \}\);/) || [''])[0];
+  assert.ok(/log: serverLog\.create\(\{ fs, dir: app\.getPath\('logs'\) \}\)/.test(call), 'log 沒接：出錯時查不到原因');
+  assert.ok(/onSlow: \(\) => \{[^\n]*showSplash\(\);/.test(call), 'onSlow 沒接：等超過 15 秒沒有任何畫面');
+  assert.ok(!/slowMs|timeoutMs/.test(call), 'App 要用預設期限，不要在這裡改短');
 });

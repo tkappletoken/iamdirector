@@ -279,6 +279,12 @@ IMAGE_LOST_TEXT = ("等不到這張圖（%s 送出的 %s）。可能已經生成
                    "請到 AppleToken 的用量頁查 %s 之後的圖片紀錄。")
 
 
+def with_n(payload, n):
+    """生圖要幾張：真的要多張才帶 n（跟 ui2 圖片分頁同一條規則）。目錄 acceptsN false 的模型沒有這個參數，
+    連 n=1 都回 400（12-22 正式站：角色頁生參考圖選 Seedream 5.5）。"""
+    return dict(payload, n=n) if n > 1 else payload
+
+
 def image_recover_mode():
     """IMAGE_RECOVER=off|shadow|on（預設 off）。其他值一律當 off。"""
     v = os.environ.get("IMAGE_RECOVER", "off").strip().lower()

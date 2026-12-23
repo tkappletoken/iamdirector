@@ -25,10 +25,11 @@ FILES = (
     "local/provider_route.py",                       # 生成時可以選供應商：送件、查狀態、下載交給存好的模組（P4）
     "local/local_media.py", "local/local_youtube.py", "local/local_pitch.py",   # YouTube 上架與投稿包（STUDIO_LOCAL_YOUTUBE／STUDIO_LOCAL_PITCH）
     "youtube_api.py", "youtube_core.py", "pitch_core.py",                      # 跟網頁版同一份（只用標準庫）
-    "upstream.py", "studio_store.py", "agent_tx.py", "scene_spec.py", "studio_tools.py", "storyboard.py", "qc.py", "page_strip.py",
+    "upstream.py", "studio_store.py", "agent_tx.py", "scene_spec.py", "studio_tools.py", "storyboard.py", "qc.py", "page_strip.py", "chat_rules.py", "shot_dirctl.py",
     "export_spec.py", "templates.py", "cast_refs.py", "shot_controls.py", "post_fx.py", "takes.py", "gen_retry.py", "approvals.py",
     "text_prop.py",                                  # 打字就生道具（STUDIO_TEXT_PROP_AI，本機 /api/text-prop 用到）
     "outpaint.py",                                   # 畫面外擴（本機 /api/image-outpaint 用到才載入）
+    "asr.py",                                        # 語音轉文字的共用層（/api/transcribe，網頁版同一份）
     "job_timings.py",                                # 實際耗時 → 預估等待時間（STUDIO_ETA_HINT）
     "auto_edit.py",                                  # 一鍵粗剪與剪輯指令（STUDIO_AUTO_EDIT）
     "my_sfx.py",                                     # 我的音效（匯入、改名、標籤、刪除）

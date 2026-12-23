@@ -19,7 +19,7 @@
             提到字幕或畫面文字（字幕、字卡、文字、subtitle、caption、text…）就不加「不要字幕」。
             兩半各自判斷：寫了「配樂用鋼琴」仍會補「不要字幕」。寧可少加，不要跟創作者寫的打架
             （「不要背景音樂」這種本來就寫了的也算提到，不會重複加）。
-    參考圖  input_references 裡有 image（或 frame_images 有首幀）才算有參考圖；沒有參考圖時 follow 不加任何字。
+    參考圖  input_references 裡有 image（或 frame_images／頂層 image_url 有首幀）才算有參考圖；沒有參考圖時 follow 不加任何字。
     空提示詞 不加（只靠參考圖、沒有文字的送件，不替人寫）。
 只用標準庫：桌面版附的 Python 沒有第三方套件。
 """
@@ -61,6 +61,9 @@ def has_image_ref(body):
     for r in body.get("input_references") or []:
         if isinstance(r, dict) and (r.get("type") == "image" or str(r.get("role") or "").endswith("_image")):
             return True
+    first = body.get("image_url")                             # sailflow 的首幀（model_caps 換好的欄位）
+    if isinstance(first, str) and first.strip():
+        return True
     fi = body.get("frame_images")
     return bool(fi) and isinstance(fi, (list, dict))
 

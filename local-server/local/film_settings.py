@@ -62,6 +62,11 @@ def read(data_dir):
             raw = json.load(f)
     except (OSError, ValueError):
         return {}
+    return clean(raw)
+
+
+def clean(raw):
+    """存下來的設定（檔案或網頁版每個人的 kv）→ {名稱: 值}，只留認得而且型別對的。"""
     if not isinstance(raw, dict):
         return {}
     return {k: v for k, v in raw.items() if k in ITEMS and _valid(ITEMS[k][1], v)}
@@ -73,8 +78,13 @@ def _env_str(kind, v):
 
 def effective_env(data_dir, base=None):
     """環境變數（base，預設 os.environ）＋設定檔補上環境變數沒設的鍵 → 新的 dict（不改 os.environ）。"""
+    return effective_env_of(read(data_dir), base)
+
+
+def effective_env_of(setting, base=None):
+    """同 effective_env，設定直接給（網頁版：每個人存在 kv 的那一份，clean() 過）。"""
     env = dict(os.environ if base is None else base)
-    for k, v in read(data_dir).items():
+    for k, v in clean(setting).items():
         name, kind = ITEMS[k]
         if not str(env.get(name, "")).strip():
             env[name] = _env_str(kind, v)
@@ -83,10 +93,17 @@ def effective_env(data_dir, base=None):
 
 def info(data_dir, base=None):
     """給設定頁：每一項現在生效的值、設定檔的值、環境變數的值、來源（env／file／default）。"""
+    return info_of(read(data_dir), base)
+
+
+def info_of(setting, base=None, only=None):
+    """同 info，設定直接給；only：只回這幾項（網頁版只列合併／匯出用得到的接縫設定）。"""
     base = os.environ if base is None else base
-    setting = read(data_dir)
+    setting = clean(setting)
     out = {}
     for k, (name, kind) in ITEMS.items():
+        if only is not None and k not in only:
+            continue
         raw = str(base.get(name, "")).strip()
         if raw:
             src = "env"
@@ -113,20 +130,7 @@ def write(data_dir, updates):
         if os.path.exists(_path(data_dir)):
             os.remove(_path(data_dir))
         return
-    if not isinstance(updates, dict) or not updates:
-        raise SettingsError("要給 {名稱: 值}，值是 true／false（秒數是 0.05–1.5 的數字），或 null 回到預設")
-    for k, v in updates.items():
-        if k not in ITEMS:
-            raise SettingsError("不認得的設定 %s（認得：%s）" % (k, "、".join(ITEMS)))
-        if v is not None and not _valid(ITEMS[k][1], v):
-            raise SettingsError("%s 要是 %s，或 null 回到預設" % (k, "true／false" if ITEMS[k][1] == "bool"
-                                                              else "%s–%s 的數字" % SECONDS_RANGE))
-    cur = read(data_dir)
-    for k, v in updates.items():
-        if v is None:
-            cur.pop(k, None)
-        else:
-            cur[k] = v
+    cur = merged(read(data_dir), updates)
     path = _path(data_dir)
     if not cur:
         if os.path.exists(path):
@@ -136,6 +140,43 @@ def write(data_dir, updates):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cur, f)
     os.replace(tmp, path)
+
+
+def merged(cur, updates, only=None):
+    """現在的設定＋POST 的 body {名稱: 值 或 None} → 新的設定（None＝刪掉那一項）。不認得或型別不對丟 SettingsError。
+    {"on": None}＝全部清掉。only：只認這幾項（網頁版）。"""
+    names = tuple(only) if only is not None else tuple(ITEMS)
+    if updates == {"on": None}:
+        return {}
+    if not isinstance(updates, dict) or not updates:
+        raise SettingsError("要給 {名稱: 值}，值是 true／false（秒數是 0.05–1.5 的數字），或 null 回到預設")
+    for k, v in updates.items():
+        if k not in names:
+            raise SettingsError("不認得的設定 %s（認得：%s）" % (k, "、".join(names)))
+        if v is not None and not _valid(ITEMS[k][1], v):
+            raise SettingsError("%s 要是 %s，或 null 回到預設" % (k, "true／false" if ITEMS[k][1] == "bool"
+                                                              else "%s–%s 的數字" % SECONDS_RANGE))
+    out = clean(cur)
+    for k, v in updates.items():
+        if v is None:
+            out.pop(k, None)
+        else:
+            out[k] = v
+    return out
+
+
+def seams(env):
+    """合併成一部用的接縫秒數 → (xfade, afade)，沒開的是 None（跟桌面 film_seam_xfade／film_seam_afade 同一條規則）。"""
+    xf = str(env.get(ITEMS["seam_xfade"][0], "")).strip().lower() in ON
+    af = str(env.get(ITEMS["seam_afade"][0], "")).strip().lower() in ON
+    if not (xf or af):
+        return None, None
+    try:
+        d = float(env.get(ITEMS["seam_xfade_seconds"][0]) or SECONDS_DEFAULT)
+    except ValueError:
+        d = SECONDS_DEFAULT
+    d = round(d, 3) if SECONDS_RANGE[0] <= d <= SECONDS_RANGE[1] else SECONDS_DEFAULT
+    return (d if xf else None), (d if af else None)
 
 
 def export_body(body, env):

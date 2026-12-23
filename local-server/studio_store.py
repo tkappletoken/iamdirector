@@ -445,9 +445,10 @@ class AgentWrites:
     TTL = 6 * 3600
     MAX_KEYS = 2000
 
-    def __init__(self):
+    def __init__(self, fields=TEXT_FIELDS):
         self._lock = threading.Lock()
         self._d = {}                                   # (uid, key) → {"shots": {sid: {base, agent, at}}, "order": {...}|None}
+        self.fields = tuple(fields)                    # 比對哪幾欄（預設 prompt／seconds；網頁版導演控制另開一份比 dc，④D）
 
     def _slot(self, uid, key):
         k = (str(uid), key)
@@ -491,7 +492,7 @@ class AgentWrites:
             self._expire(slot, now)
             pend = {sid: dict(e) for sid, e in slot["shots"].items()}
             order = dict(slot["order"]) if slot["order"] else None
-        pick = lambda s: {k: s.get(k) for k in TEXT_FIELDS}
+        pick = lambda s: {k: s.get(k) for k in self.fields}
         incoming = {s.get("sid"): s for s in value if isinstance(s, dict) and s.get("sid")}
         late, touched, done = set(), set(), set()
         for sid, e in pend.items():
@@ -507,7 +508,7 @@ class AgentWrites:
                 if cur != e["agent"]:
                     touched.add(sid)
         server = [dict(e["agent"], sid=sid) for sid, e in pend.items()]
-        out, merged = merge_shots(value, server, late, set(), TEXT_FIELDS)
+        out, merged = merge_shots(value, server, late, set(), self.fields)
         reordered = False
         if order:
             out, reordered = merge_order(out, order["base"], order["agent"])

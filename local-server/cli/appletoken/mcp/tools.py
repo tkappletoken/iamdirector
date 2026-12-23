@@ -323,6 +323,24 @@ class Registry:
         if not self.local:                              # 雙保險：網頁版的 MCP 一定沒有導演控制工具（_build 本來就只在 local 加）
             for name in _LOCAL_DIRCTL_TOOLS + _LOCAL_DIRCTL_GATED:
                 self._tools.pop(name, None)
+            if _web_dirctl_on():                        # 網頁版的導演控制與場面調度（STUDIO_WEB_DIRCTL_MCP，預設關＝工具表一支不差）
+                self._web_dc = _WebDirctl(self.wb)
+
+                def _add_dc(name, desc, schema, handler, spends=False):
+                    self._tools[name] = Tool(name, desc, schema, handler, spends)
+                self._add_dirctl_tools(_add_dc, web=True)
+                if not self.allow_delete:               # 寫一鏡的導演控制要 delete 那一級（同 shot_edit；站位草稿照樣能讀）
+                    self._tools.pop("shot_dirctl_set", None)
+            if _web_ui_mcp_on():                        # 網頁版的介面描述檔（STUDIO_WEB_UI_MCP，預設關＝工具表一支不差）
+                self._web_ui = _WebUiDesc(self.wb)
+
+                def _add_ui(name, desc, schema, handler, spends=False):
+                    self._tools[name] = Tool(name, desc, schema, handler, spends)
+                self._add_ui_tools(_add_ui)
+            if _web_chat_on():                          # 網頁版的對話即介面（STUDIO_WEB_CHAT，預設關＝工具表一支不差）
+                self._add_web_chat_tools()
+            if _web_agent_loop_on():                    # 網頁版的 Filming Agent 主迴圈（STUDIO_WEB_AGENT_LOOP，預設關＝工具表一支不差）
+                self._add_web_agent_tools()
             if _web_concat_on():                        # 網頁版的合併成一部（STUDIO_WEB_CONCAT，預設關＝工具表一支不差）
                 wb = self.wb
                 self._tools["video_concat"] = Tool(
@@ -333,6 +351,26 @@ class Registry:
                     _obj({"jobs": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 30},
                           "name": {"type": "string"}, "mute_model_audio": {"type": "boolean"}}, ["jobs"]),
                     lambda a: wb.concat(a["jobs"], a.get("name"), a.get("mute_model_audio")))
+                self._tools["agent_settings"] = Tool(
+                    "agent_settings",
+                    "讀網頁這幾項 Agent 功能開了沒（拍片主迴圈、介面描述檔、對話、導演控制、合併成一部），以及使用者設的"
+                    "單支／每日花費上限與今天用了多少。只能讀：開關由平台設定，上限只有使用者本人在設定頁改。"
+                    "送件被上限擋下時，把原因和這裡的數字告訴使用者。免費。",
+                    _obj({}), lambda a: wb.web_agent_settings())
+            if _web_long_film_on():                     # 網頁版的長片（STUDIO_WEB_LONG_FILM，預設關＝工具表一支不差）
+                wb = self.wb
+                self._tools["frame_relay"] = Tool(
+                    "frame_relay",
+                    "首幀接力：把上一鏡拍好的片（job id）的最後一格變成素材，回 {ref: asset://…}。下一鏡送件時把 ref 當首幀"
+                    "（video_quote 的 frame_images=[{frame_type: first_frame, image_url: ref}]），兩鏡就接得上。"
+                    "**不花錢**（只上傳素材）；直接執行。只能接自己的片（別人的回 404）。",
+                    _obj({"job": {"type": "string"}}, ["job"]),
+                    lambda a: wb.frame_relay(a["job"]))
+                self._tools["film_settings"] = Tool(
+                    "film_settings",
+                    "讀使用者的接縫設定：合併成一部（video_concat）與匯出時，鏡頭接縫要不要淡接、聲音要不要淡出淡入、淡接幾秒。"
+                    "只能讀；要改請使用者本人到設定頁改。免費。",
+                    _obj({}), lambda a: wb.film_settings())
         else:                                           # 桌面本機：在本機一定撞 403 的工具不給，免得 Agent 一直撞牆
             for name in _LOCAL_UNREACHABLE:
                 self._tools.pop(name, None)
@@ -1788,7 +1826,7 @@ class Registry:
     # ── 介面 MCP 工具組（桌面本機才有；filming-agent m2-adaptive-ui，使用者 11-20 15:50「用MCP做控制撰寫介面」）──
     #    打本機 /api/local/ui-desc（ui_profiles 開關關著回 501）。Agent 的工作稿叫 draft；都不花錢。
     def _add_ui_tools(self, add):
-        wb = self.wb
+        wb = self._ui_wb()
         s = lambda v: {"type": "string"} if v is None else v          # noqa: E731
         add("ui_actions_list",
             "列出介面上可以擺的積木：動作（action、按鈕文字、會不會花錢）、項目種類（text／step／button）、上限、"
@@ -1925,6 +1963,114 @@ class Registry:
         return dict(self.wb.agent_film(a["run"]), picked={"shot_key": a["shot_key"], "take": a["take"], "by": "agent"},
                     undo="挑錯了：人在 App 的「Agent 拍片進度」面板上按「用這一版當定稿」就改回來")
 
+    # ── 網頁版的 Filming Agent 主迴圈（功能對齊 ④A，plan agent_b38981；只在 remote 分支、開關開著才加）──
+    #    打 /api/agent/run/*；名字跟桌面本機那 6 支一樣，說明換成網頁的（沒有核准卡、沒有本機檔案）。
+    #    錢：伺服器用這把權杖回環送件，權杖範圍、每日點數上限、使用者的單支／每日硬上限都照舊判；超過就停下來，Agent 改不了上限。
+    def _add_web_chat_tools(self):
+        wb = self.wb
+
+        def add(name, desc, schema, handler):
+            self._tools[name] = Tool(name, desc, schema, handler, False)
+        add("chat_post",
+            "在工作台的對話區對使用者說話：text 是要說的話，card 可以夾一張能操作的卡（{component, args?}）。"
+            "component 只收網頁有的卡（目前是 stage：主線目前這一步）；args 是平的小物件（短字串、數字、布林）。"
+            "不收 CSS、網址、程式碼。text 與 card 至少給一個。免費。",
+            _obj({"text": {"type": "string"},
+                  "card": {"type": "object", "properties": {"component": {"type": "string"}, "args": {"type": "object"}},
+                           "required": ["component"], "additionalProperties": False}}),
+            lambda a: wb.web_chat_post({k: a[k] for k in ("text", "card") if k in a}))
+        add("chat_inbox",
+            "讀使用者在工作台對話區說的話（舊到新）。after＝上次讀到的最後一則 id（回應的 last_id），只回比它新的；"
+            "不給就回最近的。all=true 連自己（Agent）說過的也一起回。免費。",
+            _obj({"after": {"type": "integer"}, "all": {"type": "boolean"}, "limit": {"type": "integer"}}),
+            lambda a: wb.web_chat_get(a.get("after") or 0, None if a.get("all") else "human", a.get("limit")))
+
+    def _add_web_agent_tools(self):
+        wb = self.wb
+        S = {"type": "string"}
+
+        def add(name, desc, schema, handler, spends=False):
+            self._tools[name] = Tool(name, desc, schema, handler, spends)
+
+        plan_props = {"request": S, "input": {"type": "object"}, "storyboard": {"type": "array", "items": {"type": "object"}},
+                      "cast": {"type": "array"}, "budget": {"type": "object"}, "model": S, "caps": {"type": "object"},
+                      "has_cast_refs": {"type": "boolean"}, "max_retakes": {"type": "integer", "minimum": 0, "maximum": 5},
+                      "target_seconds": {"type": "number"}}
+        add("agent_plan",
+            "Filming Agent 只規劃、不花錢：一句需求（request）＋分鏡（storyboard，可省；或 input＝腳本／鏡頭表）→ 每一鏡的計畫、"
+            "接縫、總秒數、預算（totals）、要先問人的缺口（must_ask／controls_gaps）。要開拍再用 agent_run。",
+            _obj(plan_props, ["request"]), lambda a: wb.web_agent_plan(dict(a)))
+        add("agent_film_preview",
+            "交片預覽（不花錢）：這一次拍片每一鏡有哪些版本（versions：第幾版、品管、狀態、下載網址）、哪一版是定稿、誰挑的"
+            "（picked_by：agent／human）。有一鏡還沒定稿時 missing 列出鏡號。要接成一部用 video_concat（開著才有）。",
+            _obj({"run": S}, ["run"]), lambda a: wb.web_agent_film(a["run"]))
+        add("agent_pick",
+            "替人挑一鏡的定稿（不花錢）：take 要是 agent_film_preview 列出的這一次拍片、這一鏡的版本。直接生效，記成 Agent 挑的；"
+            "原本的定稿自動取消。挑錯了人可以在工作台再挑回來。回挑完之後的交片預覽。",
+            _obj({"run": S, "shot_key": S, "take": S}, ["run", "shot_key", "take"]), self._h_web_agent_pick)
+        if not self.allow_spend:
+            return
+        add("agent_run",
+            "Filming Agent 主迴圈。action=start：開拍（request＋model，可帶 storyboard／input／budget／project_id；沒帶 project_id "
+            "會自動建一部作品）→ run id；action=step：往下跑一步（自己看片的話帶 event={type:'checked', reports:[品管報告]}）；"
+            "action=get：讀整份狀態；action=list：最近的 run（新的在前，最多 20 筆）。"
+            "錢：直接送出，只有使用者設的單支／每日上限、權杖的每日點數上限與點數餘額會擋；擋下時停下來（ask），detail 是原因——"
+            "照原話告訴使用者，他調好之後用 agent_answer 續跑。你改不了上限。",
+            _obj(dict(plan_props, action={"type": "string", "enum": ["start", "step", "get", "list"]}, run=S,
+                      event={"type": "object"}, project_id=S, resolution=S, aspect_ratio=S), ["action"]),
+            self._h_web_agent_run, spends=True)
+        add("agent_answer",
+            "回覆主迴圈的提問（動作是 ask 時）：decision＝resume（使用者處理好了，例如調高上限或加了點數）／stop（停）／"
+            "accept_best（重做用完了，挑最好的那支）；或 controls＝{storyboard, cast} 補好分鏡的缺口（controls_gap）。",
+            _obj({"run": S, "decision": {"type": "string", "enum": ["resume", "stop", "accept_best"]},
+                  "controls": {"type": "object"}}, ["run"]), self._h_web_agent_answer, spends=True)
+        add("work_run",
+            "一條龍：從一部作品一路拍到交片（報價 → 送件 → 等片 → 品管 → 定稿），就是 Filming Agent 主迴圈的便利入口。"
+            "開拍給 project_id（範本作品的模型、解析度、送件設定照範本；一般作品要給 model）；續跑給 run（自己看片的話帶 "
+            "event={type:'checked', reports}；回覆提問帶 decision＝resume／stop／accept_best）。每次呼叫往下跑幾步就回："
+            "phase（done／running／needs_check／waiting_human／failed）、reason、next（下一步怎麼做）、detail（被擋下的原因）；"
+            "done 時附交片預覽。錢：直接送出，只有使用者設的上限、權杖每日上限與點數餘額會擋（超過就停下來說明），你改不了上限。",
+            _obj({"project_id": S, "model": S, "run": S, "event": {"type": "object"},
+                  "decision": {"type": "string", "enum": ["resume", "stop", "accept_best"]}}),
+            lambda a: wb.web_agent_work(dict(a)), spends=True)
+
+    def _h_web_agent_run(self, a):
+        act = a.get("action")
+        if act == "list":
+            return self.wb.web_agent_runs()
+        if act in ("get", "step") and not a.get("run"):
+            return {"error": "%s 要帶 run" % act}
+        if act == "get":
+            return self.wb.web_agent_get(a["run"])
+        if act == "step":
+            return self.wb.web_agent_step({"run": a["run"], **({"event": a["event"]} if a.get("event") is not None else {})})
+        if act == "start":
+            return self.wb.web_agent_start({k: v for k, v in a.items() if k not in ("action", "run", "event")})
+        return {"error": "action 只能是 start／step／get／list"}
+
+    def _h_web_agent_answer(self, a):
+        if (a.get("decision") is None) == (a.get("controls") is None):
+            return {"error": "decision 與 controls 要給其中一個"}
+        if a.get("decision") is not None:
+            return self.wb.web_agent_step({"run": a["run"], "decision": a["decision"]})
+        c = a["controls"] if isinstance(a["controls"], dict) else {}
+        return self.wb.web_agent_step({"run": a["run"], "event": dict({"type": "controls"},
+                                       **{k: c[k] for k in ("storyboard", "cast") if k in c})})
+
+    def _h_web_agent_pick(self, a):
+        """只准挑這一次拍片、這一鏡、已經生成好的版本（同桌面 _h_agent_pick 的檢查）。"""
+        cur = self.wb.web_agent_film(a["run"])
+        shot = next((s for s in cur.get("shots") or [] if s.get("key") == a["shot_key"]), None)
+        if shot is None:
+            return {"error": "這一次拍片沒有 %s 這一鏡" % a["shot_key"]}
+        v = next((x for x in shot.get("versions") or [] if x.get("take") == a["take"]), None)
+        if v is None:
+            return {"error": "%s 不是這一次拍片 %s 的版本（先用 agent_film_preview 看清單）" % (a["take"], a["shot_key"])}
+        if not v.get("src"):
+            return {"error": "這一版沒有生成好的片（%s），不能當定稿" % v.get("status")}
+        self.wb.take_pick(a["take"])
+        return dict(self.wb.web_agent_film(a["run"]), picked={"shot_key": a["shot_key"], "take": a["take"], "by": "agent"})
+
     # ── 桌面本機才有、不花錢的兩支（docs/human-only-actions.md b1、b6）──
     def _add_local_media_tools(self, add):
         wb = self.wb
@@ -1948,16 +2094,20 @@ class Registry:
                 out[name] = {"error": str(e)[:200]}
         return {"switches": out, "how_to_change": "只有使用者本人能切：請他打開 App 的設定頁，在「Agent」區塊或「匯出引擎」那一格改。"}
 
+    def _ui_wb(self):
+        """介面描述檔打哪一支：本機 /api/local/ui-desc（self.wb）；網頁版開了 STUDIO_WEB_UI_MCP 時是 /api/agent/ui-desc。"""
+        return getattr(self, "_web_ui", None) or self.wb
+
     def _ui_catalog(self):
-        return self.wb.ui_desc_get(catalog=True)      # 伺服器那份（filming.ui_edit.actions_catalog＋訪談題目）是權威，不抄
+        return self._ui_wb().ui_desc_get(catalog=True)      # 伺服器那份（filming.ui_edit.actions_catalog＋訪談題目）是權威，不抄
 
     def _h_ui_get(self, a):
         if a.get("name"):
-            return self.wb.ui_desc_get(name=a["name"])
-        lst = self.wb.ui_desc_get()
+            return self._ui_wb().ui_desc_get(name=a["name"])
+        lst = self._ui_wb().ui_desc_get()
         out = {"profiles": lst.get("items"), "active": lst.get("active"), "can_undo": lst.get("can_undo")}
         if lst.get("active"):
-            rec = self.wb.ui_desc_get(name=lst["active"])
+            rec = self._ui_wb().ui_desc_get(name=lst["active"])
             out.update(desc=rec.get("desc"), prefs=rec.get("prefs"), preview=rec.get("preview"))
         else:
             out["preview"] = "（預設框架：沒有自訂面板）"
@@ -1965,7 +2115,7 @@ class Registry:
 
     def _h_ui_edit(self, a):
         try:
-            return self.wb.ui_desc_post({"op": "edit", "name": a.get("name") or "draft", "ops": a["ops"]})
+            return self._ui_wb().ui_desc_post({"op": "edit", "name": a.get("name") or "draft", "ops": a["ops"]})
         except ApiError as e:
             p = e.payload if isinstance(e.payload, dict) else {}
             if "op_index" in p:
@@ -1973,7 +2123,7 @@ class Registry:
             raise
 
     def _ui_preview(self, name):
-        rec = self.wb.ui_desc_get(name=name)
+        rec = self._ui_wb().ui_desc_get(name=name)
         return {"name": name, "text": rec.get("preview"), "screenshot": None,
                 "note": "截圖要起瀏覽器，等 e2e 的 A／B 決定後才開放；文字預覽就是面板由上往下的樣子"}
 
@@ -2060,8 +2210,8 @@ class Registry:
 
     # ── 導演控制與 3D 機位（dirctl-mcp，桌面本機才有；使用者 16:08 核心架構：Agent 經 MCP 直接寫、不走允許，
     #    安全網是回預設與還原）。都不花錢；算法都在伺服器（filming/dir_controls、camera_rigs），這裡不抄 ──
-    def _add_dirctl_tools(self, add):
-        wb = self.wb
+    def _add_dirctl_tools(self, add, web=False):
+        wb = self._dc_wb()
         add("dirctl_catalog",
             "導演控制的選項表：運鏡 id（30 種，含中文與冷門標記）、速度、六欄（lens／style／color／light／location／sound）、"
             "景別、角度、走位（x：left／center／right，depth：front／mid／back，facing）、對準角色的機位與景別、各欄上限，"
@@ -2086,7 +2236,7 @@ class Registry:
             _obj({"project_id": {"type": "string"}, "shot": {"type": ["integer", "string"]},
                   "dc": {"type": ["object", "null"]}, "undo": {"type": "boolean"}}, ["project_id", "shot"]),
             self._h_shot_dirctl)
-        if gate_on("previs_blocking_sync"):
+        if web or gate_on("previs_blocking_sync"):        # 網頁版（④D）跟著 STUDIO_WEB_DIRCTL_MCP 一起開
             add("previs_blocking_sync",
                 "場面調度：把某一鏡的 3D 預演裡人偶擺在哪（左中右、前中後、面向、走到哪）換算成這一鏡導演控制的 blocking。"
                 "換算規則跟畫面上「放進動作來源」同一份。預設只回草稿（blocking、notes、合併後的 dc、原本的 prev）；"
@@ -2096,27 +2246,31 @@ class Registry:
                       "t": {"type": "number"}, "apply": {"type": "boolean"}}, ["project_id", "shot"]),
                 self._h_previs_blocking_sync)
 
+    def _dc_wb(self):
+        """導演控制打哪一支：桌面本機的 /api/dir-controls*、/api/works/shot-*（self.wb）；網頁版開了 STUDIO_WEB_DIRCTL_MCP 時是 /api/agent/dirctl/*。"""
+        return getattr(self, "_web_dc", None) or self.wb
+
     def _h_previs_rig(self, a):
         scene = a.get("scene")
         if scene is None:
             key = a.get("scene_key") or ""
             if not key.startswith("previs"):
                 raise ValidationError("要給 scene，或 scene_key（previs- 開頭的 store 鍵）")
-            scene = self.wb.store_get(key).get("value")
+            scene = self._dc_wb().store_get(key).get("value")
             if not isinstance(scene, dict):
                 raise ValidationError("store 裡沒有這個預演場景：%s" % key)
-        return self.wb.previs_rig(scene, a["spec"])
+        return self._dc_wb().previs_rig(scene, a["spec"])
 
     def _h_previs_blocking_sync(self, a):
         body = {"project_id": a["project_id"], "shot": a["shot"]}
         if a.get("t") is not None:
             body["t"] = a["t"]
-        r = self.wb.work_shot_blocking(body)
+        r = self._dc_wb().work_shot_blocking(body)
         if a.get("apply") is not True:
             return dict(r, applied=False)
         if r.get("error") or not r.get("dc"):
             return dict(r, applied=False)
-        w = self.wb.work_shot_dirctl({"project_id": a["project_id"], "shot": a["shot"], "dc": r["dc"]})
+        w = self._dc_wb().work_shot_dirctl({"project_id": a["project_id"], "shot": a["shot"], "dc": r["dc"]})
         return dict(r, applied=True, written=w)
 
     def _h_shot_dirctl(self, a):
@@ -2127,7 +2281,7 @@ class Registry:
             body["dc"] = a["dc"]
         else:
             raise ValidationError("要給 dc（物件，或 null＝清掉），或 undo: true")
-        return self.wb.work_shot_dirctl(body)
+        return self._dc_wb().work_shot_dirctl(body)
 
     def _h_storyboard_quote(self, a):
         out, total, unknown = [], 0.0, False
@@ -2706,6 +2860,69 @@ def _video_edit_on(local):
     name = "STUDIO_VIDEO_EDIT" if local else "STUDIO_VIDEO_EDIT_WEB"
     on = lambda n: os.environ.get(n, "off").strip().lower() == "on"   # noqa: E731
     return on(name) or on("STUDIO_SEGMENT_FIX")                         # 壞段替換（kind=segment）走同一支工具
+
+
+def _web_ui_mcp_on():
+    """網頁版的介面描述檔（studio_admin.web_ui_mcp_on 同一個開關）。"""
+    return os.environ.get("STUDIO_WEB_UI_MCP", "").strip().lower() in ("1", "on", "true")
+
+
+class _WebUiDesc:
+    """_add_ui_tools 用的 wb：ui_desc_get／ui_desc_post 改打網頁版那一支（參數與回應同一份）。"""
+
+    def __init__(self, wb):
+        self.wb = wb
+
+    def ui_desc_get(self, **kw):
+        return self.wb.web_ui_desc_get(**kw)
+
+    def ui_desc_post(self, body):
+        return self.wb.web_ui_desc_post(body)
+
+
+def _web_dirctl_on():
+    """網頁版的導演控制與場面調度（studio_admin.web_dirctl_on 同一個開關）。"""
+    return os.environ.get("STUDIO_WEB_DIRCTL_MCP", "").strip().lower() in ("1", "on", "true")
+
+
+class _WebDirctl:
+    """_add_dirctl_tools 用的 wb：導演控制那幾支改打網頁版 /api/agent/dirctl/*（參數與回應同一份）；store_get 照舊。"""
+
+    def __init__(self, wb):
+        self.wb = wb
+
+    def dir_controls_get(self, full=False):
+        return self.wb.web_dirctl_catalog()
+
+    def dir_controls_preview(self, desc):
+        return self.wb.web_dirctl_post("preview", desc)
+
+    def previs_rig(self, scene, spec):
+        return self.wb.web_dirctl_post("rig", {"scene": scene, "spec": spec})
+
+    def work_shot_dirctl(self, body):
+        return self.wb.web_dirctl_post("shot", body)
+
+    def work_shot_blocking(self, body):
+        return self.wb.web_dirctl_post("blocking", body)
+
+    def store_get(self, key):
+        return self.wb.store_get(key)
+
+
+def _web_chat_on():
+    """網頁版的對話即介面（studio_admin.web_chat_on 同一個開關）。"""
+    return os.environ.get("STUDIO_WEB_CHAT", "").strip().lower() in ("1", "on", "true")
+
+
+def _web_agent_loop_on():
+    """網頁版的 Filming Agent 主迴圈（studio_admin.web_agent_loop_on 同一個開關）。"""
+    return os.environ.get("STUDIO_WEB_AGENT_LOOP", "").strip().lower() in ("1", "on", "true")
+
+
+def _web_long_film_on():
+    """網頁版的長片（studio_admin.web_long_film 同一個開關）：遠端 MCP 跑在伺服器裡，讀得到伺服器的環境變數。"""
+    return os.environ.get("STUDIO_WEB_LONG_FILM", "").strip().lower() in ("1", "on", "true")
 
 
 def _web_concat_on():

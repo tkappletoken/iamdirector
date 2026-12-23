@@ -84,6 +84,7 @@ def sha256_file(path):
             h.update(chunk)
     return h.hexdigest()
 import approvals       # noqa: E402
+import asr             # noqa: E402  —— 語音轉文字的共用層（跟網頁版 /api/transcribe 同一份）
 import cast_refs       # noqa: E402
 import sfx_library     # noqa: E402  —— 音效庫與配樂對拍（STUDIO_SFX_LIBRARY，預設關；跟網頁版同一份）
 import my_sfx          # noqa: E402  —— 我的音效（匯入、改名、標籤、刪除）：桌面版的音效庫只有自己的＋串接，沒有平台音效庫
@@ -223,8 +224,8 @@ CONCAT_NAME = re.compile(r"(?:^|/)download\?id=([A-Za-z0-9_-]{1,64})$")
 # 只收純檔名：沒有斜線、沒有 ..、副檔名只能是 .mp4；拿到的 id 照樣走 _cache_job 在本機找。
 CONCAT_FILE = re.compile(r"([A-Za-z0-9_-]{1,64})\.mp4")      # 用 fullmatch：$ 會放過結尾的換行
 CAST_IMAGE_DEFAULT = "gpt-image-2"     # 角色定裝照的預設（金鑰面板沒選時；MODEL-DEFAULTS 的推薦第一支）
-ASR_DEFAULT = "qwen3-asr-flash"        # 字幕辨識的預設（同上）
-ASR_MAX = 10 * 1024 * 1024             # AppleToken /v2/audio/transcriptions 的單檔上限
+ASR_DEFAULT = asr.ASR_DEFAULT          # 字幕辨識的預設（同上；值在共用層 asr.py）
+ASR_MAX = asr.ASR_MAX                  # AppleToken /v2/audio/transcriptions 的單檔上限
 IMAGE_MAGIC = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif"))
 JOB_SRC = re.compile(r"^/api/download\?id=([A-Za-z0-9_-]{1,64})$")
 SHA_SRC = re.compile(r"^/api/(?:audio/content|local/media)\?sha=([0-9a-f]{64})$")
@@ -236,8 +237,8 @@ QUOTE_TTL = 3600
 BODY_MAX = 512 * 1024
 # 表演筆記的語音輸入（/api/transcribe 的 body.audio）：瀏覽器 MediaRecorder 錄的一段音，data URL。
 # 解出來的原始錄音上限跟上游一樣是 ASR_MAX；base64 會大 4/3，再留一點給 JSON 包裝
-AUDIO_DATA = re.compile(r"^data:audio/(webm|ogg|wav|x-wav|wave)(?:;codecs=[A-Za-z0-9.,\"-]{1,40})?;base64,([A-Za-z0-9+/=]+)$")
-AUDIO_EXT = {"webm": ".webm", "ogg": ".ogg", "wav": ".wav", "x-wav": ".wav", "wave": ".wav"}
+AUDIO_DATA = asr.AUDIO_DATA
+AUDIO_EXT = asr.AUDIO_EXT
 DRAIN_MAX = 64 * 1024 * 1024             # 提早回應時最多讀掉多少沒用的 body；超過就關線（不替對方把記憶體讀爆）
 BODY_LIMITS = {"/api/assets": 24 * 1024 * 1024, "/api/image-generate": 24 * 1024 * 1024,
                "/api/export": 24 * 1024 * 1024, "/api/local/work-import": 2 * 1024 * 1024,
@@ -578,31 +579,16 @@ DIRCTL_OFF = "導演控制的預覽送出句已關閉（STUDIO_LOCAL_DIRCTL=off�
 from shot_controls import DC_BLOCK_KEYS, DC_BY, DC_KEYS, dc_clean, dc_controls, dc_desc  # noqa: E402,F401
 
 
-def _shot_index(board, shot):
-    if isinstance(shot, int) and not isinstance(shot, bool):
-        return shot - 1 if 1 <= shot <= len(board) else None
-    if isinstance(shot, str) and shot:
-        for i, s in enumerate(board):
-            if isinstance(s, dict) and s.get("sid") == shot:
-                return i
-    return None
+from shot_dirctl import shot_index as _shot_index, previs_keys  # noqa: E402,F401  （跟網頁版同一份，④D）
 PREVIS_RIG_OFF = "3D 預演的對準角色已關閉（STUDIO_LOCAL_PREVIS_RIG=off）"
 PREVIS_GLB_OFF = "3D 預演下載 .glb 還沒開"
 BLOCKING_SYNC_OFF = "預演站位換算成導演控制還沒開（STUDIO_LOCAL_BLOCKING_SYNC=on 才有，預設關）"
-_PREVIS_KEY = re.compile(r"^[a-z0-9_-]{1,32}$")
-_PREVIS_SID = re.compile(r"^[a-z0-9]{4,}$")
 
 
 def blocking_sync_on():
     return os.environ.get("STUDIO_LOCAL_BLOCKING_SYNC", "").strip().lower() in ("1", "on", "true")
 
 
-def previs_keys(pid, sid):
-    """一鏡的預演場景存在哪（＝ui2 STUDIO-R4 的 suffixNow／shotKey）：('previs-<專案前 8 碼>-<sid>' 或 '', 舊的整個專案一鍵)。"""
-    seg = re.sub(r"[^0-9a-z]", "", str(pid or ""), flags=re.I)[:8].lower()
-    suffix = "-" + seg if seg else ""
-    k = "previs" + suffix + "-" + str(sid or "")
-    return (k if _PREVIS_KEY.match(k) and _PREVIS_SID.match(str(sid or "")) else ""), "previs" + suffix
 _LOGIN = "登入 iamdirector 帳號後才有這一項"
 # Agent 動態（本機版）：Agent 經 MCP 的 timeline_place／timeline_trim 記一筆動作，開著的工作台（ui2 的 pollFeed）照做——
 # 人看得到、隨時能在畫面上改回來（核心架構）。export（請人匯出）只收人：Agent 那邊等使用者決定（agent_surface.LOCAL_PENDING_USER）
@@ -624,6 +610,9 @@ MISSING = {
     "/api/line-timing": "這個功能還沒開放",       # STUDIO_LINE_TIMING=on 時從這裡拿掉、宣告進 api（同網頁版）
     "/api/auto-edit": "這個功能還沒開放",         # STUDIO_AUTO_EDIT=on 時從這裡拿掉、宣告進 api（同網頁版）
     "/api/scene-angles": "這個功能還沒開放",     # STUDIO_SCENE_ANGLES=on 時從這裡拿掉、宣告進 api（同網頁版）
+    # 網頁版的接縫設定與首幀接力（STUDIO_WEB_LONG_FILM）：本機版在 /api/local/film-settings、主迴圈的 frame_relay
+    "/api/film-settings": "本機的接縫設定在設定頁的「長片與接縫」",
+    "/api/frame-relay": "本機的首幀接力在設定頁的「Agent」區塊",
     "/api/assets/mirror": "本機模式只有你自己的金鑰，不需要複製素材",
     "/api/archive": "雲端封存只在網頁版（作品存在你這台電腦，備份用「同步到雲端」）",
     "/api/youtube/status": _LOGIN, "/api/youtube/connect": _LOGIN, "/api/youtube/disconnect": _LOGIN,
@@ -2632,6 +2621,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             return self._json(e.code, {"error": e.msg})
         body = cast_refs.with_ref_labels(body)    # 參考圖自動標定（STUDIO_REF_LABELS，預設關＝只拿掉 ref_labels）
+        body = templates._model_caps().with_frame_field(body)    # 首幀照模型換欄位；放在角色參考圖之後（那段靠 frame_images 判斷互斥）
         try:
             r = self.state.call("/quote", payload=body)
         except ConsoleError as e:
@@ -2695,6 +2685,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             return self._json(e.code, {"error": e.msg})
         body = cast_refs.with_ref_labels(body)    # 參考圖自動標定（STUDIO_REF_LABELS，預設關＝只拿掉 ref_labels）
+        body = templates._model_caps().with_frame_field(body)    # 首幀照模型換欄位；放在角色參考圖之後（那段靠 frame_images 判斷互斥）
         body, clean_info = _pc().prepare(body)   # LibTV P1（STUDIO_PROMPT_CLEAN，預設 off＝逐字元原樣）
         want_sheet = bool(body.get("require_confirmation"))
         try:
@@ -3222,115 +3213,39 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── 導演控制給 Agent 用（dirctl-mcp）──
     def _dirctl_catalog_full(self, base):
-        from filming import dir_controls as D      # 只在 Agent 要完整選項表時載入
-        base = dict(base, director={
-            "sizes": dict(D.SIZE_IDS), "angles": dict(D.ANGLES), "xs": dict(D.XS), "depths": dict(D.DEPTHS),
-            "facings": dict(D.FACINGS), "rigs": {k: list(v) for k, v in D.RIG_SIZES.items()},
-            "limits": {"name": D.MAX_NAME, "note": D.MAX_NOTE, "notes": D.MAX_NOTES, "actors": D.MAX_ACTORS,
-                       "prompt": D.MAX_PROMPT},
-            "dc_keys": list(DC_KEYS), "blocking_keys": list(DC_BLOCK_KEYS)})
-        return self._json(200, base)
+        import shot_dirctl                        # 完整選項表跟網頁版同一份（④D）
+        return self._json(200, shot_dirctl.catalog_full(base))
 
     def _shot_dirctl(self, body):
-        """寫一鏡的 dc（作品那一格分鏡 sb_<專案>）：讀、驗、改、寫在同一個交易。dc=None 清掉；undo 換回 dc_prev。"""
-        from filming import dir_controls as D
-        import shot_controls
-        body = body if isinstance(body, dict) else {}
-        pid, shot = body.get("project_id"), body.get("shot")
-        undo = body.get("undo") is True
-        if not undo and "dc" not in body:
-            return self._json(400, {"error": "要給 dc（物件，或 null＝清掉），或 undo: true"})
-        new = body.get("dc")
-        if not undo and new is not None:
-            try:
-                new = dict(dc_clean(new), by="agent")     # 經這支寫進來的就是 Agent 寫的，不收呼叫端自稱
-                D.check(dc_desc(new))                  # 跟送件時組句同一道驗證
-                shot_controls.check(dc_controls(new))
-            except (ValueError, shot_controls.ControlsError) as e:
-                return self._json(400, {"error": "dc 不合法：%s" % e})
-
-        def tx(conn, uid):
-            studio_store._check_pid(pid)
-            key = studio_store.board_key(pid)
-            board = studio_store.kv_get(conn, uid, key).get("value")
-            if not isinstance(board, list) or not board:
-                raise studio_store.StoreError(404, "not_found", "找不到這部作品的分鏡")
-            idx = _shot_index(board, shot)
-            if idx is None:
-                raise studio_store.StoreError(404, "no_shot", "這部作品沒有這一鏡（shot 用 1 起算的第幾鏡，或 sid）")
-            sh = dict(board[idx])
-            prev = sh.get("dc")
-            nxt = sh.get("dc_prev") if undo else new
-            sh.pop("dc", None)
-            sh.pop("dc_prev", None)
-            if nxt:
-                sh["dc"] = nxt
-            if prev:
-                sh["dc_prev"] = prev
-            board = list(board)
-            board[idx] = sh
-            studio_store.kv_put(conn, uid, key, board)
-            return {"key": key, "shot": idx + 1, "sid": sh.get("sid"), "dc": sh.get("dc"), "prev": prev}
+        """寫一鏡的 dc（作品那一格分鏡 sb_<專案>）：讀、驗、改、寫在同一個交易。dc=None 清掉；undo 換回 dc_prev。
+        驗證與寫入跟網頁版同一份（shot_dirctl，④D）；這裡多一個畫面輪詢用的 rev。"""
+        import shot_dirctl
+        got, bad = shot_dirctl.parse_write(body)
+        if bad:
+            return self._json(*bad)
+        pid, shot, new, undo = got
         try:
-            out = self.state.db.run(tx)
+            out = self.state.db.run(lambda conn, uid: shot_dirctl.write(conn, uid, pid, shot, new, undo)[0])
         except studio_store.StoreError as e:
             return self._json(e.code, e.body)
         out["rev"] = self.state.bump_dirctl(out["key"], out.get("sid"))
-        out["note"] = "已寫入這一鏡；送件時有 dc 就帶（跟畫面開關無關）。開著的導演台幾秒內自動重讀這一格"
+        out["note"] = shot_dirctl.WRITTEN_NOTE
         return self._json(200, out)
 
     def _shot_blocking(self, body):
-        """一鏡的 3D 預演站位 → blocking 草稿（不寫入）。回 {shot, sid, scene_key, t, blocking, notes, dc, prev[, error]}：
-        dc＝原本的 dc＋合併後的 blocking（mergeBlocking 同一份規則；不含 by），照 shot-dirctl 同一道驗證；不合法時 dc 是 null、error 說原因。"""
+        """一鏡的 3D 預演站位 → blocking 草稿（不寫入）。換算跟網頁版同一份（shot_dirctl.blocking_draft，④D）。"""
         if not blocking_sync_on():
             return self._json(501, {"error": BLOCKING_SYNC_OFF})
-        from filming import dir_controls as D, previs_blocking as PB
-        import shot_controls
+        import shot_dirctl
         body = body if isinstance(body, dict) else {}
-        pid, shot, t = body.get("project_id"), body.get("shot"), body.get("t", 0)
-        if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 <= t <= 30:
+        pid, shot, t = body.get("project_id"), body.get("shot"), shot_dirctl.parse_t(body)
+        if t is None:
             return self._json(400, {"error": "t 是第幾秒（0–30）"})
-
-        def tx(conn, uid):
-            studio_store._check_pid(pid)
-            board = studio_store.kv_get(conn, uid, studio_store.board_key(pid)).get("value")
-            if not isinstance(board, list) or not board:
-                raise studio_store.StoreError(404, "not_found", "找不到這部作品的分鏡")
-            idx = _shot_index(board, shot)
-            if idx is None:
-                raise studio_store.StoreError(404, "no_shot", "這部作品沒有這一鏡（shot 用 1 起算的第幾鏡，或 sid）")
-            sh = board[idx] if isinstance(board[idx], dict) else {}
-            key, legacy = previs_keys(pid, sh.get("sid"))
-            scene = studio_store.kv_get(conn, uid, key).get("value") if key else None
-            if not isinstance(scene, dict):
-                old = studio_store.kv_get(conn, uid, legacy).get("value")
-                scene = old.get(sh.get("sid")) if isinstance(old, dict) and sh.get("sid") else None
-                key = legacy if isinstance(scene, dict) else key
-            return idx, sh, key, scene
         try:
-            idx, sh, key, scene = self.state.db.run(tx)
+            idx, sh, key, scene = self.state.db.run(lambda conn, uid: shot_dirctl.blocking_read(conn, uid, pid, shot))
         except studio_store.StoreError as e:
             return self._json(e.code, e.body)
-        if not isinstance(scene, dict):
-            return self._json(404, {"error": "這一鏡還沒有 3D 預演場景（先在畫面上開 3D 預演擺好人偶）", "sid": sh.get("sid")})
-        res = PB.blocking_from_scene(scene, t)
-        prev = sh.get("dc") if isinstance(sh.get("dc"), dict) else None
-        out = {"shot": idx + 1, "sid": sh.get("sid"), "scene_key": key, "t": t, "blocking": res["blocking"],
-               "notes": res["notes"], "dc": None, "prev": prev}
-        if not res["blocking"]:
-            out["error"] = "預演裡沒有看得到、有名字的人偶" + ("：" + "、".join(res["notes"]) if res["notes"] else "")
-            return self._json(200, out)
-        dc = {k: v for k, v in (prev or {}).items() if k != "by"}
-        dc["blocking"] = PB.merge((prev or {}).get("blocking"), PB.flat(res["blocking"]))
-        try:
-            dc = dc_clean(dc)
-            D.check(dc_desc(dc))                       # 跟 shot-dirctl、送件時組句同一道驗證
-            shot_controls.check(dc_controls(dc))
-        except (ValueError, shot_controls.ControlsError) as e:
-            out["error"] = "合併後的導演控制不合法：%s" % e
-            return self._json(200, out)
-        out["dc"] = dc
-        return self._json(200, out)
+        return self._json(*shot_dirctl.blocking_draft(idx, sh, key, scene, t))
 
     def _previs_from_dc(self, body):
         """一鏡的 dc → 3D 預演的初始場景。算法在 shot_controls.previs_from_dc（網頁版共用同一份）。"""
@@ -4122,7 +4037,7 @@ class Handler(BaseHTTPRequestHandler):
         n = body.get("n") if isinstance(body.get("n"), int) and 1 <= body.get("n") <= 4 else 1
         model = body.get("model") if isinstance(body.get("model"), str) and body["model"].strip() else CAST_IMAGE_DEFAULT
         name = str(body.get("name") or "ref").strip()[:60] or "ref"
-        send = {"model": model.strip(), "prompt": prompt.strip(), "n": n, "response_format": "b64_json"}
+        send = upstream.with_n({"model": model.strip(), "prompt": prompt.strip(), "response_format": "b64_json"}, n)
         started = int(time.time())
         try:
             r = st.call("/images/generations", payload=send, timeout=IMAGE_TIMEOUT)
@@ -4178,7 +4093,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "只能轉錄這台電腦裡的成片或音檔"})
         if not st.ffmpeg:
             return self._json(409, {"error": "轉錄要先把音軌抽出來，這台找不到 ffmpeg"})
-        model = body.get("model") if isinstance(body.get("model"), str) and body["model"].strip() else ASR_DEFAULT
+        model = asr.model_of(body)
         try:
             sha = self._cache_job(m.group(1)) if m else ms.group(1)
         except ConsoleError as e:
@@ -4188,73 +4103,56 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "本機沒有這個檔案"})
         work = tempfile.mkdtemp(prefix="asr-", dir=st.data_dir)
         try:
-            wav = os.path.join(work, "a.wav")
-            p = subprocess.run([st.ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-i", path, "-vn", "-ac", "1",
-                                "-ar", "16000", "-c:a", "pcm_s16le", wav], capture_output=True, timeout=120)
-            if p.returncode != 0 or not os.path.exists(wav) or os.path.getsize(wav) <= 44:
+            wav = asr.to_wav(st.ffmpeg, path, work)
+            if wav is None or asr.is_silent(wav):
                 return self._json(200, {"text": "", "note": "這支沒有音軌"})
-            if os.path.getsize(wav) > ASR_MAX:
-                return self._json(413, {"error": "音軌太長（超過上游 10MB 的上限，約 5 分鐘）"})
-            with open(wav, "rb") as f:
-                data = "data:audio/wav;base64," + base64.b64encode(f.read()).decode()
+            data = asr.wav_data_uri(wav)
+        except asr.AsrError as e:
+            return self._json(e.code, {"error": e.msg})
         except (OSError, subprocess.SubprocessError):
             return self._json(500, {"error": "抽音軌失敗"})
         finally:
             shutil.rmtree(work, ignore_errors=True)
         try:
-            r = st.call("/audio/transcriptions", payload={"model": model.strip(), "file": data,
-                                                          "response_format": "json"}, timeout=GENERATE_TIMEOUT)
+            r = st.call("/audio/transcriptions", payload=asr.payload(model, data), timeout=GENERATE_TIMEOUT)
         except ConsoleError as e:
             return self._err(e)
-        text = r.get("text") if isinstance(r, dict) else None
-        return self._json(200, {"text": text if isinstance(text, str) else "", "payer": "own_key"})
+        return self._json(200, {"text": asr.text_of(r), "payer": "own_key"})
 
     def _transcribe_audio(self, body):
         """表演筆記的語音輸入：瀏覽器錄的一段音（body.audio：data URL，audio/webm、ogg 或 wav）→ 跟全部轉錄同一條：
         ffmpeg 轉成 16kHz 單聲道 wav、ASR_MAX 上限 → /v2/audio/transcriptions（用使用者自己的金鑰）。
         錄音只在這台的暫存資料夾裡待到轉完，不留檔。"""
         st = self.state
-        m = AUDIO_DATA.match(body["audio"]) if isinstance(body.get("audio"), str) else None
-        if not m:
-            return self._json(400, {"error": "錄音要是 audio/webm、audio/ogg 或 audio/wav 的 data URL"})
         try:
-            raw = base64.b64decode(m.group(2), validate=True)
-        except (binascii.Error, ValueError):
-            return self._json(400, {"error": "錄音的內容解不開"})
-        if not raw:
-            return self._json(400, {"error": "錄音是空的"})
-        if len(raw) > ASR_MAX:
-            return self._json(413, {"error": "錄音太長（超過上游 10MB 的上限，約 5 分鐘）"})
+            raw, ext = asr.decode_recording(body.get("audio"))
+        except asr.AsrError as e:
+            return self._json(e.code, {"error": e.msg})
         if not st.ffmpeg:
             return self._json(409, {"error": "轉錄要先把錄音轉成 wav，這台找不到 ffmpeg"})
-        model = body.get("model") if isinstance(body.get("model"), str) and body["model"].strip() else ASR_DEFAULT
+        model = asr.model_of(body)
         work = tempfile.mkdtemp(prefix="asr-", dir=st.data_dir)
         try:
-            src = os.path.join(work, "in" + AUDIO_EXT[m.group(1)])
+            src = os.path.join(work, "in" + ext)
             with open(src, "wb") as f:
                 f.write(raw)
-            wav = os.path.join(work, "a.wav")
-            p = subprocess.run([st.ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-i", src, "-vn", "-ac", "1",
-                                "-ar", "16000", "-c:a", "pcm_s16le", wav], capture_output=True, timeout=120)
-            if p.returncode != 0 or not os.path.exists(wav):
+            wav = asr.to_wav(st.ffmpeg, src, work)
+            if wav is None:
                 return self._json(400, {"error": "錄音讀不出來（格式不對或檔案壞了）"})
-            if os.path.getsize(wav) <= 44:
+            if asr.is_silent(wav):
                 return self._json(200, {"text": "", "note": "錄音裡沒有聲音"})
-            if os.path.getsize(wav) > ASR_MAX:
-                return self._json(413, {"error": "錄音太長（超過上游 10MB 的上限，約 5 分鐘）"})
-            with open(wav, "rb") as f:
-                data = "data:audio/wav;base64," + base64.b64encode(f.read()).decode()
+            data = asr.wav_data_uri(wav, too_long="錄音太長（超過上游 10MB 的上限，約 5 分鐘）")
+        except asr.AsrError as e:
+            return self._json(e.code, {"error": e.msg})
         except (OSError, subprocess.SubprocessError):
             return self._json(500, {"error": "處理錄音失敗"})
         finally:
             shutil.rmtree(work, ignore_errors=True)
         try:
-            r = st.call("/audio/transcriptions", payload={"model": model.strip(), "file": data,
-                                                          "response_format": "json"}, timeout=GENERATE_TIMEOUT)
+            r = st.call("/audio/transcriptions", payload=asr.payload(model, data), timeout=GENERATE_TIMEOUT)
         except ConsoleError as e:
             return self._err(e)
-        text = r.get("text") if isinstance(r, dict) else None
-        return self._json(200, {"text": text if isinstance(text, str) else "", "payer": "own_key"})
+        return self._json(200, {"text": asr.text_of(r), "payer": "own_key"})
 
     def _place_blocked(self, ids):
         """timeline_place 的片放不上去就立刻說（0.2.20 VM 驗收 c）：工作台只放得進開著那部作品的片，

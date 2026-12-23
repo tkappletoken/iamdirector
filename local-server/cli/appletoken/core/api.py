@@ -609,6 +609,19 @@ class Workbench:
         開關 STUDIO_POST_FX 沒開時伺服器回 404。"""
         return self.c.post("/api/post_fx/suggest", {"shots": shots})
 
+    def web_agent_settings(self):
+        # studio_admin._web_agent_settings：STUDIO_WEB_CONCAT 開著才有（關著回 404）
+        return self.c.get("/api/agent/settings")
+
+    # 網頁版的導演控制與場面調度（studio_admin._web_dirctl；STUDIO_WEB_DIRCTL_MCP 預設關，關著回 404）
+    def web_dirctl_catalog(self):
+        return self.c.get("/api/agent/dirctl/catalog")
+
+    def web_dirctl_post(self, what, body):
+        path = {"preview": "/api/agent/dirctl/preview", "rig": "/api/agent/dirctl/rig",
+                "shot": "/api/agent/dirctl/shot", "blocking": "/api/agent/dirctl/blocking"}[what]
+        return self.c.post(path, body)
+
     def work_shot_dirctl(self, body):
         return self.c.post("/api/works/shot-dirctl", body)
 
@@ -655,6 +668,28 @@ class Workbench:
         """交片預覽：{shots:[{key, picked, picked_by, versions:[…]}], film:{path, src}|None, missing:[鏡號]}（本機 ffmpeg 接，不花錢）。"""
         return self.c.get("/api/local/agent/film", params={"run": run})
 
+    # ── Filming Agent 主迴圈（網頁版：/api/agent/run/*，studio_admin 的 STUDIO_WEB_AGENT_LOOP；plan agent_b38981 ④A）──
+    def web_agent_plan(self, body):
+        return self.c.post("/api/agent/run/plan", body)
+
+    def web_agent_start(self, body):
+        return self.c.post("/api/agent/run/start", body, spending=True, timeout=TIMEOUT_GENERATE)
+
+    def web_agent_step(self, body):
+        return self.c.post("/api/agent/run/step", body, spending=True, timeout=TIMEOUT_GENERATE)
+
+    def web_agent_work(self, body):
+        return self.c.post("/api/agent/run/work", body, spending=True, timeout=TIMEOUT_GENERATE)
+
+    def web_agent_get(self, run):
+        return self.c.get("/api/agent/run/get", params={"run": run})
+
+    def web_agent_runs(self):
+        return self.c.get("/api/agent/run/runs")
+
+    def web_agent_film(self, run):
+        return self.c.get("/api/agent/run/film", params={"run": run})
+
     # ── 介面描述檔（桌面本機才有：/api/local/ui-desc；filming-agent m2-adaptive-ui）──
     def ui_desc_get(self, name=None, questions=False, catalog=False, onboarding=False):
         flag = "questions" if questions else "catalog" if catalog else "onboarding" if onboarding else None
@@ -663,6 +698,27 @@ class Workbench:
 
     def ui_desc_post(self, body):
         return self.c.post("/api/local/ui-desc", body)
+
+    # 網頁版的介面描述檔（studio_admin._web_ui_desc；STUDIO_WEB_UI_MCP 預設關，關著回 404）：參數與回應跟本機那支同一份（filming.ui_profiles）
+    def web_ui_desc_get(self, name=None, questions=False, catalog=False, onboarding=False):
+        flag = "questions" if questions else "catalog" if catalog else "onboarding" if onboarding else None
+        params = {"name": name} if name else ({flag: "1"} if flag else None)
+        return self.c.get("/api/agent/ui-desc", params=params)
+
+    def web_ui_desc_post(self, body):
+        return self.c.post("/api/agent/ui-desc", body)
+
+    # 網頁版的對話即介面（studio_admin._web_chat；STUDIO_WEB_CHAT 預設關，關著回 404）：參數與回應跟本機那支同一個形狀
+    def web_chat_get(self, after=0, author=None, limit=None):
+        params = {"after": str(int(after or 0))}
+        if author:
+            params["author"] = author
+        if limit:
+            params["limit"] = str(int(limit))
+        return self.c.get("/api/agent/chat", params=params)
+
+    def web_chat_post(self, body):
+        return self.c.post("/api/agent/chat", body)
 
     # ── 對話即介面（桌面本機才有：/api/local/chat；STUDIO_UI_V2_CHAT 預設關，關著回 404）──
     def chat_get(self, after=0, author=None, limit=None):
@@ -912,6 +968,16 @@ class Workbench:
         if mute_model_audio is not None:
             body["mute_model_audio"] = bool(mute_model_audio)
         return self.c.post("/api/concat", body)
+
+    def frame_relay(self, job_id):
+        """網頁版（STUDIO_WEB_LONG_FILM）：上一鏡成片的最後一格變成素材 → {ref: "asset://ast_…", id, from_job}，
+        下一鏡送件時當首幀。不花錢（只上傳素材）；用它送件時照舊報價、扣點、硬上限。"""
+        _check(job_id, JOB_ID_RE, "job id", "^[A-Za-z0-9_-]{1,64}$")
+        return self.c.post("/api/frame-relay", {"job": job_id})
+
+    def film_settings(self):
+        """網頁版（STUDIO_WEB_LONG_FILM）：這個人的接縫設定（合併成一部、匯出時淡接與聲音淡出淡入）。只能讀。"""
+        return self.c.get("/api/film-settings")
 
     def local_result(self, job_id):
         """本機模式：成品落地到這台電腦，回 {path, src}。"""

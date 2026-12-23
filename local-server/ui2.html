@@ -1159,7 +1159,7 @@ pre.err { color:var(--ng); }
         <!-- 本機伺服器的功能開關第三批（0.2.27）：同一條（桌面殼的 serverFlags）；殼認得 STUDIO_UI_V2_CHAT 才畫，舊殼整塊不出現。預設關 -->
         <div id="srvFlags3Wrap" hidden style="margin-top:14px">
           <div class="printed" style="font-weight:600">對話即介面（測試中）</div>
-          <div class="chk" id="sfUiV2ChatRow" hidden style="margin-top:6px"><input type="checkbox" id="sfUiV2Chat"><label for="sfUiV2Chat">對話區<span class="note"> · 開了之後，外部 Agent 才能用 chat_post／chat_inbox 跟你對話，回話可以夾一張能操作的卡；App 不內建語言模型、不花錢（Agent 要花錢的只受你設的上限擋）</span></label></div>
+          <div class="chk" id="sfUiV2ChatRow" hidden style="margin-top:6px"><input type="checkbox" id="sfUiV2Chat"><label for="sfUiV2Chat">對話區<span class="note"> · 打開後，你接上的 Agent 就能在工作台跟你對話。對話不花錢；Agent 做事的花費只受你設的上限擋</span></label></div>
           <div class="hint" id="srvFlags3Note">預設關。改了要重新開啟 App 才生效。</div>
           <button type="button" id="srvFlags3Relaunch" class="ghost" hidden style="margin-top:6px">重新開啟 App 套用</button>
         </div>
@@ -7605,7 +7605,8 @@ document.addEventListener('keydown', e => {
   function quotaRefreshOnFetch(prev, refresh) {
     const POSTS = ['/api/generate', '/api/image-generate', '/api/image-outpaint', '/api/post-process',
                    '/api/audio/speech', '/api/audio/music', '/api/storyboard', '/api/qc', '/api/export',
-                   '/api/agent/pending/decide', '/api/text-prop'];
+                   '/api/agent/pending/decide', '/api/text-prop',
+                   '/api/shop/buy', '/api/image', '/api/transcribe', '/api/video-edit'];
     const POLLS = ['/api/status', '/api/audio/music-status', '/api/confirm-status'];
     return function (input, opts) {
       const res = prev.apply(this, arguments);
@@ -27001,7 +27002,7 @@ window.__AGENT_TX_POST__ = function (body) {
       try { window.__MAINLINE_FILM_SYNC__(String(a.project_id)); } catch (_) {}
     }
     // Agent 精準改分鏡（shot_edit／shot_move，伺服器記的列）：開著的是那部作品就重讀再合併，不拿舊的蓋回去
-    if ((it.tool === 'shot_edit' || it.tool === 'shot_move') && !it.action && a.project_id && typeof window.__MAINLINE_SHOT_SYNC__ === 'function') {
+    if ((it.tool === 'shot_edit' || it.tool === 'shot_move' || it.tool === 'shot_dirctl_set') && !it.action && a.project_id && typeof window.__MAINLINE_SHOT_SYNC__ === 'function') {
       try { window.__MAINLINE_SHOT_SYNC__(String(a.project_id), a.sids, a.order); } catch (_) {}
     }
     if (it.action === 'place' && Array.isArray(a.job_ids)) tryPlace(a.job_ids.map(String), it);
@@ -33343,6 +33344,76 @@ function provPriceLine(box, sheet) {
 })();
 /* ══ FILM-SETTINGS:END ══ */
 
+/* ══ FILM-SETTINGS-WEB（網頁版的接縫設定；plan_0455e0 第 6 項）══
+ * 伺服器開著長片（manifest.web_long_film）才有：GET /api/film-settings 讀得到才出現，改了就 POST 回去（只有你本人能改：Agent 一律 403）。
+ * 共用上面那一塊 #filmSetWrap，只留合併成一部與匯出用得到的三項（畫面淡接、原聲淡出淡入、淡接秒數），說明換成網頁的說法；
+ * 長片接力、接縫重做、去掉接力首幀是桌面主迴圈的事，這裡藏起來。沒開（預設）與桌面本機第一行就 return，畫面一個字都不變。
+ * ⚠ tests/film_settings_web_ui.mjs 切出這一段在 Node 裡跑。 */
+(() => {
+  const S = window.__STUDIO__;
+  if (!(S && S.web_long_film && !S.local)) return;
+  const $ = id => document.getElementById(id);
+  const wrap = $('filmSetWrap'), note = $('filmSetNote'), reset = $('filmSetReset');
+  if (!wrap) return;
+  const PATH = '/api/film-settings';
+  const ROWS = [{ id: 'fsSeamXfade', key: 'seam_xfade' }, { id: 'fsSeamAfade', key: 'seam_afade' },
+    { id: 'fsSeamSeconds', key: 'seam_xfade_seconds', num: true }];
+  ['fsLongFilm', 'fsSeamRedo', 'fsSeamTrim'].forEach(id => {
+    const c = $(id), h = $(id + 'Note');
+    if (c && c.parentNode) c.parentNode.hidden = true;
+    if (h) h.hidden = true;
+  });
+  const TEXT = { fsSeamXfade: ' · 合併成一部與匯出時，段落之間淡接，總長不變；不花錢',
+    fsSeamAfade: ' · 合併成一部與匯出時，每段原聲頭尾淡出淡入，對嘴時間不變；不花錢' };
+  Object.keys(TEXT).forEach(id => {
+    const n = document.querySelector('label[for="' + id + '"] .note');
+    if (n) n.textContent = TEXT[id];
+  });
+  const BASE = '預設全關。只有你本人能改（Agent 讀得到、改不了）；下一次合併成一部或匯出就照新的設定。';
+  const RANGE = [0.05, 1.5];
+  const say = t => { if (note) note.textContent = BASE + (t ? ' ' + t : ''); };
+  say('');
+  const show = d => {
+    const items = d && d.items;
+    if (!items || typeof items !== 'object') return false;
+    ROWS.forEach(row => {
+      const ctl = $(row.id), it = items[row.key], hint = $(row.id + 'Note');
+      if (!ctl || !it) return;
+      if (row.num) ctl.value = String(it.value); else ctl.checked = it.on === true;
+      const fixed = it.source === 'env';
+      ctl.disabled = fixed;
+      if (hint) hint.textContent = fixed ? '這一項目前由網站統一設定，在這裡改不會生效。' : '';
+    });
+    wrap.hidden = false;
+    return true;
+  };
+  const load = () => fetch(PATH).then(r => (r.ok ? r.json() : null)).then(show).catch(() => false);
+  const post = body => fetch(PATH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(r => r.json().catch(() => ({})).then(d => ({ ok: r.ok, d })))
+    .then(({ ok, d }) => {
+      if (ok && show(d)) { say(''); return; }
+      say('沒有存進去：' + (errMsg(d) || '伺服器沒有回應') + '。畫面已經回到原本的設定。');
+      return load();
+    })
+    .catch(() => { say('沒有存進去：連不到伺服器。畫面已經回到原本的設定。'); return load(); });
+  load();
+  ROWS.forEach(row => {
+    const ctl = $(row.id);
+    if (!ctl) return;
+    ctl.addEventListener('change', () => {
+      if (!row.num) return post({ [row.key]: ctl.checked === true });
+      const v = Number(ctl.value);
+      if (!(ctl.value !== '' && isFinite(v) && v >= RANGE[0] && v <= RANGE[1])) {
+        say('淡接秒數要是 ' + RANGE[0] + '–' + RANGE[1] + ' 之間的數字，沒有存。');
+        return load();
+      }
+      return post({ [row.key]: Math.round(v * 1000) / 1000 });
+    });
+  });
+  if (reset) reset.addEventListener('click', () => post({ on: null }));
+})();
+/* ══ FILM-SETTINGS-WEB:END ══ */
+
 /* ══ POSTBLOCKS-PANEL（plan post-blocks_4502ed PB3）══
  * 匯出面板的積木清單。**放在設定開關後面**（設定頁「進階」的 #pbPanel，存在這台瀏覽器），預設關著：
  * 關著時 section() 什麼都不做、apply() 原樣回 body——匯出面板跟以前一個字都不差。
@@ -35231,13 +35302,16 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
   const S = window.__STUDIO__;
   if (!S) return;
   const KEY = 'iamd-perf-voice';
-  const NOTE = '會用你的金鑰、產生費用';
+  // 桌面本機，或網頁版開了 STUDIO_TRANSCRIBE_WEB（manifest 帶 transcribe_web，plan_0455e0 ②）才有這顆鍵
+  const ON_SITE = !!(S.local || S.transcribe_web);
+  const NOTE = S.local ? '會用你的金鑰、產生費用' : '會扣點數';
   const MAX_MS = 120000;                      // 一段最多 2 分鐘（webm／opus 約 1MB，遠低於上游 10MB）
   const isOn = () => { try { return localStorage.getItem(KEY) === 'on'; } catch (e) { return false; } };
   (() => {
     const row = document.getElementById('perfVoiceRow'), box = document.getElementById('perfVoice');
-    if (!row || !box || !S.local) return;
+    if (!row || !box || !ON_SITE) return;
     row.hidden = false;
+    if (!S.local) { const n = row.querySelector('.note'); if (n) n.textContent = ' · ' + NOTE; }
     box.checked = isOn();
     box.onchange = () => {
       try { localStorage.setItem(KEY, box.checked ? 'on' : 'off'); } catch (e) {}
@@ -35259,7 +35333,7 @@ window.__UI_CTX__ = { resolve: kind => uiCtxResolve(kind, uiCtxEnv()) };
   const errText = d => errMsg(d) || '';
   /** 一顆錄音鍵＋一行說明。onText(辨識出的文字) 由 paintPerf 接回筆記。關著或不是桌面本機 → null */
   function button(onText) {
-    if (!S.local || !isOn()) return null;
+    if (!ON_SITE || !isOn()) return null;
     const wrap = document.createElement('span');
     wrap.className = 'pv-voice';
     const b = document.createElement('button');
@@ -35822,7 +35896,8 @@ function agFilmModel(st, items) {
 })();
 /* ══ STUDIO-AGENTRUN:END ══ */
 /* ══ STUDIO-CHAT（對話即介面；docs/ui-v2.md 第 11 節 B 第一期）══
- * 桌面本機、而且 manifest 帶 ui_v2_chat（STUDIO_UI_V2_CHAT=on）才有；網頁版與開關關著時第一行就 return，畫面一個節點都不加。
+ * manifest 帶 ui_v2_chat 才有：桌面本機（STUDIO_UI_V2_CHAT=on）打 /api/local/chat；網頁版（STUDIO_WEB_CHAT=on）另帶 chat_path。
+ * 開關關著時第一行就 return，畫面一個節點都不加。
  * 人在這裡打字 → /api/local/chat（author=human）；外部 Agent 用 MCP chat_inbox 讀、chat_post 回話，回話可以夾一張卡。
  * 卡片只收元件表（__STUDIO__.ui_components）裡 inline 的 id，按「打開」才把那個既有元件畫進卡片：
  *   stage         主線目前這一步（哪部作品、第幾步），「回到這一步」切回主線
@@ -35832,8 +35907,8 @@ function agFilmModel(st, items) {
  * ⚠ tests/chat_panel.mjs 切出這一段在 Node 裡跑。 */
 (() => {
   const S = window.__STUDIO__ || {};
-  if (!(S.local && S.ui_v2_chat)) return;
-  const PATH = '/api/local/chat';
+  if (!(S.ui_v2_chat && (S.local || S.chat_path))) return;
+  const PATH = S.local ? '/api/local/chat' : S.chat_path;
   const COMPS = S.ui_components || {};
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const errText = d => errMsg(d) || '';
@@ -35869,7 +35944,7 @@ function agFilmModel(st, items) {
   x.setAttribute('aria-label', '收起對話');
   head.append(x);
   const list = el('div', 'chat-list');
-  const note = el('p', 'chat-note', '外部 Agent 經 MCP 的 chat_inbox 讀你說的話、chat_post 回話。' +
+  const note = el('p', 'chat-note', '你接上的 Agent 會看到你說的話，並在這裡回你。' +
     (!!(window.__STUDIO__ && window.__STUDIO__.approval_cards) ? '要花錢的事照舊要你在核准卡上按。' : '要花錢的事 Agent 直接做，只有你在設定設的上限會擋。'));
   const form = el('form', 'chat-form');
   const input = el('textarea', 'chat-input');
@@ -35899,7 +35974,7 @@ function agFilmModel(st, items) {
     body.textContent = '';
     body.hidden = false;
     const undo = (MOUNT[cid] || (() => null))(body);
-    if (undo === null) body.append(el('p', 'chat-note', '這張卡（' + cid + '）在這一頁還打不開。'));
+    if (undo === null) body.append(el('p', 'chat-note', '這張卡在這一頁還打不開。'));
     opened = { undo, body, btn: b };
     b.textContent = '收起';
   }
@@ -35914,7 +35989,7 @@ function agFilmModel(st, items) {
       const box = el('div', 'chat-card');
       box.dataset.component = cid;
       const top = el('div', 'chat-card-head');
-      top.append(el('span', null, comp && comp.label ? comp.label : cid));
+      top.append(el('span', null, comp && comp.label ? comp.label : '卡片'));
       const body = el('div', 'chat-card-body');
       body.hidden = true;
       if (comp && comp.mount === 'inline') {

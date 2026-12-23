@@ -102,6 +102,22 @@ def frames_payload(model, first=None, last=None):
     return {"frame_images": frames}, notes
 
 
+def with_frame_field(body):
+    """畫面一律把首幀送成 frame_images 物件；實測過要別的欄位的模型照表換（sailflow＝image_url、gputw＝字串陣列）。
+    沒登記的、帶尾幀的（這幾家沒實測過寫法）原樣回傳，不猜。網頁與桌面的報價、送件都過這一支。"""
+    fi = body.get("frame_images") if isinstance(body, dict) else None
+    if not (isinstance(fi, list) and len(fi) == 1 and isinstance(fi[0], dict)
+            and fi[0].get("frame_type") == "first_frame" and fi[0].get("image_url")):
+        return body
+    ff = caps(body.get("model")).get("first_frame") or {}
+    if ff.get("status") != "ok" or ff.get("field") not in ("frame_images_str", "image_url"):
+        return body
+    extra = frames_payload(body["model"], fi[0]["image_url"])[0]
+    if not extra:                                             # 內容不合法、換不出欄位：原樣交給上游判斷，不默默拿掉首幀
+        return body
+    return dict({k: v for k, v in body.items() if k != "frame_images"}, **extra)
+
+
 def res_priced(model):
     """這個模型是不是照解析度計價（系列名比對，大小寫不分；跟 ui2 modelCaps 的 res_priced 同一份清單）。"""
     m = str(model or "").lower()
