@@ -143,7 +143,7 @@ test('Linux arm64 的 AppImage 用靜態執行段（預設那一包要 libz.so�
   const { toolsets, ...rest } = arm;
   const { toolsets: t0, ...base } = pkg.build;
   assert.deepEqual(rest, base);
-  const bc = fs.readFileSync(path.join(root, '.github', 'workflows', 'build-check.yml'), 'utf8');
+  const bc = fs.readFileSync(path.join(root, '.github', 'workflows', 'build-check.yml'), 'utf8').replace(/\r\n/g, '\n');
   for (const [name, s] of [['release.yml', jobs(wf).linux], ['build-check.yml', bc]]) {
     assert.match(s, /\[ "\$\{ARCH\}" = arm64 \] && extra=\(--config electron-builder\.linux-arm64\.js\)\n\s*npx electron-builder --linux AppImage deb "--\$\{ARCH\}" "\$\{extra\[@\]\}"/, `${name} 打包 arm64 沒帶設定檔`);
     assert.match(s, /bash scripts\/check-appimage\.sh/, `${name} 沒有在乾淨系統上試跑`);
