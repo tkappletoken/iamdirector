@@ -278,6 +278,7 @@ jobs:
           chmod +x "${app}"
           "${app}" --appimage-extract >/dev/null
           test -x squashfs-root/iamdirector || { echo "::error::AppImage 裡沒有 iamdirector 主程式"; exit 1; }
+          bash scripts/check-appimage.sh "${app}"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
