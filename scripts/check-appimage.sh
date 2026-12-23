@@ -11,7 +11,8 @@ docker run --rm --network none -v "${app}:/app.AppImage:ro" ubuntu:24.04 bash -c
   cd /tmp
   /app.AppImage --appimage-extract >/dev/null
   test -x squashfs-root/iamdirector || { echo "AppImage 裡沒有 iamdirector 主程式"; exit 1; }
-  # The launcher entry keeps the arguments it always had
-  grep -h "^Exec=" squashfs-root/*.desktop | tee /dev/stderr | grep -q -- "--no-sandbox"
+  grep -h "^Exec=" squashfs-root/*.desktop
+  # Without user namespaces the launcher itself has to fall back to --no-sandbox
+  grep -q "unshare -Ur true" squashfs-root/AppRun
 ' || { echo "::error::AppImage 在乾淨的 Ubuntu 24.04 上跑不起來或內容不對"; exit 1; }
 echo "AppImage 正常：$(basename "${app}")"

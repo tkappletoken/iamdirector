@@ -139,9 +139,9 @@ test('Windows 上傳不帶 __uninstaller.exe（不然 release-manifest 會數到
 test('Linux arm64 的 AppImage 用靜態執行段（預設那一包要 libz.so，乾淨的 Ubuntu 沒有）；其他設定跟 package.json 一樣', () => {
   const arm = require('../electron-builder.linux-arm64.js');
   assert.equal((arm.toolsets || {}).appimage, '1.0.3', '沒有換執行段');
-  assert.deepEqual(arm.appImage.executableArgs, ['--no-sandbox'], '桌面捷徑的參數要跟以前一樣');
-  const { toolsets, appImage, ...rest } = arm;
-  const { toolsets: t0, appImage: a0, ...base } = pkg.build;
+  assert.ok(!JSON.stringify(arm).includes('no-sandbox'), '不准寫死關沙箱（AppRun 偵測到不能用才會加）');
+  const { toolsets, ...rest } = arm;
+  const { toolsets: t0, ...base } = pkg.build;
   assert.deepEqual(rest, base);
   const bc = fs.readFileSync(path.join(root, '.github', 'workflows', 'build-check.yml'), 'utf8');
   for (const [name, s] of [['release.yml', jobs(wf).linux], ['build-check.yml', bc]]) {
