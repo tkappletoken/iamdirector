@@ -261,7 +261,9 @@ jobs:
         env:
           USE_SYSTEM_FPM: ${{ matrix.arch == 'arm64' && 'true' || '' }}
           ARCH: ${{ matrix.arch }}
-        run: npx electron-builder --linux AppImage deb "--${ARCH}" --publish never
+        run: |
+          extra=(); [ "${ARCH}" = arm64 ] && extra=(--config electron-builder.linux-arm64.js)
+          npx electron-builder --linux AppImage deb "--${ARCH}" "${extra[@]}" --publish never
       - name: 驗證 AppImage 與 deb
         env:
           ARCH: ${{ matrix.arch }}
