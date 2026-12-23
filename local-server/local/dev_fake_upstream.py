@@ -105,6 +105,16 @@ def frames_rejected(body):
     return None
 
 
+def n_rejected(body):
+    """照真上游：目錄（FAKE["models"]）寫 constraints.acceptsN false 的生圖模型沒有 n 這個參數，連 n=1 都回 400
+    （12-22 u27 正式站：角色頁生參考圖選 Seedream 5.5）。目錄沒寫的不擋（既有測試照舊）。"""
+    rows = [m for m in (FAKE.get("models") or []) if isinstance(m, dict)]
+    row = next((m for m in rows if body.get("model") in (m.get("ref"), m.get("slug"), m.get("id"))), None)
+    if row and "n" in body and (row.get("constraints") or {}).get("acceptsN") is False:
+        return "%s 每次固定產生 1 張圖，不接受 n" % str(row.get("ref") or "").split("/")[-1]
+    return None
+
+
 def seconds_rejected(body):
     """照 AppleToken gateway validate.ts：目錄（FAKE["models"]）這個模型有寫秒數規則（allowed_seconds／min_seconds／
     max_seconds，首幀模式再套 modes.first_frame／first_last_frame）時，報價就擋不收的秒數。目錄沒寫的模型不擋
@@ -361,6 +371,10 @@ class FakeUpstream(BaseHTTPRequestHandler):
                                    "expires_at": datetime.datetime.fromtimestamp(exp, datetime.timezone.utc).isoformat(),
                                    "resolved": {k: v for k, v in body.items() if k != "require_confirmation"},
                                    "status": "needs_confirmation"})
+        if p in ("/v2/quote", "/v2/images/generations"):
+            why = n_rejected(body) or (frames_rejected(body) if p == "/v2/quote" else None)
+            if why:
+                return self._out(400, {"error": {"code": "validation_error", "message": why}})
         if p == "/v2/quote":
             res_ok = _catalog_res(body.get("model"))
             if res_ok and body.get("resolution") and body["resolution"] not in res_ok:
