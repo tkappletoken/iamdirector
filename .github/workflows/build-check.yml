@@ -68,7 +68,9 @@ jobs:
         run: |
           set -euo pipefail
           case "${OS}" in
-            linux) npx electron-builder --linux AppImage deb "--${ARCH}" --publish never ;;
+            linux)
+              extra=(); [ "${ARCH}" = arm64 ] && extra=(--config electron-builder.linux-arm64.js)
+              npx electron-builder --linux AppImage deb "--${ARCH}" "${extra[@]}" --publish never ;;
             win)   npx electron-builder --win nsis "--${ARCH}" --publish never ;;
             mac)   node scripts/dist-mac.mjs ;;
           esac
@@ -98,6 +100,10 @@ jobs:
               /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "${app}/Contents/Info.plist" | grep -qx iamdirector ;;
           esac
           echo "架構正確：${OS} ${ARCH}"
+
+      - name: AppImage 在乾淨的 Ubuntu 24.04 上要跑得起來
+        if: matrix.os == 'linux'
+        run: bash scripts/check-appimage.sh dist/*.AppImage
 
       - name: Windows x64 安裝冒煙（靜默安裝、啟動、本機伺服器要回 tools/list、關掉）
         if: matrix.os == 'win' && matrix.arch == 'x64'

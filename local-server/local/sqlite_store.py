@@ -1,9 +1,26 @@
+"""本機模式的資料庫：SQLite，讓**正式站那支 studio_store.py 原封不動**跑在上面。
+
+studio_store 的 SQL 是寫給 PostgreSQL 的（%s 參數、::uuid、::jsonb、btrim、now()、= ANY(%s)）。
+這裡不另抄一份專案／KV 的邏輯——抄的那份會跟正式站漂移，而七步主線靠的就是
+/api/store、/api/projects 的回應形狀。改成在游標這一層把那幾種寫法翻成 SQLite 的：
+
+    %s            → ?
+    ::uuid ::jsonb → 拿掉（SQLite 不分型別；jsonb 欄位用宣告型別 JSONB + 轉換器讀回 dict）
+    btrim(        → trim(
+    now()         → CURRENT_TIMESTAMP
+    = ANY(%s)     → IN (?, ?, …)（依參數長度展開）
+
+只翻 studio_store 用到的這幾種。**新寫法沒翻到時要炸，不要靜靜跑錯**：SQLite 看到 ::uuid
+會丟語法錯誤，那正是我們要的（tests/test_local_mode.py 拿 studio_store 的每一支函式實跑）。
+
+需要 SQLite ≥ 3.35（RETURNING）。資料庫檔放在使用者資料夾，只有本機一位使用者。
+"""
 import json
 import os
 import re
 import sqlite3
 
-LOCAL_UID = "local"
+LOCAL_UID = "local"          # 本機只有一個人；studio_store 的 tenant_id 一律用這個
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -151,7 +168,10 @@ CREATE TABLE IF NOT EXISTS chain_runs (
 );
 """
 
+# 已經存在的表要補的欄位（跟正式站的 migration 同步；只加可為 NULL 的欄位）。開庫時缺哪個補哪個——
+# CREATE TABLE IF NOT EXISTS 不會替舊的資料庫檔加欄位，桌面版的使用者手上可能是上一版建的表。
 ADD_COLUMNS = (
+    # 035_approvals_async（2026-11-19）：核准卡跟上游報價脫鉤、一批一張卡
     ("approval_cards", "payload", "JSONB"), ("approval_cards", "quote_expires_at", "TEXT"),
     ("approval_cards", "approved_points", "TEXT"), ("approval_cards", "approved_upstream", "TEXT"),
     ("approval_cards", "batch_id", "TEXT"), ("approval_cards", "note", "TEXT"),
@@ -163,9 +183,12 @@ sqlite3.register_converter("JSONB", lambda b: json.loads(b.decode("utf-8")))
 
 _ANY = re.compile(r"=\s*ANY\(%s\)", re.I)
 
+
 def translate(sql, params):
+    """PostgreSQL 寫法 → SQLite。回 (sql, params)。"""
     params = list(params or ())
     if _ANY.search(sql):
+        # 依出現順序找出是第幾個 %s，把那個 list 參數展開
         out, pi, pos = [], 0, 0
         new_params = []
         for m in re.finditer(r"%s", sql):
@@ -189,6 +212,7 @@ def translate(sql, params):
     sql = re.sub(r"\bbtrim\(", "trim(", sql)
     sql = re.sub(r"\bnow\(\)", "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", sql)
     return sql, params
+
 
 class _Cursor:
     def __init__(self, cur):
@@ -215,15 +239,18 @@ class _Cursor:
     def rowcount(self):
         return self._cur.rowcount
 
-class Conn:
 
-    LOCAL_SQLITE = True
+class Conn:
+    """studio_store 期待的 conn：只用到 cursor() 當 context manager。"""
+
+    LOCAL_SQLITE = True        # approvals.ledger_ready：本機沒有 agent_spend_ledger（042 只在網頁版的庫）
 
     def __init__(self, raw):
         self._raw = raw
 
     def cursor(self):
         return _Cursor(self._raw.cursor())
+
 
 class LocalDB:
     def __init__(self, path):
@@ -240,6 +267,8 @@ class LocalDB:
         raw.close()
 
     def _private(self):
+        """資料庫只給自己讀寫（0600，跟資料夾裡其他檔一樣）：新庫先用 0600 建空檔再讓 sqlite 開（-wal／-shm 照主檔的權限建）；
+        舊版留下的 0644 開機時改一次。改不了（例如 Windows 的權限模型）就算了，不擋開機。"""
         try:
             os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600))
         except OSError:
@@ -259,6 +288,7 @@ class LocalDB:
         return raw
 
     def run(self, fn, *args):
+        """在一個交易裡跑 studio_store 的函式；例外就回滾。"""
         raw = self._open()
         try:
             raw.execute("BEGIN IMMEDIATE")
@@ -271,7 +301,10 @@ class LocalDB:
         finally:
             raw.close()
 
+
 def ensure_project(conn, uid, pid, name):
+    """匯入雲端作品時用：照指定的 id 建專案（studio_store.create_project 的 id 是隨機的）。
+    已經有這個 id 就只改名；名字跟別的專案撞名時後面加「（雲端）」。回實際用的名字。"""
     with conn.cursor() as cur:
         cur.execute("SELECT name FROM studio_projects WHERE tenant_id = %s AND id = %s", (uid, pid))
         if cur.fetchone() is not None:

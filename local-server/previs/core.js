@@ -1,14 +1,31 @@
+/* 3D 預演的純邏輯（計畫 897779 P5a／P5b／P5c，2026-11-03）
+ *
+ * 這支**不 import three、不碰 DOM**：場景資料的形狀、關鍵幀內插、從 r2-02 運鏡欄位
+ * 產生攝影機路徑、秒數對齊、分色指派、匯出尺寸與編碼候選。editor.js 只負責畫與操作。
+ * tests/previs_behavior.mjs 直接 import 這支在 Node 裡跑。
+ *
+ * 單位：公尺、度、秒。y 朝上；角色預設面向 +z（朝著預設攝影機）。
+ *
+ * 影片研究的三條規矩（897779 overview）落在這裡的地方：
+ *   ① 做減法     角色只有頭、上身、下身三塊（FIG），不給手腳。
+ *   ② 分色標記   角色與綁了素材表的道具用 R3 的分色（KEY_HEX 那八色之一）；
+ *                 場景元件一律中性灰，不搶標記色。方塊正面亮、背面暗（旋轉鏡頭看得出正反）。
+ *   ③ 動作外觀分家 預演只交代位置、機位、時機；motionNote() 那段提示詞明講外觀照參考圖。
+ */
 
 export const VERSION = 1;
 export const FPS = 24;
 export const MAX_OBJS = 40;
 export const MAX_KEYS = 200;
-export const DUR_MIN = 2;
+export const DUR_MIN = 2;          // 上游參考影片的下限（Seedance 系列 2–15 秒）
 export const DUR_MAX = 15;
 
+/* R3 的分色（KEY_COLORS）。這裡只放色碼與英文名，順序跟 R3 一樣；中文名由 R3 那側顯示。 */
 export const KEY_HEX = ['#8b5cf6', '#22c55e', '#f97316', '#3b82f6', '#ef4444', '#eab308', '#ec4899', '#14b8a6'];
 export const NEUTRAL = { floor: '#b9bdc3', wall: '#c9ccd1', box: '#a7acb3', cyl: '#a7acb3', ramp: '#a7acb3', prop: '#9ea3aa' };
 
+/* 角色三塊，比例是身高的倍數（1.72 m 時：下身 0.83、上身 0.62、頭 0.25）。
+ * 塊與塊之間留 1% 身高的縫，模型才讀得出「三塊」而不是一根柱子。 */
 export const FIG = {
   lower: { w: 0.22, h: 0.48, d: 0.13 },
   upper: { w: 0.27, h: 0.36, d: 0.15 },
@@ -27,6 +44,7 @@ export function figureParts(height) {
   return { lower: lo, upper: up, head: hd, top: hd.y + hd.h / 2 };
 }
 
+/* 道具：真實尺寸（公分，寬×高×深）。入門者挑一個就有正確的比例；選了之後尺寸可以改。 */
 export const PROP_PRESETS = [
   ['chair', '椅子', [45, 90, 48]], ['table', '桌子', [120, 75, 70]], ['cafe', '咖啡桌', [70, 75, 70]],
   ['cup', '杯子', [8, 10, 8]], ['phone', '手機', [7, 15, 1]], ['bag', '包包', [32, 26, 12]],
@@ -36,10 +54,11 @@ export const PROP_PRESETS = [
 ];
 export const SET_PIECES = { floor: [1200, 2, 1200], wall: [400, 300, 12], box: [100, 100, 100], cyl: [60, 100, 60], ramp: [200, 60, 200] };
 
+/* 景別 → 畫面高度（公尺）與預設焦距；角度 → 機位高度與滾轉 */
 const SIZE_FRAME = { ews: [14, 24], ws: [5, 28], ms: [1.7, 35], mcu: [0.95, 50], cu: [0.5, 85], ecu: [0.24, 100] };
 const SPEED_K = { slow: 0.6, steady: 1, fast: 1.6 };
 export const FOCALS = [18, 24, 28, 35, 50, 85, 135];
-export const SENSOR_H = 24;
+export const SENSOR_H = 24;            // 35mm 全片幅，焦距對 FOV 的換算基準
 
 export const vfov = mm => 2 * Math.atan(SENSOR_H / 2 / Math.max(6, Number(mm) || 35)) * 180 / Math.PI;
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -51,6 +70,10 @@ export const snap = (t, fps) => Math.round(Number(t) * (fps || FPS)) / (fps || F
 let _n = 0;
 export const newId = p => (p || 'o') + Date.now().toString(36).slice(-4) + (++_n).toString(36) + Math.random().toString(36).slice(2, 5);
 
+/* ───────────────────────── 場景資料 ───────────────────────── */
+/** obj: {id, kind, name, who, color, size:[w,h,d] 公尺（角色只用 size[1] 身高）, base:{p,r,s}, keys:[{t,p,r,s,e}]}
+ *  cam: {base:{p, look, mm, roll}, keys:[{t,p,look,mm,roll}], move}
+ *  scene: {v, dur, fps, aspect, objs, cam, model} */
 export function makeObj(kind, opt) {
   const o = opt || {};
   const KIND = ['char', 'prop', 'floor', 'wall', 'box', 'cyl', 'ramp'];
@@ -68,6 +91,7 @@ export function makeObj(kind, opt) {
   };
 }
 
+/** KV 讀回來的東西不可信（舊版、別的分頁寫壞的、手改的）：整理成可用的形狀，數量有上限。 */
 export function normalize(raw, fallback) {
   const s = raw && typeof raw === 'object' ? raw : {};
   const fb = fallback || {};
@@ -83,17 +107,21 @@ export function normalize(raw, fallback) {
     const b = o.base || {};
     out.base = { p: v3(b.p, [0, 0, 0]), r: v3(b.r, [0, 0, 0]), s: v3(b.s, [1, 1, 1]).map(x => clamp(x, 0.05, 40)) };
     out.keys = normKeys(o.keys, k => ({ t: k.t, p: v3(k.p, out.base.p), r: v3(k.r, out.base.r), s: v3(k.s, out.base.s), e: ['io', 'in', 'out'].includes(k.e) ? k.e : 'lin' }));
+    // 基本形狀組成的道具（A2，STUDIO_TEXT_PROPS）：只有帶了 parts 的才留這個鍵（舊場景存回去一字不差）
     const parts = out.kind === 'prop' ? normParts(o.parts) : null;
     if (parts) out.parts = parts;
+    // 人偶姿勢（A8，STUDIO_PREVIS_POSE）：只有帶了 pose 的角色才留（舊場景存回去一字不差）；hip＝坐下時髖關節高度
     if (out.kind === 'char' && POSES.includes(o.pose)) {
       out.pose = o.pose;
       if (o.pose === 'sit' && typeof o.hip === 'number' && o.hip >= 0.05 && o.hip <= 3) out.hip = r3(o.hip);
-      if (o.pose === 'sit' && typeof o.rest === 'number' && o.rest >= 0.05 && o.rest <= 3) out.rest = r3(o.rest);
+      if (o.pose === 'sit' && typeof o.rest === 'number' && o.rest >= 0.05 && o.rest <= 3) out.rest = r3(o.rest);   // B1b：面前桌面的高度
       if (typeof o.sit_on === 'string' && o.sit_on) out.sit_on = o.sit_on.slice(0, 24);
+      // 姿勢隨時間切換（C1，STUDIO_PREVIS_POSE_KEYS）：只有帶了 pose_keys 的角色才留（舊場景存回去一字不差）
       const pk = normPoseKeys(o.pose_keys);
       if (pk) out.pose_keys = pk;
-      if (typeof o.look === 'string' && o.look) out.look = o.look.slice(0, 24);
+      if (typeof o.look === 'string' && o.look) out.look = o.look.slice(0, 24);   // C3 視線（STUDIO_PREVIS_LOOK_AT）：只有帶了才留
     }
+    // 手持道具（C2，STUDIO_PREVIS_HOLD）：只有帶了 hold 的道具才留（舊場景存回去一字不差）
     if (out.kind === 'prop' && o.hold && typeof o.hold.id === 'string' && o.hold.id) out.hold = { id: o.hold.id.slice(0, 24), hand: o.hold.hand === 'l' ? 'l' : 'r' };
     return out;
   }).filter(Boolean);
@@ -104,6 +132,7 @@ export function normalize(raw, fallback) {
     move: String(c.move || '').slice(0, 20),
     base: { p: v3(cb.p, [0, 1.55, 5]), look: v3(cb.look, [0, 1.2, 0]), mm: clamp(num(cb.mm, 35), 8, 300), roll: clamp(num(cb.roll, 0), -180, 180) },
   };
+  // 運鏡疊加微調：只有動過的才留著（camAdjust 回 null＝沒有這個鍵，舊場景存回去一字不差）
   const adj = camAdjust(c.adjust);
   if (adj) cam.adjust = adj;
   cam.keys = normKeys(c.keys, k => ({ t: k.t, p: v3(k.p, cam.base.p), look: v3(k.look, cam.base.look),
@@ -114,10 +143,13 @@ export function normalize(raw, fallback) {
     fps: FPS,
     aspect: /^\d{1,2}:\d{1,2}$/.test(s.aspect || '') ? s.aspect : (fb.aspect || '16:9'),
     objs, cam,
+    // 主角身高：只有存過的才留著；沒有就不加這個鍵（舊場景存回去一字不差）
     ...(typeof s.subject_height === 'number' && s.subject_height >= 0.05 && s.subject_height <= 3 ? { subject_height: r3(s.subject_height) } : {}),
+    // 燈光（A9）：只有帶了合法 preset 的才留著（舊場景存回去一字不差）
     ...(normLights(s.lights) ? { lights: normLights(s.lights) } : {}),
   };
 }
+/* ── 燈光預設（plan 3d-forma-blender A9；＝filming/lights.py，tests/test_previs_lights.py 對照） ── */
 export const LIGHT_PRESETS = {
   day: [[['key', -35, 55, '#fff4e0', 3.0]], ['#bcd0ee', 0.6]],
   window: [[['key', -80, 20, '#fff1d6', 2.6]], ['#7f8796', 0.22]],
@@ -133,6 +165,7 @@ export function normLights(l) {
   return out;
 }
 const lr6 = v => Math.round(v * 1e6) / 1e6 + 0;
+/** {preset, az, intensity} → {lights: [{name, dir（從主體指向燈）, color, energy}], ambient: {color, energy}} */
 export function resolveLights(spec) {
   const [ls, [ac, ae]] = LIGHT_PRESETS[spec.preset];
   const rot = spec.az || 0, k = spec.intensity != null ? spec.intensity : 1;
@@ -144,9 +177,13 @@ export function resolveLights(spec) {
     ambient: { color: ac, energy: lr6(ae * k) },
   };
 }
+/* 基本形狀道具的零件（＝filming/prop_shapes.normalize 的輸出：公尺、底部貼地）。不合法的零件丟掉，一個都不剩就回 null。 */
+// capsule／torus（A3，STUDIO_PREVIS_PRIMS）照實際尺寸生成（shapeMesh），其他照單位形狀縮放。
+// 編輯器一律收得下（場景裡有，才是伺服器開著時建的）；沒用到這兩種的場景 normalize 輸出不變
 export const PART_SHAPES = ['box', 'cyl', 'cone', 'sphere', 'wedge', 'capsule', 'torus'];
 export const SIZED_SHAPES = ['capsule', 'torus'];
 const SHAPE_SEG = 24, SHAPE_CAP = 6, SHAPE_TUBE = 12;
+/** capsule／torus 的網格（公尺，零件自己的座標系）：{pos, nor, idx}。＝filming/prop_shapes.py _capsule／_torus 逐頂點相同 */
 export function shapeMesh(shape, size) {
   const pos = [], nor = [], idx = [];
   if (shape === 'capsule') {
@@ -207,7 +244,9 @@ export function normParts(list) {
   return out.length ? out : null;
 }
 
-export const FURNITURE_PRESETS = ['table', 'cafe', 'chair'];
+/* 桌子＝桌面＋四腳（plan 3d-forma-blender B1）：＝filming/furniture.py parts()，逐項相同（tests/test_previs_table_legs.py 用 Node 對照）。
+ * 不是桌類回 null。坐在桌邊時腿伸進桌面下方不再算穿模；手伸進桌面照樣會報。 */
+export const FURNITURE_PRESETS = ['table', 'cafe', 'chair'];   // B5：椅子＝椅面＋四腳＋椅背（椅面高 45 公分）
 export function furnitureParts(preset, size) {
   if (!FURNITURE_PRESETS.includes(preset)) return null;
   const r = v => Math.round(v * 1e4) / 1e4 + 0;
@@ -234,7 +273,7 @@ function normPoseKeys(list) {
     const q = { t: r3(clamp(Number(k.t), 0, 30)), pose: k.pose };
     if (k.pose === 'sit' && typeof k.hip === 'number' && k.hip >= 0.05 && k.hip <= 3) q.hip = r3(k.hip);
     if (k.pose === 'sit' && typeof k.rest === 'number' && k.rest >= 0.05 && k.rest <= 3) q.rest = r3(k.rest);
-    if (k.pose === 'sit' && k.lock === true) q.lock = true;
+    if (k.pose === 'sit' && k.lock === true) q.lock = true;     // C8 鎖腳（STUDIO_PREVIS_FOOT_LOCK）：只有帶了才留
     return q;
   }).sort((a, b) => a.t - b.t).filter((k, i, a) => i === 0 || k.t - a[i - 1].t > 1e-4);
   return ks.length >= 2 ? ks : null;
@@ -246,12 +285,15 @@ function normKeys(list, fix) {
     .filter((k, i, a) => i === 0 || k.t - a[i - 1].t > 1e-4);
 }
 
+/* ───────────────────────── 內插 ───────────────────────── */
 const lerp = (a, b, u) => a + (b - a) * u;
 const ease = u => u * u * (3 - 2 * u);
+/** Catmull-Rom（均勻）。四點 p0..p3，u ∈ [0,1] 在 p1→p2 之間。 */
 function cr(p0, p1, p2, p3, u) {
   const u2 = u * u, u3 = u2 * u;
   return 0.5 * ((2 * p1) + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 + (-p0 + 3 * p1 - 3 * p2 + p3) * u3);
 }
+/** 在 keys 裡找 t 落在哪一段。回 {i, u}：i 是前一個 key 的索引，u ∈ [0,1]。 */
 export function segment(keys, t) {
   if (!keys.length) return null;
   if (t <= keys[0].t) return { i: 0, u: 0 };
@@ -271,16 +313,18 @@ function splineV(keys, f, i, u) {
 }
 const linV = (a, b, u) => [0, 1, 2].map(k => lerp(a[k], b[k], u));
 
+/** 物件在 t 的姿態 {p, r, s}。沒有關鍵幀 → base。位置走 Catmull-Rom（彎道自然），旋轉縮放線性。 */
 export function sampleObj(o, t) {
   const ks = o.keys || [];
   if (!ks.length) return { p: o.base.p.slice(), r: o.base.r.slice(), s: o.base.s.slice() };
   const g = segment(ks, t);
   const L = ks.length - 1;
   if (g.i >= L || g.u === 0) { const k = ks[g.i]; return { p: k.p.slice(), r: k.r.slice(), s: k.s.slice() }; }
-  const e = ks[g.i + 1].e;
+  const e = ks[g.i + 1].e;     // in／out（A10）：沒用到的場景跟以前逐格相同
   const u = e === 'io' ? ease(g.u) : e === 'in' ? g.u * g.u : e === 'out' ? g.u * (2 - g.u) : g.u;
   return { p: splineV(ks, 'p', g.i, u), r: linV(ks[g.i].r, ks[g.i + 1].r, u), s: linV(ks[g.i].s, ks[g.i + 1].s, u) };
 }
+/** 攝影機在 t：{p, look, mm, roll} */
 export function sampleCam(cam, t) {
   const ks = cam.keys || [];
   if (!ks.length) return { p: cam.base.p.slice(), look: cam.base.look.slice(), mm: cam.base.mm, roll: cam.base.roll || 0 };
@@ -291,6 +335,8 @@ export function sampleCam(cam, t) {
   return { p: splineV(ks, 'p', g.i, g.u), look: splineV(ks, 'look', g.i, g.u), mm: lerp(a.mm, b.mm, g.u), roll: lerp(a.roll || 0, b.roll || 0, g.u) };
 }
 
+/* 跟拍（B3，伺服器 STUDIO_PREVIS_FOLLOW）：攝影機位置照原本的運鏡走，每一格把注視點對到被跟的角色（Blender 的 Track To）。
+ * plan.follow＝角色 id，plan.follow_smooth（0–0.9）越大轉得越慢；每秒 6 格、最多 120 段。＝camera_path.follow_path，逐格相同。 */
 export function followPath(cam, scene, plan, poseAim) {
   const o = scene.objs.find(x => x.id === plan.follow);
   const sm = plan.follow_smooth || 0;
@@ -310,6 +356,9 @@ export function followPath(cam, scene, plan, poseAim) {
   return out;
 }
 
+/** 在 t 打一個關鍵幀（同一幀已經有就覆蓋）。
+ *  沒有任何關鍵幀、又不是在 0 秒 → 先在 0 秒把「原本的位置」記成一幀，再記這一幀：
+ *  入門者最直覺的「從原本那裡走到這裡」。回傳新的 keys（不改原陣列）。 */
 export function upsertKey(keys, t, val, before, fps) {
   const tt = r3(snap(t, fps));
   const out = (keys || []).filter(k => Math.abs(k.t - tt) > 1e-4).map(k => Object.assign({}, k));
@@ -321,9 +370,10 @@ export function moveKey(keys, from, to, dur, fps) {
   const tt = r3(clamp(snap(to, fps), 0, dur));
   const k = keys.find(x => Math.abs(x.t - from) < 1e-4);
   if (!k) return keys;
-  if (keys.some(x => x !== k && Math.abs(x.t - tt) < 1e-4)) return keys;
+  if (keys.some(x => x !== k && Math.abs(x.t - tt) < 1e-4)) return keys;   // 不疊在另一幀上
   return keys.map(x => (x === k ? Object.assign({}, x, { t: tt }) : x)).sort((a, b) => a.t - b.t);
 }
+/** 總長改短時，超出的關鍵幀收到最後一刻（不刪：拉長回來還在原位比較好，但超出的時間看不到，所以夾住） */
 export function fitKeys(keys, dur) {
   const out = [];
   (keys || []).forEach(k => {
@@ -334,15 +384,20 @@ export function fitKeys(keys, dur) {
   return out.sort((a, b) => a.t - b.t);
 }
 
+/* ───────────────────────── 運鏡 → 攝影機路徑 ───────────────────────── */
 const rad = d => d * Math.PI / 180;
+/** 環繞 T、距離 d、方位角 az（0＝在 +z 那側正對）、高度 y 的位置 */
 const around = (T, d, az, y) => [T[0] + d * Math.sin(rad(az)), y, T[2] + d * Math.cos(rad(az))];
 
+/** 預設機位：景別決定距離與焦距，角度決定高度。T 是被攝主體的注視點。 */
+/** 主角身高（scene.subject_height，公尺）→ 景別的縮放＝身高÷1.7。沒給或不合法＝1（跟以前逐格相同）。
+ *  跟後端 camera_path.subject_scale 同一個規則（tests/test_previs_rig.py 逐格對照）。 */
 export const REF_HEIGHT = 1.7;
 export function subjectScale(scene) {
   const h = scene && scene.subject_height;
   return typeof h === 'number' && h >= 0.05 && h <= 3 ? h / REF_HEIGHT : 1;
 }
-export function framing(cam, T, scale, dMin) {
+export function framing(cam, T, scale, dMin) {      // dMin（E9 照人數拉寬）：攝影機至少退到這個距離；沒帶＝跟以前逐位相同
   const c = cam || {};
   const s = scale || 1;
   const [hFrame0, mm0] = SIZE_FRAME[c.size] || SIZE_FRAME.ms;
@@ -358,14 +413,19 @@ export function framing(cam, T, scale, dMin) {
   return { d, mm, y, roll, top };
 }
 
+/** 從 r2-02 的運鏡欄位產生一條攝影機路徑（關鍵幀）。
+ *  ctx: {target:[x,y,z], dur, follow(t)→[x,y,z]|null}
+ *  回 {keys, note}：note 是這個運鏡在積木預演裡做不到或做法不同時的一句說明（畫面上顯示）。 */
 export function camPath(cam, ctx) {
   const c = cam || {};
   const T = (ctx && ctx.target) || [0, 1.2, 0];
   const dur = clamp(num(ctx && ctx.dur, 5), 0.5, 30);
   const k = SPEED_K[c.speed] || 1;
+  // 位移量照主角身高縮放（ctx.scale，預設 1：每個常數乘 1 不變，跟以前逐格相同；角度類不縮）
   const s = (ctx && ctx.scale) || 1;
   const [c24, c04, c11, c22, c7, c26, c008, c005, c006, c004] = [2.4, 0.4, 1.1, 2.2, 7, 2.6, 0.08, 0.05, 0.06, 0.04].map(v => v * s);
   const f = framing(c, T, s, (ctx && ctx.dMin) || 0);
+  // 研究（sHs0_iZJxHk）：終點留白時最後 1 秒會晃，所以運鏡在最後 1 秒前停穩、最後一秒靜止
   const moveEnd = dur > 2.5 ? dur - 1 : dur;
   const N = 8;
   const out = [];
@@ -373,6 +433,7 @@ export function camPath(cam, ctx) {
   const at = (u, pose) => out.push(Object.assign({ t: r3(u * moveEnd) }, pose));
   const pose = (p, look, mm, roll) => ({ p: p.map(r3), look: look.map(r3), mm: r3(mm), roll: r3(roll || 0) });
   const base = (az, d, y, look, mm, roll) => pose(f.top ? [T[0], y, T[2] + 0.01] : around(T, d, az, y), look || T, mm || f.mm, roll != null ? roll : f.roll);
+  // 運鏡的緩動（A10，c.ease：io 預設／in／out／lin）；沒帶 ease 時就是原本的 io
   const EZ = { io: ease, in: u => u * u, out: u => u * (2 - u), lin: u => u }[c.ease] || ease;
   const sweep = fn => { for (let i = 0; i <= N; i++) { const u = i / N; at(u, fn(EZ(u), u)); } };
   const mv = c.move || 'static';
@@ -406,6 +467,7 @@ export function camPath(cam, ctx) {
       const fol = ctx && typeof ctx.follow === 'function' ? ctx.follow : null;
       const moving = fol && Math.hypot(...[0, 1, 2].map(i => fol(dur)[i] - fol(0)[i])) > c005;
       if (moving) {
+        // 跟著主體在每個時刻的位置走（線性取樣，不加緩入緩出：跟拍要跟得住）
         for (let i = 0; i <= N; i++) {
           const t = r3(dur * i / N);
           const q = fol(t);
@@ -418,6 +480,7 @@ export function camPath(cam, ctx) {
       break;
     }
     case 'handheld': {
+      // c.seed／c.shake（A10）：同一個 seed 逐格相同；沒帶時 seed 7、幅度 1（跟以前逐格相同）
       let seed = Number.isInteger(c.seed) && c.seed >= 1 && c.seed < 2147483647 ? c.seed : 7;
       const amt = typeof c.shake === 'number' && c.shake >= 0 && c.shake <= 3 ? c.shake : 1;
       const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 - 0.5; };
@@ -450,6 +513,10 @@ export function camPath(cam, ctx) {
   return { keys: adj ? keys.map(k => adjustKey(k, adj)) : keys, note };
 }
 
+/** 運鏡疊加微調（M7-2「可以疊加微調」；介面留給 editor.js）：cam.adjust＝{d_scale, y_off, az_off, mm_scale, roll_off}。
+ *  疊在運鏡算好的每一個關鍵幀上，以「攝影機看的那一點」為中心：方位轉 az_off 度、距離乘 d_scale、機位升 y_off 公尺、
+ *  焦距乘 mm_scale、滾轉加 roll_off 度。每一種運鏡都吃（包括不經過 base() 的搖、移、跟拍、手持、甩鏡）。
+ *  沒帶、或每一項都是不動的值 → null：路徑逐格跟以前完全相同（tests/previs_behavior.mjs 守著）。 */
 const ADJUST = { d_scale: [1, 0.5, 2], y_off: [0, -3, 3], az_off: [0, -180, 180], mm_scale: [1, 0.5, 2], roll_off: [0, -45, 45] };
 export function camAdjust(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -469,14 +536,20 @@ function adjustKey(k, a) {
                                  mm: r3(k.mm * a.mm_scale), roll: r3((k.roll || 0) + a.roll_off) });
 }
 
+/** 主體注視點：角色在 0 秒的位置平均；高度看景別（特寫對頭、中景對胸口、遠景對腰）。沒有角色看道具，再沒有看原點。 */
 const AIM = { ecu: 0.93, cu: 0.92, mcu: 0.88, ms: 0.74, ws: 0.55, ews: 0.5 };
-function poseAimPt(o, sm, aim, t) {
-  const hd = posedAt(o, t || 0).find(q => q.name === 'head').at;
+/* opts.poseAim（B2，伺服器 STUDIO_PREVIS_POSE_AIM／編輯器勾了姿勢）：有姿勢的角色從腳下往頭中心走 aim÷0.93，
+ * 坐著、躺著照人偶實際的頭；沒有姿勢的角色、沒帶 opts 時跟以前逐格相同。＝camera_path.subject_target。 */
+function poseAimPt(o, sm, aim, t) {        // ＝camera_path._pose_aim
+  const hd = posedAt(o, t || 0).find(q => q.name === 'head').at;      // C1：有 pose_keys 時照 t 的姿勢
   const k = aim / 0.93;
   const v = [0, 1, 2].map(i => hd[i] * k * sm.s[i]);
   const M = eulerM(sm.r);
   return [0, 1, 2].map(i => M[i][0] * v[0] + M[i][1] * v[1] + M[i][2] * v[2] + sm.p[i]);
 }
+/* E8（伺服器 STUDIO_PREVIS_FRAME_GROUP → manifest previs_frame_group → ctx.frameGroup）＝camera_path.main_group：
+ * 照 t 秒的地面位置把角色串成群（距離 ≤GROUP_LINK 算同一群），人最多的那一群是主要的，一樣多時取有最前面那個角色的。
+ * → { main, away: [[角色, 跟主要那一群最近的距離]] }；只有一群時 main 就是原本的陣列。 */
 export const GROUP_LINK = 5.0;
 export function mainGroup(chars, t) {
   const pos = chars.map(o => sampleObj(o, t || 0).p);
@@ -501,12 +574,15 @@ export function mainGroup(chars, t) {
   return { main: best.map(i => chars[i]), away };
 }
 
+/* E9（伺服器 STUDIO_PREVIS_FRAME_FIT → manifest previs_frame_fit → ctx.frameFit）＝camera_path.fit_dist／frame_fit：
+ * 主要那一群每個人都要在畫面左右留邊：照攝影機第一格的方向逐人算「深度＋(左右偏移＋邊距)÷tan(水平半視角)」（俯視時用最遠距離，偏保守）。
+ * frameFit → { dMin, note }：2 人以上、照景別的距離裝不下時往後退（最多 2 倍），退到 2 倍還不夠給提醒；不用退時 dMin＝0。 */
 export const FIT_NOTE = '人太散，這個景別裝不下，建議用 ws 或分鏡';
 const aspectRatio = aspect => {
   const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(String(aspect || '16:9'));
   return m && Number(m[1]) > 0 && Number(m[2]) > 0 ? Number(m[1]) / Number(m[2]) : 16 / 9;
 };
-export function viewDir(key) {
+export function viewDir(key) {                       // ＝camera_path.view_dir：第一格 → { look, u }，俯視時 u＝null
   const dx = key.p[0] - key.look[0], dz = key.p[2] - key.look[2];
   const n = Math.hypot(dx, dz);
   return { look: key.look, u: n > 0.05 ? [dx / n, dz / n] : null };
@@ -535,7 +611,7 @@ export function subjectTarget(scene, t, size, opts) {
   const tt = t || 0;
   const aim = AIM[size] || 0.8;
   let pick = scene.objs.filter(o => o.kind === 'char');
-  if (opts && opts.frameGroup && pick.length > 1) pick = mainGroup(pick, tt).main;
+  if (opts && opts.frameGroup && pick.length > 1) pick = mainGroup(pick, tt).main;     // E8：離群的角色不算進瞄準點
   const list = pick.length ? pick : scene.objs.filter(o => o.kind === 'prop');
   if (!list.length) return [0, 1.2, 0];
   const acc = [0, 0, 0];
@@ -553,14 +629,25 @@ export function subjectTarget(scene, t, size, opts) {
   return acc.map(v => r3(v / list.length));
 }
 
+/* ───────────────────────── 站位 → 導演控制的 blocking（場面調度） ─────────────────────────
+ * filming/dir_controls 的 to_scene／scene_desc 反過來：預演裡人偶擺在哪、面向哪、走到哪 → 一鏡的 blocking
+ * （[{name, at:{x, depth}, facing?, to?}]，同 dir_controls 的形狀與詞彙）。用 t 秒（預設 0）時的攝影機實際投影：
+ *   左中右   人偶投到畫面上，橫向落在三分線哪一邊（取攝影機看向點的高度、夾在腳底到頭頂之間：特寫對頭、遠景對腰，
+ *            只看左右；在攝影機後面或左右超出畫面的不寫，note offscreen:名字）
+ *   前中後   比主體平面（攝影機看向點所在的那一層）近或遠幾個「主體平面的畫面高」：門檻取 dir_controls DEPTH_K
+ *            （front 0.3、mid 0、back −0.6）兩兩的中點。攝影機看著誰，誰就在主體平面上：單獨一個角色會是 mid
+ *   面向     人偶的 yaw（r[1]，度；正面 (sinθ, cosθ)，同 dir_controls._face）：離哪個方向最近就是哪個——
+ *            camera／right／away／left（以攝影機的水平方向為準），或 20° 以內對準的另一個角色
+ *   走到哪   有關鍵幀、最後位置換算出來的左中右或前中後跟起點不同 → to（只寫變了的那一軸）
+ * action（做什麼）換算不出來，不寫。純函式；tests/test_previs_blocking.py 用 Python 的 to_scene 做來回對照。 */
 export const BLOCK_XS = ['left', 'center', 'right'];
 export const BLOCK_DEPTHS = ['front', 'mid', 'back'];
 export const BLOCK_FACINGS = ['camera', 'left', 'right', 'away'];
-export const BLOCK_MAX = 8;
-const BLOCK_NAME_MAX = 40;
-const BLOCK_TEXT_MAX = 120;
-const BLOCK_FRONT = 0.15, BLOCK_BACK = -0.3;
-const BLOCK_FACE_TOL = 20;
+export const BLOCK_MAX = 8;                      // ＝dir_controls.MAX_ACTORS
+const BLOCK_NAME_MAX = 40;                       // ＝dir_controls.MAX_NAME
+const BLOCK_TEXT_MAX = 120;                      // ＝dir_controls.MAX_TEXT
+const BLOCK_FRONT = 0.15, BLOCK_BACK = -0.3;     // DEPTH_K 中點（× 主體平面的畫面高）
+const BLOCK_FACE_TOL = 20;                       // 對準另一個角色的容許角度（度）
 const FACE_AXIS = { camera: 0, right: 90, away: 180, left: -90 };
 const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -573,13 +660,13 @@ export function blockingOf(scene, t) {
   const notes = [];
   const cam = sampleCam(s.cam || { base: { p: [0, 1.55, 5], look: [0, 1.2, 0], mm: 35 } }, tt);
   const fwd = unit3(sub3(cam.look, cam.p));
-  const right = unit3([-fwd[2], 0, fwd[0]]);
+  const right = unit3([-fwd[2], 0, fwd[0]]);     // 水平的畫面右方（攝影機看 −z 時＝+x）
   const [aw, ah] = String(s.aspect || '16:9').split(':').map(Number);
   const halfV = Math.tan(rad(vfov(cam.mm) / 2)), halfH = halfV * ((aw > 0 && ah > 0) ? aw / ah : 16 / 9);
   const dLook = dot3(sub3(cam.look, cam.p), fwd);
   const fh = 2 * Math.max(0.05, dLook) * halfV;
   const fwdH = unit3([fwd[0], 0, fwd[2]]);
-  const where = (o, p) => {
+  const where = (o, p) => {                       // 人偶在 p（腳底）→ {x, depth} 或 null（看不到）
     const c = [p[0], clamp(cam.look[1], p[1], p[1] + o.size[1]), p[2]];
     const v = sub3(c, cam.p);
     const zc = dot3(v, fwd);
@@ -605,6 +692,7 @@ export function blockingOf(scene, t) {
     const at = where(a.o, a.p);
     if (!at) { notes.push('offscreen:' + a.name); return; }
     const one = { name: a.name, at };
+    // 面向：攝影機座標裡的角度（0＝朝攝影機、90＝朝畫面右），跟四個方向與其他角色比，取最近的
     const f = [Math.sin(rad(a.yaw)), 0, Math.cos(rad(a.yaw))];
     const phi = Math.atan2(dot3(f, right), -dot3(f, fwdH)) * 180 / Math.PI;
     let best = null;
@@ -629,6 +717,7 @@ export function blockingOf(scene, t) {
     }
     out.push(one);
   });
+  // 面向另一個角色、但那個角色沒寫進來（畫面外）→ 改成最近的方向，免得 blocking 不合法
   const names = new Set(out.map(b => b.name));
   out.forEach(b => {
     if (BLOCK_FACINGS.includes(b.facing) || names.has(b.facing)) return;
@@ -639,6 +728,8 @@ export function blockingOf(scene, t) {
   return { blocking: out, notes };
 }
 
+/** blocking 合不合法：規則同 filming/dir_controls.check 的 blocking 那一段（tests/test_previs_blocking.py 逐筆對照）。
+ *  回 '' 或第一個不合法的原因。畫面端把站位寫回分鏡之前跑這個；不合法就不寫。 */
 export function blockingCheck(list) {
   if (!Array.isArray(list) || list.length > BLOCK_MAX) return 'blocking 要是最多 ' + BLOCK_MAX + ' 個角色的清單';
   const txt = v => String(v).replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -680,6 +771,8 @@ export function blockingCheck(list) {
   return '';
 }
 
+/** dir_controls 的形狀（{name, at:{x, depth}, facing, to:{x, depth}, action}）⇄ 分鏡 shot.dc.blocking 存的扁平形狀
+ *  （{name, x, depth, facing, tox, todepth, action}；＝ui2 STUDIO-DIRCTL 與 local/studio_local.py 的 DC_BLOCK_KEYS／dc_desc）。空值不寫。 */
 export function blockingFlat(list) {
   return (list || []).map(b => {
     const f = { name: b.name };
@@ -708,6 +801,8 @@ export function blockingNested(rows) {
   });
 }
 
+/** 站位寫回一鏡（扁平形狀）：同名角色換掉 x／depth／facing／tox／todepth（預演沒有走位就拿掉舊的 tox／todepth），留著 action；
+ *  新角色加在後面；原本有、預演裡沒有的原樣留著。不改傳進來的。 */
 export function mergeBlocking(prev, next) {
   const old = Array.isArray(prev) ? prev.filter(b => b && typeof b === 'object') : [];
   const nx = Array.isArray(next) ? next : [];
@@ -723,6 +818,10 @@ export function mergeBlocking(prev, next) {
   return out;
 }
 
+/* ───────────────────────── 秒數 ───────────────────────── */
+/** 預演總長＝送件長度。帶參考影片時送件的 seconds 就是這支片的長度（上游要正數，2026-11-03 n12 ③）：
+ *  align(n) 是核心的 __ALIGN_SECONDS__(model, n)，回 {seconds, max}。
+ *  回 {dur, note}；再夾在上游參考影片收的 2–15 秒之內。 */
 export function alignDur(want, align) {
   const w = clamp(num(want, 5), 0.5, 30);
   let a = {};
@@ -736,6 +835,9 @@ export function alignDur(want, align) {
   return { dur, note };
 }
 
+/* ───────────────────────── 分色 ───────────────────────── */
+/** 角色（或綁了素材表的道具）用什麼顏色：分色對照裡已經有他 → 那一色；
+ *  沒有 → 第一個「沒被別人用、也沒撞到參考圖主色」的顏色。clash(hex) → 撞到的清單。 */
 export function pickColor(who, keys, clash, taken) {
   const list = (keys || []).filter(k => k && k.c);
   const mine = who && list.find(k => k.who === who);
@@ -745,6 +847,8 @@ export function pickColor(who, keys, clash, taken) {
   const clean = ok.find(c => !(typeof clash === 'function' && (clash(c) || []).length));
   return clean || ok[0] || KEY_HEX[0];
 }
+/** 場景裡綁了素材表的物件 → 分色對照要補的條目，以及衝突（同一色被兩個人用、同一人兩個顏色）。
+ *  回 {keys（合併後）, added:[{c, who}], conflicts:[文字]} */
 export function mergeKeys(keys, objs) {
   const out = (keys || []).filter(k => k && k.c).map(k => ({ c: k.c.toLowerCase(), who: k.who || '' }));
   const added = [], conflicts = [];
@@ -761,6 +865,7 @@ export function mergeKeys(keys, objs) {
   return { keys: out, added, conflicts };
 }
 
+/** 附在動作來源後面的那段提示詞（英文）。顏色↔人的對照由 R3 的 colorNote 組，這裡只講積木預演本身怎麼讀。 */
 export function motionNote(scene) {
   const chars = (scene.objs || []).filter(o => o.kind === 'char').length;
   const parts = ['The motion source is a 3D blockout previs'];
@@ -770,6 +875,8 @@ export function motionNote(scene) {
   return parts.join('; ') + '.';
 }
 
+/* ───────────────────────── 匯出 ───────────────────────── */
+/** 比例 → 匯出尺寸（偶數、長邊 1280 上下；H.264 Main 4.0 收得下）。 */
 export function exportSize(aspect) {
   const m = String(aspect || '16:9').match(/^(\d+):(\d+)$/);
   const a = m ? Number(m[1]) / Number(m[2]) : 16 / 9;
@@ -779,16 +886,21 @@ export function exportSize(aspect) {
   return { w: ev(h * a), h };
 }
 export const frameCount = (dur, fps) => Math.max(1, Math.round(clamp(num(dur, 5), 0.1, 30) * (fps || FPS)));
+/** WebCodecs 試的順序：High → Main → Baseline，都是 level 4.0（1280×720／720×1280 30fps 都在範圍內） */
 export const AVC_CANDIDATES = ['avc1.640028', 'avc1.4d0028', 'avc1.42e028', 'avc1.42001f'];
 export const bitrateFor = (w, h) => Math.round(clamp(w * h * FPS * 0.12, 1.5e6, 8e6));
-export const MAX_UPLOAD = 20 * 1024 * 1024;
+export const MAX_UPLOAD = 20 * 1024 * 1024;   // 上游參考影片上限（跟 R3 動作來源一致）
 
 export const fmtT = t => { const s = Math.max(0, Number(t) || 0); return s.toFixed(2).padStart(5, '0') + 's'; };
 export const sceneBytes = s => new TextEncoder().encode(JSON.stringify(s)).length;
 
+/* ───────────────────────── 碰撞與出畫（A1，STUDIO_PREVIS_CLEARANCE） ─────────────────────────
+ * ＝filming/clearance.py check()，逐格相同（tests/test_previs_clearance.py 用 Node 對照）。
+ * 每件物件在每個取樣時間組成直立稜柱：xz 凸包＋一段高度；角色拆成 figureParts 三塊。
+ * 場景的 cam 要已經有路徑（編輯器裡的場景都有）；只帶 plan 的場景由後端先算路徑。 */
 export const CLEAR_STEP = 1 / 12;
 export const CLEAR_TOL = 0.02;
-export const OCCL_MIN = 2;
+export const OCCL_MIN = 2;          // 遮擋（C4）：連續幾個取樣被擋才報（＝clearance.OCCL_MIN）
 const CLEAR_PASS = ['floor', 'ramp'];
 const CLEAR_SET = ['wall', 'box', 'cyl'];
 const CLEAR_KIND = { wall: '牆', box: '方塊', cyl: '圓柱', prop: '道具', char: '角色' };
@@ -817,8 +929,8 @@ function hull2(pts) {
 const partBox = q => [q.size[0] / 2, q.size[1] / 2, q.size[2] / 2, q.at.slice(), (q.rot || [0, 0, 0]).some(v => v) ? q.rot.slice() : null];
 function clearBoxes(o, t) {
   const [w, h, d] = o.size;
-  if (o.kind === 'char' && o.pose) return posedAt(o, t || 0).map(partBox);
-  if (o.kind === 'prop' && o.parts) return o.parts.map(partBox);
+  if (o.kind === 'char' && o.pose) return posedAt(o, t || 0).map(partBox);      // A8：11 塊（C1：有 pose_keys 時照 t 的姿勢）
+  if (o.kind === 'prop' && o.parts) return o.parts.map(partBox);                          // A2：照零件
   if (o.kind === 'char') {
     const f = figureParts(h);
     return [f.lower, f.upper, f.head].map(b => [b.w / 2, b.h / 2, b.d / 2, [0, b.y, 0], null]);
@@ -828,7 +940,7 @@ function clearBoxes(o, t) {
 function prism(box, pose) {
   const [hw, hh, hd, [cx, cy, cz], lr] = box;
   const s = pose.s, p = pose.p;
-  if (lr === null && pose.r[0] === 0 && pose.r[2] === 0) {
+  if (lr === null && pose.r[0] === 0 && pose.r[2] === 0) {          // 只轉 y 軸：四個角就是凸包
     const b = rad(pose.r[1]), c = Math.cos(b), n = Math.sin(b);
     const poly = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]].map(([dx, dz]) => {
       const vx = (cx + dx) * s[0], vz = (cz + dz) * s[2];
@@ -851,6 +963,7 @@ function prism(box, pose) {
   const xs = poly.map(q => q[0]), zs = poly.map(q => q[1]);
   return { poly, y: [Math.min(...ys), Math.max(...ys)], bb: [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)], box, pose, rot: true };
 }
+/* C9（STUDIO_PREVIS_OBB／編輯器 #pvObb）：有轉角的零件用 3D 有向方盒算重疊。＝clearance._obb／_sat3 */
 function obb3(pr) {
   if (!pr.obb) {
     const [hw, hh, hd, c, lr] = pr.box, { s, p, r } = pr.pose;
@@ -915,6 +1028,7 @@ function clearDepth([A, ua], [B, ub], obb) {
   }
   return best;
 }
+/* 遮擋（C4）：線段 a→a+d 穿過稜柱的那一段 [t0, t1]（＝clearance._clip，Cyrus-Beck）；起點在稜柱裡面不算 */
 function clip3(a, d, pr) {
   const [y0, y1] = pr.y;
   let t0, t1;
@@ -943,7 +1057,7 @@ function clip3(a, d, pr) {
   if (inside || t1 <= t0) return null;
   return [t0, t1];
 }
-function segBB(a, d, bb) {
+function segBB(a, d, bb) {                         // ＝clearance._seg_bb：xz 上線段碰不碰得到外框（先剔掉不可能的）
   let t0 = 0, t1 = 1;
   for (const [p0, dd, lo, hi] of [[a[0], d[0], bb[0], bb[1]], [a[2], d[2], bb[2], bb[3]]]) {
     if (Math.abs(dd) < 1e-12) { if (p0 < lo || p0 > hi) return false; continue; }
@@ -954,7 +1068,7 @@ function segBB(a, d, bb) {
   }
   return true;
 }
-function occluder(c, q, me, objs, cur) {
+function occluder(c, q, me, objs, cur) {          // ＝clearance._blocker：離攝影機最近、穿過超過 CLEAR_TOL 的那件
   const a = c.p, d = [q[0] - a[0], q[1] - a[1], q[2] - a[2]];
   const ln = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
   const ylo = Math.min(a[1], q[1]), yhi = Math.max(a[1], q[1]);
@@ -972,7 +1086,7 @@ function occluder(c, q, me, objs, cur) {
   }
   return who;
 }
-export function projectPt(c, q, aspect) {
+export function projectPt(c, q, aspect) {          // ＝camera_rigs.project：世界座標 → 畫面 −1..1，在攝影機後面回 null
   const f = unit3(sub3(c.look, c.p));
   const rl = Math.hypot(-f[2], f[0]) || 1;
   const r = [-f[2] / rl, 0, f[0] / rl];
@@ -1001,6 +1115,9 @@ export function clearMessage(it) {
   if (it.kind === 'occluded') return `「${it.a_name}」在 ${span} 被「${it.b_name}」擋住臉`;
   return `「${it.a_name}」和「${it.b_name}」在 ${span} 重疊（最深 ${it.depth_cm} 公分）`;
 }
+/* 新道具擺在空位（B4，編輯器勾了「擺放」#pvPlace 才用）：從 start 開始，一圈一圈往外（每圈 0.3 公尺、最遠 4.5 公尺）找
+ * 跟場景裡其他東西（地板、斜坡除外）都不重疊超過 CLEAR_TOL 的位置；會動的東西看它每一個關鍵幀的位置。
+ * 用的就是 clearance() 的形狀與深度算法。整圈都找不到就回 start（跟沒開時一樣）。回新的 [x, y, z]。 */
 export const FREE_STEP = 0.3, FREE_RINGS = 15;
 export function freeSpot(scene, o, start) {
   const others = (scene.objs || []).filter(x => x !== o && x.id !== o.id && !CLEAR_PASS.includes(x.kind)
@@ -1027,22 +1144,23 @@ export function freeSpot(scene, o, start) {
   return start.slice();
 }
 
+/* 直式安全框（C5，STUDIO_PREVIS_SAFE_ZONE／編輯器 #pvSafe）：9:16 平台會蓋住的地方（畫面座標 −1..1，y 往上）＝clearance.SAFE_ZONES */
 export const SAFE_ZONES = [['bottom', '底部字幕區', -1, 1, -1, -0.6], ['right', '右側按鈕欄', 0.72, 1, -0.6, 0.4]];
 export function zoneOf(xy) {
   const z = SAFE_ZONES.find(([, , x0, x1, y0, y1]) => xy[0] >= x0 && xy[0] <= x1 && xy[1] >= y0 && xy[1] <= y1);
   return z ? z[0] : null;
 }
 export function clearance(scene, opts) {
-  const occl = !!(opts && opts.occlusion === true);
-  const safe = !!(opts && opts.safe === true) && (scene.aspect || '16:9') === '9:16';
-  const obb = !!(opts && opts.obb === true);
+  const occl = !!(opts && opts.occlusion === true);       // 遮擋（C4，編輯器 #pvOccl）：沒帶時跟以前一樣
+  const safe = !!(opts && opts.safe === true) && (scene.aspect || '16:9') === '9:16';   // C5：沒帶時跟以前一樣
+  const obb = !!(opts && opts.obb === true);           // C9：沒帶時跟以前一樣
   const runs = new Map();
   const objs = (scene.objs || []).filter(o => !CLEAR_PASS.includes(o.kind));
   const pairs = [];
   objs.forEach((a, i) => objs.slice(i + 1).forEach(b => {
     if (CLEAR_SET.includes(a.kind) && CLEAR_SET.includes(b.kind)) return;
-    for (const [x, y] of [[a, b], [b, a]]) if (x.kind === 'char' && x.sit_on === y.id && !y.parts) return;
-    for (const [x, y] of [[a, b], [b, a]]) if (y.hold && y.hold.id === x.id) return;
+    for (const [x, y] of [[a, b], [b, a]]) if (x.kind === 'char' && x.sit_on === y.id && !y.parts) return;   // 坐在方盒代表的道具上
+    for (const [x, y] of [[a, b], [b, a]]) if (y.hold && y.hold.id === x.id) return;   // C2：拿在手上的道具跟拿著它的人
     pairs.push(clearRank(b) < clearRank(a) ? [b, a] : [a, b]);
   }));
   const moving = new Set(objs.filter(o => (o.keys && o.keys.length) || o.pose_keys).map(o => o.id));
@@ -1078,7 +1196,7 @@ export function clearance(scene, opts) {
         const s = sampleObj(o, t);
         const h = o.size[1] * s.s[1];
         let pts;
-        if (o.pose) {
+        if (o.pose) {                 // 有姿勢的角色：骨盆與頭的中心
           const ps = posedAt(o, t), R = eulerM(s.r);
           pts = ['pelvis', 'head'].map(nm => { const a = ps.find(q => q.name === nm).at;
             return [0, 1, 2].map(i => R[i][0] * (a[0] * s.s[0]) + R[i][1] * (a[1] * s.s[1]) + R[i][2] * (a[2] * s.s[2]) + s.p[i]); });
@@ -1119,6 +1237,9 @@ export function clearance(scene, opts) {
   return { issues, frames: ts.length };
 }
 
+/* ───────────────────────── 人偶姿勢（A8，STUDIO_PREVIS_POSE） ─────────────────────────
+ * ＝filming/pose.py parts()，逐塊相同（tests/test_previs_pose.py 用 Node 對照）。
+ * 11 塊方盒（骨盆、胸、頭、左右上臂／前臂、左右大腿／小腿），零件格式跟基本形狀道具一樣 {name, shape, size, at, rot}。 */
 export const POSES = ['stand', 'walk', 'run', 'sit', 'point', 'lie'];
 const PSEG = { pelvis: [0.22, 0.10, 0.13], chest: [0.27, 0.26, 0.15], head: [0.14, 0.14, 0.14],
                uarm: [0.055, 0.17, 0.055], farm: [0.05, 0.16, 0.05], thigh: [0.085, 0.23, 0.09], shin: [0.07, 0.25, 0.075] };
@@ -1149,23 +1270,27 @@ function poseBounds(ps) {
   }
   return [lo, hi];
 }
+/* B1b：坐在桌邊時前臂擱在桌面上。＝filming/pose.py rest_arms：前臂放平、底面貼著桌面；做不到回 null（照原本的坐姿） */
 export function restArms(H, hipY, rest) {
   const ul = PSEG.uarm[1] * H;
   const shY = hipY + PGAP * H + PSEG.pelvis[1] * H + PSEG.chest[1] * H - 0.02 * H;
   const c = (shY - (rest + PSEG.farm[2] * H / 2 + 0.005)) / ul;
-  if (1 < c && (c - 1) * ul <= 0.15) return [0, 90];
+  if (1 < c && (c - 1) * ul <= 0.15) return [0, 90];          // ＝pose.HOVER：上臂垂直、前臂放平
   if (!(c >= 0 && c <= 1)) return null;
   const a = Math.acos(c) * (180.0 / Math.PI);
   return [a, 90 - a];
 }
+/* C1（STUDIO_PREVIS_POSE_KEYS）：走位點帶姿勢。＝filming/pose.py parts_at：沒有 pose_keys＝posedParts(o 的 pose)；
+ * 有的話在下一個姿勢點前 POSE_TRANS 秒內，兩個姿勢的關節角度、髖高、貼地位移照 smoothstep 內插，再用正向運動學擺 11 塊 */
 export const POSE_TRANS = 0.5;
 const keyParts = (o, k) => posedParts(o.size[1], k.pose, k.hip, k.rest);
+/* C3（STUDIO_PREVIS_LOOK_AT）：有 look、又給了 objs 時，頭繞脖子轉向看的那個東西。＝filming/pose.py parts_at／_look */
 export function posedAt(o, t, objs) {
   const ps = posedBase(o, t);
   return o.look && objs ? lookAt(o, t, ps, objs) : ps;
 }
 export const LOOK_YAW = 70, LOOK_PITCH = 40;
-export function lookPoint(tg, t) {
+export function lookPoint(tg, t) {                 // ＝pose.look_point
   const [p, R, sc] = poseRoot(tg, t);
   let a = tg.kind === 'char' && tg.pose ? posedBase(tg, t).find(q => q.name === 'head').at.slice()
     : [0, tg.size[1] * (tg.kind === 'char' ? 0.93 : 0.5), 0];
@@ -1175,14 +1300,14 @@ export function lookPoint(tg, t) {
 const deg = r => r * 180 / Math.PI;
 const clampL = (v, m) => Math.max(-m, Math.min(m, v));
 const r4 = v => Math.round(v * 1e4) / 1e4 + 0;
-function peul3(R) {
+function peul3(R) {                                // ＝pose._eul3
   const ry = Math.asin(Math.max(-1, Math.min(1, R[0][2])));
   let rx, rz;
   if (Math.abs(R[0][2]) < 0.9999999) { rx = Math.atan2(-R[1][2], R[2][2]); rz = Math.atan2(-R[0][1], R[0][0]); }
   else { rx = Math.atan2(R[2][1], R[1][1]); rz = 0; }
   return [rx, ry, rz].map(v => r4(deg(v)));
 }
-function lookAt(o, t, ps, objs) {
+function lookAt(o, t, ps, objs) {                  // ＝pose._look
   const tg = objs.find(x => x.id === o.look && x !== o), hd = ps.find(q => q.name === 'head');
   if (!tg || !hd) return ps;
   const Rh = eulerM(hd.rot);
@@ -1216,11 +1341,13 @@ function posedBase(o, t) {
   const [Aa, ha, ba] = posePlan(H, ka.pose, ka.hip, ka.rest), [Ab, hb, bb] = posePlan(H, kb.pose, kb.hip, kb.rest);
   const lerpU = (a, b) => a + (b - a) * u;
   const A = {};
-  for (const j of [...new Set(Object.keys(Aa).concat(Object.keys(Ab)))].sort()) A[j] = lerpU(Aa[j] || 0, Ab[j] || 0);
+  for (const j of [...new Set(Object.keys(Aa).concat(Object.keys(Ab)))].sort()) A[j] = lerpU(Aa[j] || 0, Ab[j] || 0);   // 關節角度內插
   const oa = poseOffsets(ka.pose, poseRaw(H, Aa, ha, ba)), ob = poseOffsets(kb.pose, poseRaw(H, Ab, hb, bb));
   return posePlace(poseRaw(H, A, lerpU(ha, hb), lerpU(ba, bb)), lerpU(oa[0], ob[0]), lerpU(oa[1], ob[1]));
 }
-const POSE_PLANT = ['stand', 'point'];
+/* C8（STUDIO_PREVIS_FOOT_LOCK）：sit 點帶 lock 時，坐下、坐著、站起來這段的腿用兩節 IK 踩在固定的位置。
+ * ＝filming/pose.py _state／_feet_world／_lock_target／leg_ik／_locked（tests/test_previs_foot_lock.py 用 Node 逐格對照） */
+const POSE_PLANT = ['stand', 'point'];     // ＝pose.PLANT：兩腳並排著地的姿勢才鎖
 const pss = u => u * u * (3 - 2 * u);
 const poseTa = (ks, j) => Math.max(ks[j - 1].t, ks[j].t - POSE_TRANS);
 function poseKeyPlan(H, k) {
@@ -1304,7 +1431,7 @@ function lockedAt(o, ks, i, t) {
   }
   return posePlace(poseRaw(H, A, hipY, baseY), dy, dz);
 }
-function posePlan(H, pose, hip, rest) {
+function posePlan(H, pose, hip, rest) {          // ＝pose._plan：姿勢 → [關節角度, 髖高, 躺下時抬高多少]
   let A = PANG[pose] || {};
   const leg = PSEG.thigh[1] + PSEG.shin[1];
   const hipY = pose === 'sit' ? (hip == null ? defaultHip(H) : Number(hip)) : leg * H;
@@ -1314,7 +1441,7 @@ function posePlan(H, pose, hip, rest) {
   }
   return [A, hipY, pose === 'lie' ? PSEG.chest[2] / 2 * H : 0];
 }
-function poseOffsets(pose, out) {
+function poseOffsets(pose, out) {                 // ＝pose._offsets
   const [lo, hi] = poseBounds(out);
   return [pose !== 'sit' ? -lo[1] : 0, pose === 'lie' ? -(lo[2] + hi[2]) / 2 : 0];
 }
@@ -1328,7 +1455,7 @@ export function posedParts(height, pose, hip, rest) {
   const out = poseRaw(H, A, hipY, baseY);
   return posePlace(out, ...poseOffsets(pose, out));
 }
-function poseRaw(H, A, hipY, baseY) {
+function poseRaw(H, A, hipY, baseY) {             // ＝pose._raw：正向運動學（還沒貼地）
   const root = prx(A.root || 0);
   const base = [0, baseY, 0];
   const atRoot = v => { const w = papp(root, v); return [w[0] + base[0], w[1] + base[1], w[2] + base[2]]; };
@@ -1365,12 +1492,15 @@ function poseRaw(H, A, hipY, baseY) {
   return out;
 }
 
+/* ── 手持道具（plan 3d-forma-blender C2；＝filming/hold.py，tests/test_previs_hold.py 用 Node 對照） ── */
 export const HOLD_RATE = 6;
+/** 角色自己座標系裡手的位置：前臂那塊的中心往它自己的下方走半個長度 */
 export function handLocal(c, hand, t) {
   const f = posedAt(c, t || 0).find(q => q.name === (hand === 'l' ? 'l' : 'r') + '_farm');
   const a = rad(f.rot[0]), h = f.size[1] / 2;
   return [f.at[0], f.at[1] - h * Math.cos(a), f.at[2] - h * Math.sin(a)];
 }
+/** 有 hold 的道具照拿著它的角色重新算 base／keys（就地改；回 scene）。角色會動時 0 秒到它最後一個關鍵幀，每秒 HOLD_RATE 格，最多 MAX_KEYS 個 */
 export function bakeHolds(scene) {
   const objs = scene.objs || [];
   const dur = Number(scene.dur || 5);
@@ -1398,22 +1528,28 @@ export function bakeHolds(scene) {
   return scene;
 }
 
+/* ── 擺放與坐下（plan 3d-forma-blender A7／A8 的編輯器版；＝filming/placement.py apply、scene.py _seat／_pose，
+ *    tests/test_previs_ui.py 用 Node 跟 scene.compile 逐項對照）。只算位置，回新的 {p, r}（或複製品清單），不改傳進來的物件。 */
 export const SEAT_CM = { chair: 45, sofa: 42, bed: 50, box: 30 };
 export const topOf = t => (t.kind === 'floor' ? 0 : t.base.p[1] + t.size[1]);
+/** 放到 t 上面：底部貼著它的頂面、在它正中央 */
 export function placeOn(o, t) {
   return { p: [t.base.p[0], r3(topOf(t)), t.base.p[2]], r: o.base.r.slice() };
 }
+/** 靠著 t：背面貼著它的正面（+z 那面），面向跟它一樣；along／gap 公尺 */
 export function placeAgainst(o, t, along, gap) {
   const th = rad(t.base.r[1]), n = [Math.sin(th), Math.cos(th)], tg = [Math.cos(th), -Math.sin(th)];
   const a = Number(along) || 0, d = t.size[2] / 2 + o.size[2] / 2 + (Number(gap) || 0);
   return { p: [r3(t.base.p[0] + n[0] * d + tg[0] * a), r3(t.kind !== 'floor' ? t.base.p[1] : 0), r3(t.base.p[2] + n[1] * d + tg[1] * a)],
            r: [o.base.r[0], t.base.r[1], o.base.r[2]] };
 }
+/** 排成一列：回 n−1 個複製品的 {p, r}（第一個就是自己）；dx、dz 公尺 */
 export function placeRepeat(o, n, dx, dz) {
   const out = [];
   for (let k = 1; k < n; k++) out.push({ p: [r3(o.base.p[0] + dx * k), o.base.p[1], r3(o.base.p[2] + dz * k)], r: o.base.r.slice() });
   return out;
 }
+/** 圍成一圈：回 n 個 {p, r}（第 0 個是自己），每個都面向中心；radius 公尺，center [x, z] */
 export function placeCircle(o, n, radius, center) {
   const c = center || [o.base.p[0], o.base.p[2]], out = [];
   for (let k = 0; k < n; k++) {
@@ -1423,6 +1559,7 @@ export function placeCircle(o, n, radius, center) {
   }
   return out;
 }
+/** 坐／躺的那一面（公尺）：預設道具照 SEAT_CM；基本形狀道具取不超過 6 成高的零件裡最高的頂面 */
 export function seatTop(t) {
   if (Object.prototype.hasOwnProperty.call(SEAT_CM, t.preset)) return t.base.p[1] + SEAT_CM[t.preset] / 100;
   if (t.parts && t.parts.length) {
@@ -1432,6 +1569,7 @@ export function seatTop(t) {
   }
   return topOf(t);
 }
+/** 角色擺 pose 在 t 上（坐、躺；其他姿勢就是站在上面）：回 {p, r, hip?, sit_on} */
 export function sitOn(o, pose, t) {
   const p = [t.base.p[0], o.base.p[1], t.base.p[2]], r = [o.base.r[0], t.base.r[1], o.base.r[2]];
   const surf = seatTop(t), out = { p, r, sit_on: t.id };
@@ -1440,6 +1578,10 @@ export function sitOn(o, pose, t) {
   return out;
 }
 
+/* ── 提醒一鍵修好（plan 3d-forma-blender F1；＝filming/fix_hints.py scene_candidates／apply_scene／suggest_scene，
+ * tests/test_previs_fix_ui.py 用 Node 逐條對照）。照順序試：運鏡放慢 → 高角度（只給遮擋）→ 景別放寬一級 → 挪開相關的人或道具
+ * （10、20、30、50 公分，x±、z±）；每個都整套重驗，只留「那條消失、也沒冒出新的」的第一個。
+ * plan＝這一鏡的運鏡設定（move／speed／size／angle）；regen(場景, 新 plan) 由編輯器給（它自己的 genPath）。 */
 export const FIX_KINDS = ['occluded', 'ui_zone'];
 export const FIX_SIZES = ['ecu', 'cu', 'mcu', 'ms', 'ws', 'ews'];
 export const FIX_STEPS_CM = [10, 20, 30, 50];
@@ -1495,6 +1637,8 @@ export function fixSuggest(scene, issues, check, regen, plan, limit) {
   return out;
 }
 
+/* ── 整場分鏡板、鏡頭清單、剪輯表（plan 3d-forma-blender F2；＝filming/board.py、shot_list.py、edl.py，
+ * tests/test_previs_board_ui.py 用 Node 對照）。shotsOut＝[{key, from, to, scene}]，scene 的 cam 要已經有路徑。 ── */
 export const BOARD_COLS = 4, BOARD_LONG = 240, BOARD_GAP = 16, BOARD_LABEL_H = 34, BOARD_MIN_ARROW = 4;
 const BOARD_SKIP = ['floor', 'ramp'];
 const BOARD_SIZE_NAMES = { ecu: '大特寫', cu: '特寫', mcu: '近景', ms: '中景', ws: '全景', ews: '大全景' };
@@ -1507,13 +1651,13 @@ export function timecode(f) {
   const p2 = v => String(v).padStart(2, '0');
   return p2(Math.floor(s / 3600)) + ':' + p2(Math.floor(s / 60) % 60) + ':' + p2(s % 60) + ':' + p2(ff);
 }
-export function headPt(o, t) {
+export function headPt(o, t) {                      // ＝camera_rigs._head_pt
   const s = sampleObj(o, t);
   if (!o.pose) return [s.p[0], s.p[1] + o.size[1] * 0.93, s.p[2]];
   const a = posedParts(o.size[1], o.pose, o.hip, o.rest).find(q => q.name === 'head').at, M = eulerM(s.r);
   return [0, 1, 2].map(i => M[i][0] * a[0] * s.s[0] + M[i][1] * a[1] * s.s[1] + M[i][2] * a[2] * s.s[2] + s.p[i]);
 }
-export function charsIn(scene, t) {
+export function charsIn(scene, t) {                 // ＝shot_list.chars_in
   const cam = sampleCam(scene.cam, t);
   return scene.objs.filter(o => o.kind === 'char' && o.name).filter(o => {
     const xy = projectPt(cam, headPt(o, t), scene.aspect);
@@ -1521,16 +1665,17 @@ export function charsIn(scene, t) {
   }).map(o => o.name);
 }
 const csvCell = v => { const s = String(v); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+/* 給人下載的那份（編輯器）：欄名中文、景別／角度／運鏡照 names 換成中文。build／cli／MCP 回的 CSV 照舊英文代號（Agent 與合約測試靠它）。 */
 export const SHOT_COLUMNS_ZH = { no: '鏡號', key: '鏡頭', start: '開始時間碼', end: '結束時間碼', start_f: '開始格', end_f: '結束格', frames: '格數',
   dur: '長度（秒）', size: '景別', angle: '角度', move: '運鏡', rig: '機位類型', chars: '入鏡角色', warnings: '提醒數' };
-export function shotCsv(rows, names) {
-  const flt = v => (Number.isInteger(v) ? v + '.0' : String(v));
+export function shotCsv(rows, names) {              // ＝shot_list.to_csv（沒帶 names 時逐字相同）
+  const flt = v => (Number.isInteger(v) ? v + '.0' : String(v));     // dur 是小數（Python 寫成 3.0）
   const zh = (c, v) => (names && names[c] && Object.prototype.hasOwnProperty.call(names[c], v) ? names[c][v] : v);
   const head = names ? SHOT_COLUMNS.map(c => SHOT_COLUMNS_ZH[c]) : SHOT_COLUMNS;
   return [head].concat(rows.map(r => SHOT_COLUMNS.map(c => (c === 'chars' ? r[c].join('、') : c === 'dur' ? flt(r[c]) : zh(c, r[c])))))
     .map(l => l.map(csvCell).join(',')).join('\n') + '\n';
 }
-export function edlText(shotsOut, title) {
+export function edlText(shotsOut, title) {          // ＝edl.cmx3600
   const lines = ['TITLE: ' + (title || 'PREVIS'), 'FCM: NON-DROP FRAME', ''];
   shotsOut.forEach((s, i) => {
     const a = timecode(shotFrame(s.from)), b = timecode(shotFrame(s.to));
@@ -1540,17 +1685,17 @@ export function edlText(shotsOut, title) {
   });
   return lines.join('\n');
 }
-export function boardPanelPx(aspect) {
+export function boardPanelPx(aspect) {             // ＝board.panel_px
   const m = String(aspect || '16:9').split(':');
   let r = Number(m[0]) / Number(m[1]);
   if (!Number.isFinite(r) || m.length !== 2) r = 16 / 9;
   return r >= 1 ? [BOARD_LONG, pyRound(BOARD_LONG / r)] : [pyRound(BOARD_LONG * r), BOARD_LONG];
 }
 const toPx = (xy, w, h) => [(xy[0] + 1) / 2 * w, (1 - xy[1]) / 2 * h];
-const fx = (v, d) => {
-  const x = Math.abs(v), full = x.toFixed(Math.min(100, d + 70));
+const fx = (v, d) => {                             // ＝Python 的 "%.Nf"：剛好在一半時取偶數（2.25 → 2.2），負零照寫負號
+  const x = Math.abs(v), full = x.toFixed(Math.min(100, d + 70));    // toFixed 給的是雙精度的精確十進位展開
   let a = x.toFixed(d);
-  if (/^50*$/.test(full.slice(full.indexOf('.') + 1 + d))) {
+  if (/^50*$/.test(full.slice(full.indexOf('.') + 1 + d))) {         // 剛好一半：取偶數
     const k = 10 ** d, f = Math.floor(x * k);
     a = ((f % 2 === 0 ? f : f + 1) / k).toFixed(d);
   }
@@ -1581,7 +1726,7 @@ function boardOutline(o, cam, t, aspect, w, h) {
   }
   return out;
 }
-function unprojectPt(cam, xy, depth, aspect) {
+function unprojectPt(cam, xy, depth, aspect) {     // ＝board.unproject
   const p = cam.p, look = cam.look;
   const f = unit3(sub3(look, p));
   const rl = Math.hypot(-f[2], f[0]) || 1;
@@ -1658,12 +1803,12 @@ function boardPanel(shot, aspect, w, h) {
   }
   return parts.join('');
 }
-export function boardLabel(row, moveZh) {
+export function boardLabel(row, moveZh) {          // ＝board.label；moveZh：運鏡代號 → 中文
   const size = BOARD_SIZE_NAMES[row.size] || row.size;
   const mv = moveZh && Object.prototype.hasOwnProperty.call(moveZh, row.move) ? moveZh[row.move] : row.move;
   return [row.no + '　' + row.key, size + ' · ' + mv + ' · ' + fx(row.dur, 1) + ' 秒'];
 }
-export function boardSvg(shotsOut, aspect, rows, moveZh) {
+export function boardSvg(shotsOut, aspect, rows, moveZh) {   // ＝board.svg
   const [w, h] = boardPanelPx(aspect);
   const n = shotsOut.length, cols = Math.min(BOARD_COLS, Math.max(1, n)), nrows = Math.floor((n + cols - 1) / cols);
   const W = cols * w + (cols + 1) * BOARD_GAP, H = nrows * (h + BOARD_LABEL_H) + (nrows + 1) * BOARD_GAP;
@@ -1684,13 +1829,15 @@ export function boardSvg(shotsOut, aspect, rows, moveZh) {
   return out.join('');
 }
 
+/* ── 俯視平面圖與前、側立面圖（plan 3d-forma-blender F3；＝filming/floor_plan.py svg(scene, t)／elevation(scene, view, t)，
+ * tests/test_previs_plan_ui.py 用 Node 對照）。SVG 一個單位＝1 公分；俯視：世界 x → x、z → y；立面：y＝−高度。 ── */
 const PLAN_COLORS = { char: '#d9822b', prop: '#6b7280', wall: '#374151', box: '#4b5563', cyl: '#4b5563', ramp: '#9ca3af' };
 const PLAN_MARGIN = 50, PLAN_FACE = 0.45;
-const pyR1 = v => { const r = Number(fx(v, 1)); return r; };
-const gfmt = v => (Object.is(v, -0) ? '-0' : String(Number(v.toPrecision(6))));
-const pc = v => gfmt(pyR1(v * 100));
+const pyR1 = v => { const r = Number(fx(v, 1)); return r; };            // Python round(v, 1)
+const gfmt = v => (Object.is(v, -0) ? '-0' : String(Number(v.toPrecision(6))));   // Python "%g"
+const pc = v => gfmt(pyR1(v * 100));                                       // ＝floor_plan._c
 const pPts = poly => poly.map(([x, z]) => pc(x) + ',' + pc(z)).join(' ');
-function qattr(s) {
+function qattr(s) {                                                        // ＝xml.sax.saxutils.quoteattr
   const d = esc(s).replace(/\n/g, '&#10;').replace(/\r/g, '&#13;').replace(/\t/g, '&#9;');
   if (!d.includes('"')) return '"' + d + '"';
   return d.includes("'") ? '"' + d.replace(/"/g, '&quot;') + '"' : "'" + d + "'";
@@ -1764,7 +1911,7 @@ export function floorPlanSvg(scene, t) {
   return out.join('');
 }
 const ELEV_VIEWS = { front: [1, 0], side: [0, -1] };
-export function elevationSvg(scene, view, t) {
+export function elevationSvg(scene, view, t) {     // ＝floor_plan.elevation
   const tt = Number(t) || 0, [ax, az] = ELEV_VIEWS[view] || ELEV_VIEWS.front, vw = ELEV_VIEWS[view] ? view : 'front';
   const objs = (scene.objs || []).filter(o => o.kind !== 'floor');
   const items = [], us = [0], ys = [0];
@@ -1797,4 +1944,15 @@ export function elevationSvg(scene, view, t) {
   if (cp) out.push(`<g data-role="camera" stroke="#2563eb"><title>攝影機</title><circle data-role="cam" cx="${pc(cp[0])}" cy="${pc(-cp[1])}" r="10" fill="#2563eb" data-height="${pc(cp[1])}"/></g>`);
   out.push('</svg>');
   return out.join('');
+}
+
+/* ── M7-0 灰模鎖構圖：這個模型收哪幾樣灰模（跟 filming/blockout_frames.slots 同一條規則，tests/test_blockout_send.py 對照） ──
+ * caps：{first_frame, last_frame, input_references}，值是 true／false（工作台 modelCaps）或 ok／untested／fail。
+ * 首尾幀優先；首尾幀跟參考影片不能一起送，所以只有吃不了首幀、但收參考影片的模型才送運鏡片。尾幀要確定收才送。 */
+export function lockSlots(caps) {
+  const c = caps || {};
+  const yes = (k, strict) => c[k] === true || c[k] === 'ok' || (!strict && c[k] === 'untested');
+  if (yes('first_frame', false)) return ['first_frame'].concat(yes('last_frame', true) ? ['last_frame'] : []);
+  if (yes('input_references', false)) return ['ref_video'];
+  return [];
 }

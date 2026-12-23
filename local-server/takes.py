@@ -1,3 +1,16 @@
+"""每一鏡的候選（take）、定稿與重抽決策；長片接力（chain_runs）的狀態（plan_ea79c4 M3，migration 036）。
+
+為什麼要有：選片、重抽、挑定稿原本只活在前端（ui2 的 jobs、GATE 關卡），後端不知道「這一鏡有哪幾支、定稿是哪一支、
+為什麼重抽」，Agent 做不到「品管不合格就只重做那一鏡」。
+
+這支同時給網頁版（psycopg）與本機模式（local/sqlite_store 的轉譯游標）用，SQL 只用轉譯層支援的寫法
+（%s、::uuid、::jsonb、now()），狀態轉換一律「UPDATE … WHERE id = … AND status = 舊狀態 RETURNING」（原子）。
+
+**這支不花錢、不送件**：重抽要花的錢照舊走報價 → 核准卡（上限、預先授權）→ 送件那一條路；
+retake_plan／retry_plan 只回「該不該重抽、是第幾次、為什麼」，金額只看 generation_charges（charge_id）。
+
+只用標準庫：本機模式附的 Python 沒有第三方套件。
+"""
 import json
 import re
 import secrets
@@ -7,6 +20,7 @@ CHAIN_ID = re.compile(r"^chr_[A-Za-z0-9]{16,32}$")
 SHOT_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 REASON = re.compile(r"^[a-z_:+]{1,64}$")
 STATUSES = ("queued", "generating", "ready", "failed", "refunded")
+# 狀態只能往前走；ready 之後就不再變（要重做是另建一支 take，parent_take 指回來）
 MOVES = {"queued": ("generating", "ready", "failed"), "generating": ("ready", "failed"), "failed": ("refunded",),
          "ready": (), "refunded": ()}
 PICKERS = ("human", "agent", "auto")
@@ -17,10 +31,12 @@ MAX_ATTEMPT = 20
 MAX_SEGMENTS = 12
 NOT_READY = ("take（每鏡候選與定稿）尚未啟用：資料庫還沒套用 036_shot_takes。這段期間前端照舊用自己的版本清單，"
              "Agent 的 take 工具回這個訊息；其他功能不受影響。")
+# 生成扣款（generation_charges.status）裡「錢已經退回或沒扣」的狀態：只有這些才准自動重送（先退款再重送）
 REFUNDED = ("refunded", "released", "cancelled")
 
 _COLS = ("id", "tenant_id", "project_id", "shot_key", "job_id", "parent_take", "reason", "attempt", "charge_id",
          "approval_id", "status", "qc", "qc_ok", "picked", "picked_by", "picked_at", "error", "created_at", "updated_at")
+# SQL 一律寫成固定字串（tests/test_sql_grants 要逐句讀出用到哪張表、哪個動詞，拼出來的它讀不懂）
 SEL = ("SELECT id, tenant_id, project_id, shot_key, job_id, parent_take, reason, attempt, charge_id, approval_id, status,"
        " qc, qc_ok, picked, picked_by, picked_at, error, created_at, updated_at FROM shot_takes")
 SQL_GET = SEL + " WHERE id = %s AND tenant_id = %s::uuid"
@@ -41,17 +57,21 @@ CSEL = ("SELECT id, tenant_id, project_id, status, segments, max_retakes, stop_r
         " FROM chain_runs")
 SQL_CHAIN_GET = CSEL + " WHERE id = %s AND tenant_id = %s::uuid"
 
+
 class TakeError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
         self.message = message
 
+
 def new_id():
     return "tk_" + secrets.token_hex(12)
 
+
 def new_chain_id():
     return "chr_" + secrets.token_hex(12)
+
 
 def _json(v, empty):
     if isinstance(v, str):
@@ -60,6 +80,7 @@ def _json(v, empty):
         except ValueError:
             return empty
     return empty if v is None else v
+
 
 def _row(row):
     if not row:
@@ -75,19 +96,26 @@ def _row(row):
             d[k] = str(d[k])
     return d
 
+
 def public(t):
+    """給 API／MCP 的形狀（不帶 tenant_id）。"""
     if not t:
         return None
     out = {k: t[k] for k in _COLS if k not in ("tenant_id", "error")}
+    # 失敗原因對外叫 fail_reason：MCP 的慣例是「回應有 error 這個鍵＝工具失敗」（本機 /mcp 照這個判 isError）
     out["fail_reason"] = t.get("error")
     for k in ("created_at", "updated_at", "picked_at"):
         if out.get(k) is not None and not isinstance(out[k], str):
             out[k] = out[k].isoformat()
     return out
 
+
+# ───────────────────────────────────────────── take
+
 def _check_key(shot_key):
     if not isinstance(shot_key, str) or not SHOT_KEY.match(shot_key):
         raise TakeError(400, "shot_key 要是 1–64 個英數、_、-（分鏡那一鏡的 sid）")
+
 
 def get(conn, tenant, tid):
     if not ID.match(str(tid or "")):
@@ -96,12 +124,16 @@ def get(conn, tenant, tid):
         cur.execute(SQL_GET, (str(tid), str(tenant)))
         return _row(cur.fetchone())
 
+
 def by_job(conn, tenant, job_id):
     with conn.cursor() as cur:
         cur.execute(SQL_BY_JOB, (str(job_id), str(tenant)))
         return _row(cur.fetchone())
 
+
 def list_takes(conn, tenant, project_id=None, shot_key=None, limit=200):
+    """一鏡（shot_key）或整個專案的候選。給了 shot_key 一定照專案分：沒給 project_id＝只看沒分專案的那幾支
+    （不同專案的同名鏡頭不能混在一起算 attempt、算重抽次數）。"""
     if shot_key:
         _check_key(shot_key)
     with conn.cursor() as cur:
@@ -115,8 +147,10 @@ def list_takes(conn, tenant, project_id=None, shot_key=None, limit=200):
             cur.execute(SQL_LIST_ALL, (str(tenant), int(limit)))
         return [_row(r) for r in cur.fetchall()]
 
+
 def create(conn, tenant, *, project_id, shot_key, job_id=None, parent_take=None, reason=None, charge_id=None,
            approval_id=None, status="queued"):
+    """記一支候選。attempt＝這一鏡第幾支（自動算）。同一個 job_id 只會有一支（重送回原本那支）。"""
     _check_key(shot_key)
     if status not in ("queued", "generating", "ready"):
         raise TakeError(400, "新的 take 只能從 queued／generating／ready 開始")
@@ -142,7 +176,9 @@ def create(conn, tenant, *, project_id, shot_key, job_id=None, parent_take=None,
              len(have) + 1, str(charge_id) if charge_id else None, approval_id, status))
     return get(conn, tenant, tid)
 
+
 def move(conn, tenant, tid, to, error=None, job_id=None):
+    """狀態往前走（原子）。不合法的轉換回 409，不偷偷改。"""
     t = get(conn, tenant, tid)
     if not t:
         raise TakeError(404, "沒有這支 take")
@@ -156,10 +192,15 @@ def move(conn, tenant, tid, to, error=None, job_id=None):
             raise TakeError(409, "take 的狀態剛被改過，請重新讀一次")
     return get(conn, tenant, tid)
 
+
 UPSTREAM_READY = ("succeeded", "completed", "done", "success")
 UPSTREAM_FAILED = ("failed", "error", "cancelled", "canceled", "generation_failed")
 
+
 def sync_job(conn, tenant, job_id, upstream_state, error=None):
+    """上游回報一支 job 的狀態（/api/status 的輪詢、或 Agent 自己查到的）→ 同步到記著這個 job 的 take。
+    沒有 take 記著它、或狀態已經是終點，就什麼都不做、回 None（給 /api/status 掛：不影響原本的回應）。
+    回 (take, changed)。失敗之後要不要重送，交給呼叫端看 retry_plan（錢退了才准）。"""
     t = by_job(conn, tenant, job_id) if job_id else None
     if not t:
         return None
@@ -169,7 +210,9 @@ def sync_job(conn, tenant, job_id, upstream_state, error=None):
         return t, False
     return move(conn, tenant, t["id"], to, error=error), True
 
+
 def record_qc(conn, tenant, tid, reports):
+    """存品管報告（filming.qc_report／postblocks.seam_check 的形狀），qc_ok＝全部過才 true。"""
     if not isinstance(reports, list) or len(reports) > 32 or not all(isinstance(r, dict) and "ok" in r for r in reports):
         raise TakeError(400, "qc 要是最多 32 份報告的陣列，每份都要有 ok")
     t = get(conn, tenant, tid)
@@ -185,7 +228,9 @@ def record_qc(conn, tenant, tid, reports):
                     " WHERE id = %s AND tenant_id = %s::uuid", (blob, all(bool(r["ok"]) for r in clean), tid, str(tenant)))
     return get(conn, tenant, tid)
 
+
 def pick(conn, tenant, tid, by):
+    """定稿：同一鏡最多一支（部分唯一索引守著）。只有 ready 的才能定稿。"""
     if by not in PICKERS:
         raise TakeError(400, "picked_by 只能是 %s" % "／".join(PICKERS))
     t = get(conn, tenant, tid)
@@ -202,7 +247,11 @@ def pick(conn, tenant, tid, by):
                     " WHERE id = %s AND tenant_id = %s::uuid", (by, tid, str(tenant)))
     return get(conn, tenant, tid)
 
+
+# ───────────────────────────────────────────── 重抽決策（純函式，不碰資料庫、不花錢）
+
 def best(takes):
+    """挑最好的一支：品管過的優先，再看最低分數（qc 報告裡最差的那一份），同分取比較早的。"""
     ready = [t for t in takes if t["status"] == "ready"]
     if not ready:
         return None
@@ -212,7 +261,11 @@ def best(takes):
         return (t.get("qc_ok") is True, min(s) if s else 0.0, -t.get("attempt", 0))
     return max(ready, key=score)
 
+
 def retake_plan(takes, reason, max_retakes=1):
+    """同一鏡的 takes（list_takes 的結果）＋為什麼要重抽 → 決策。
+    → {"retake": True, "attempt": n, "parent": tid, "reason": reason}
+       {"retake": False, "stop": "retakes_exhausted"|"already_ok"|"nothing_to_retake"}"""
     if not REASON.match(str(reason or "")):
         raise TakeError(400, "reason 要是小寫英文代碼")
     if not takes:
@@ -227,12 +280,18 @@ def retake_plan(takes, reason, max_retakes=1):
     last = max(takes, key=lambda t: t.get("attempt", 0))
     return {"retake": True, "attempt": last.get("attempt", 0) + 1, "parent": last["id"], "reason": reason}
 
+
 def retry_plan(take, charge_status, takes_of_shot, max_retakes=1):
+    """generation_failed 自動重試：**先確認錢退了**（或根本沒扣）才重送；重送照舊走報價→核准卡（上限照算）。
+    → retake_plan 的形狀，或 {"retake": False, "stop": "waiting_refund"|"not_failed"}"""
     if take["status"] not in ("failed", "refunded"):
         return {"retake": False, "stop": "not_failed"}
     if take["status"] != "refunded" and charge_status not in REFUNDED:
         return {"retake": False, "stop": "waiting_refund"}
     return retake_plan(takes_of_shot, "generation_failed", max_retakes)
+
+
+# ───────────────────────────────────────────── 長片接力
 
 def _crow(row):
     if not row:
@@ -244,6 +303,7 @@ def _crow(row):
             d[k] = str(d[k])
     return d
 
+
 def chain_public(c):
     if not c:
         return None
@@ -253,7 +313,10 @@ def chain_public(c):
             out[k] = out[k].isoformat()
     return out
 
+
 def clean_segments(segs, prefix="seg"):
+    """每段：{prompt（≤2000 字）, seconds（2–15）, model?, shot_key?}；首幀接力的欄位由執行時填（take_id、first_frame）。
+    沒給 shot_key 的段落用「<prefix><段號>」：chain_create 給的 prefix 帶這次接力的 id，兩次沒分專案的接力才不會撞在一起。"""
     if not isinstance(segs, list) or not 1 <= len(segs) <= MAX_SEGMENTS:
         raise TakeError(400, "segments 要是 1–%d 段的陣列" % MAX_SEGMENTS)
     out = []
@@ -278,6 +341,7 @@ def clean_segments(segs, prefix="seg"):
         raise TakeError(400, "segments 的 shot_key 不能重複")
     return out
 
+
 def chain_create(conn, tenant, *, project_id, segments, max_retakes=1):
     if isinstance(max_retakes, bool) or not isinstance(max_retakes, int) or not 0 <= max_retakes <= 5:
         raise TakeError(400, "max_retakes 要是 0–5")
@@ -290,12 +354,14 @@ def chain_create(conn, tenant, *, project_id, segments, max_retakes=1):
                      max_retakes))
     return chain_get(conn, tenant, cid)
 
+
 def chain_get(conn, tenant, cid):
     if not CHAIN_ID.match(str(cid or "")):
         return None
     with conn.cursor() as cur:
         cur.execute(SQL_CHAIN_GET, (str(cid), str(tenant)))
         return _crow(cur.fetchone())
+
 
 def chain_move(conn, tenant, cid, to, stop_reason=None, segments=None, export_id=None):
     c = chain_get(conn, tenant, cid)
@@ -315,7 +381,15 @@ def chain_move(conn, tenant, cid, to, stop_reason=None, segments=None, export_id
             raise TakeError(409, "接力的狀態剛被改過，請重新讀一次")
     return chain_get(conn, tenant, cid)
 
+
 def chain_next(chain, takes_by_shot):
+    """接力的下一步（純函式）。takes_by_shot：{shot_key: [takes…]}。
+    → {"action": "generate", "segment": i, "shot_key": 這段的鍵（take_add 用它）, "first_frame_from": 前一段定稿的 take id 或 None}
+       {"action": "wait", "segment": i}                    這段的 take 還在生成
+       {"action": "wait", "segment": i, "reason": "waiting_refund", "take": id}  生成失敗、錢還沒退：退了才重送
+       {"action": "retake", "segment": i, "plan": {...}}    這段品管不合格、還能重抽
+       {"action": "stop", "segment": i, "reason": ...}       停下來要人決定
+       {"action": "export"}                                  每段都有定稿了"""
     prev = None
     for i, seg in enumerate(chain["segments"]):
         ts = takes_by_shot.get(seg["shot_key"]) or []
@@ -333,6 +407,7 @@ def chain_next(chain, takes_by_shot):
             return {"action": "pick", "segment": i, "take": ok["id"]}
         failed = [t for t in ts if t["status"] in ("failed", "refunded")]
         if failed and not ok and not any(t["status"] == "refunded" for t in failed):
+            # 生成失敗：先確認錢退了（take_update → refunded）才重送，重送照舊走報價→核准卡（上限照算）
             return {"action": "wait", "segment": i, "reason": "waiting_refund", "take": failed[-1]["id"]}
         reason = "generation_failed" if failed and not ok else "qc_fail"
         plan = retake_plan(ts, reason, chain.get("max_retakes", 1))
@@ -341,11 +416,15 @@ def chain_next(chain, takes_by_shot):
         return {"action": "stop", "segment": i, "reason": plan["stop"]}
     return {"action": "export"}
 
+
+# ───────────────────────────────────────────── HTTP（網頁版 studio_admin 與本機 studio_local 共用同一份分派）
+
 ROUTES = {
     ("GET", "/api/takes"), ("POST", "/api/takes"), ("POST", "/api/takes/move"), ("POST", "/api/takes/qc"),
     ("POST", "/api/takes/pick"), ("POST", "/api/takes/retake-plan"),
     ("GET", "/api/chains"), ("POST", "/api/chains"), ("POST", "/api/chains/next"), ("POST", "/api/chains/move"),
 }
+
 
 def _one(q, k):
     v = q.get(k)
@@ -353,7 +432,10 @@ def _one(q, k):
         v = v[0] if v else None
     return v or None
 
+
 def handle(conn, tenant, method, path, body, query, picker="human"):
+    """→ (HTTP 狀態碼, JSON)。picker＝這個請求是人（human）還是 Agent（agent），定稿時記下來。
+    都不花錢、不送件：要重抽就照 retake-plan 的答案自己走報價→核准卡→送件，再用 POST /api/takes 記下新的那支。"""
     b = body if isinstance(body, dict) else {}
     try:
         if (method, path) == ("GET", "/api/takes"):

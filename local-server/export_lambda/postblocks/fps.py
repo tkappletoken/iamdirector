@@ -1,4 +1,6 @@
+"""影格率：fps=F。原 render.plan() 的同一段。"""
 from .base import Block
+
 
 class Fps(Block):
     id = "fps"

@@ -1,3 +1,19 @@
+"""Blender 路線（plan_ea79c4 M7-5，選配）：使用者裝了 Blender 才啟用，用 3D 預演場景輸出跟 blockout 規格一樣的四樣。
+
+    find()                 找 Blender（環境變數 BLENDER → PATH 的 blender → /Applications/Blender.app）；找不到回 None
+    prepare(scene)         previs 場景 → 給 bpy 腳本吃的資料（每一格的物件姿態與攝影機，已換成 Blender 座標）
+    render(scene, outdir)  真的跑 Blender（只用 -b 背景模式）→ {kind: 路徑}，交給 blockout.check 驗收
+
+做法上刻意避開 Blender 版本間常改的 API（5.x 改了合成器與影片輸出）：
+  * 每一格的姿態在這裡先算好（走位＝shots.sample、攝影機＝camera_path：都跟 core.js 逐格相同），bpy 腳本只負責擺、拍
+  * Blender 只輸出 PNG 序列（Workbench 引擎，灰模本來就不要光影）；mp4 由這裡用 ffmpeg 編
+  * 深度圖不用合成器：Eevee＋材質覆寫，顏色＝攝影機距離（近白遠黑）
+  * 腳本是固定字串（BPY），場景資料走另一個 JSON 檔：資料裡的文字不會變成程式
+
+座標：預演是 y 朝上、角色面向 +z；Blender 是 z 朝上。(x, y, z) → (x, −z, y)（行列式 1，不鏡像）。
+旋轉：three 的 Euler XYZ（矩陣 Rx·Ry·Rz）→ Blender 的 rotation_mode YZX、(rx, −rz, ry)。
+程序：只殺自己 Popen 的 PID（逾時才殺），結束後呼叫端可以用 ps -p 確認。只用標準庫＋ffmpeg。
+"""
 import json
 import math
 import os
@@ -8,11 +24,13 @@ from . import blockout, camera_path, lights, pose, prop_shapes, shots
 
 FPS = 24
 APP = "/Applications/Blender.app/Contents/MacOS/Blender"
-FIG = {"lower": (0.22, 0.48, 0.13), "upper": (0.27, 0.36, 0.15), "head": (0.14, 0.14, 0.14)}
+FIG = {"lower": (0.22, 0.48, 0.13), "upper": (0.27, 0.36, 0.15), "head": (0.14, 0.14, 0.14)}   # core.js FIG
 GAP = 0.01
+
 
 class BlenderError(RuntimeError):
     pass
+
 
 def find(env=None):
     env = os.environ if env is None else env
@@ -21,7 +39,9 @@ def find(env=None):
             return p
     return None
 
+
 def figure_parts(height):
+    """＝core.js figureParts：角色三塊的 (寬, 高, 深) 與中心高度。"""
     H = max(0.3, float(height or 1.72))
     g = GAP * H
     lo, up, hd = [tuple(v * H for v in FIG[k]) for k in ("lower", "upper", "head")]
@@ -30,22 +50,30 @@ def figure_parts(height):
     y_hd = lo[1] + g + up[1] + g + hd[1] / 2
     return [("lower", lo, y_lo), ("upper", up, y_up), ("head", hd, y_hd)]
 
+
 def to_b(p):
+    """預演座標 → Blender 座標。"""
     return [p[0], -p[2], p[1]]
+
 
 def _rot_b(r):
     return [math.radians(r[0]), math.radians(-r[2]), math.radians(r[1])]
 
+
 def _mesh_part(p, color):
+    """一個 {shape, size, at, rot} 零件 → BPY 的自訂網格（shape "ramp" 那條路：verts／faces，已換成 Blender 座標）。"""
     pos, _n, idx = prop_shapes.mesh(p)
     return {"shape": "ramp", "verts": [to_b(v) for v in pos], "faces": [idx[i:i + 3] for i in range(0, len(idx), 3)], "color": color}
+
 
 def _parts(o):
     w, h, d = o["size"]
     k = o["kind"]
     if k == "prop" and o.get("parts"):
+        # 基本形狀組成的道具（A2）：網格跟 .glb 同一份（prop_shapes.mesh），每個零件自己的顏色
         return [_mesh_part(p, p.get("color")) for p in o["parts"]]
     if k == "char" and o.get("pose"):
+        # 有姿勢的人偶（A8）：11 塊關節方盒，網格跟 .glb／碰撞檢查同一份（pose.parts → prop_shapes.mesh）
         return [_mesh_part(p, None) for p in pose.parts(h, o["pose"], o.get("hip"), o.get("rest"))]
     if k == "char":
         return [{"shape": "box", "size": [pw, pd, ph], "z": y} for _n, (pw, ph, pd), y in figure_parts(h)]
@@ -54,6 +82,7 @@ def _parts(o):
     if k == "cyl":
         return [{"shape": "cyl", "size": [w, w, h], "z": h / 2}]
     if k == "ramp":
+        # core.js：剖面在 xy（底 d、高 h），沿 z 擠出 w，再繞 y 轉 −90°：剖面的 x → z，擠出的 z → −x
         vs = []
         for ze in (-w / 2, w / 2):
             for (sx, sy) in ((-d / 2, 0), (d / 2, 0), (d / 2, h)):
@@ -61,8 +90,11 @@ def _parts(o):
         return [{"shape": "ramp", "verts": vs, "faces": [[0, 1, 2], [3, 5, 4], [0, 3, 4, 1], [1, 4, 5, 2], [0, 2, 5, 3]]}]
     return [{"shape": "box", "size": [w, d, h], "z": h / 2}]
 
+
 def _posed_parts(o, ts, objs=None):
-    tr = pose.part_tracks(o, ts, objs)
+    """C7（STUDIO_PREVIS_POSE_EXPORT）：換姿勢的角色每塊一個物件，網格以自己的中心為原點，
+    每一格的位置與轉角（角色自己的座標系）寫成那一塊的關鍵影格＝Blender 每塊骨頭各自的姿勢關鍵影格。"""
+    tr = pose.part_tracks(o, ts, objs)     # C3：有 look 時頭跟著看的那個東西轉
     out = []
     for p in pose.local_parts(o):
         m = _mesh_part(p, None)
@@ -70,29 +102,44 @@ def _posed_parts(o, ts, objs=None):
         out.append(m)
     return out
 
-DRAFT = {"pct": 50, "step": 2, "eevee_samples": 4}
+
+DRAFT = {"pct": 50, "step": 2, "eevee_samples": 4}     # 草稿（A11）：一半解析度、隔一格渲染、Eevee 少取樣
+
 
 BLEND_SHOTS_FLAG = "STUDIO_PREVIS_BLEND_SHOTS"
 
+
 def blend_shots_on(env=None):
+    """D5：一份檔多鏡頭——每鏡一支攝影機，時間軸標記綁攝影機（Blender 的 Bind Camera to Markers）。"""
     return str((env if env is not None else os.environ).get(BLEND_SHOTS_FLAG, "off")).strip().lower() in ("on", "1", "true")
 
+
 def shot_cam(sh, t):
+    """多鏡頭時間軸上第 t 秒，這一鏡的攝影機（鏡頭範圍外停在頭尾那一格）。sh＝{from, to, cam}。"""
     local = min(max(t - sh["from"], 0.0), sh["to"] - sh["from"])
     return camera_path.sample_cam(sh["cam"], local)
 
+
 def cut_index(shots_, t):
+    """第 t 秒是哪一鏡（＝Blender 照標記換攝影機：最後一個 from ≤ t 的標記；比第一個標記早就用第一鏡）。"""
     started = [i for i, sh in enumerate(shots_) if sh["from"] <= t + 1e-9]
     if not started:
         return min(range(len(shots_)), key=lambda i: shots_[i]["from"])
     return max(started, key=lambda i: (shots_[i]["from"], i))
 
+
 TRACK_FLAG = "STUDIO_PREVIS_BLEND_TRACK"
 
+
 def blend_track_on(env=None):
+    """D7：主攝影機改用 Track To 約束對準 aim（aim 掛在主體角色底下），在 Blender 裡移動主體時鏡頭會跟著轉。"""
     return str((env if env is not None else os.environ).get(TRACK_FLAG, "off")).strip().lower() in ("on", "1", "true")
 
+
 def aim_track(scene, looks, ts, who=None):
+    """D7：每一格的注視點 → {"parent": 主體的 id 或 None, "aim": [Blender 座標]}。
+    有主體（第一個角色，同 camera_path.apply 的跟拍對象；E7 每鏡可用 who 指定名字）時寫成它自己座標系裡的位置：
+    R⁻¹(look − p) ÷ 縮放，Blender 那邊 aim.parent＝主體，算出來的世界位置跟 look 相同；主體被搬動時 aim 跟著走。"""
     from .clearance import _rot
     chars = [o for o in scene["objs"] if o["kind"] == "char"]
     subj = next((o for o in chars if who is not None and o.get("name") == who), chars[0] if chars else None)
@@ -103,14 +150,20 @@ def aim_track(scene, looks, ts, who=None):
         s = shots.sample(subj, t)
         R = _rot(s["r"])
         d = [L[i] - s["p"][i] for i in range(3)]
-        loc = [sum(R[j][i] * d[j] for j in range(3)) / (s["s"][i] or 1.0) for i in range(3)]
+        loc = [sum(R[j][i] * d[j] for j in range(3)) / (s["s"][i] or 1.0) for i in range(3)]     # Rᵀ·d
         aim.append(to_b(loc))
     return {"parent": subj["id"], "aim": aim}
+
 
 def _cam_rec(c):
     return {"loc": to_b(c["p"]), "look": to_b(c["look"]), "mm": c["mm"], "roll": c["roll"]}
 
+
 def prepare(scene, draft=False, shots_=None):
+    """previs 場景 → bpy 腳本的資料。
+
+    scene.compile／shots.compile 剛出來的場景（cam 帶 plan、還沒有路徑）先照編輯器的 genPath 算攝影機路徑；
+    編輯器存回來的場景（沒有 plan）照它自己的 cam.base／keys，不重算（使用者可能手動擺過機位）。"""
     if "plan" in scene.get("cam", {}) and not scene["cam"].get("keys"):
         scene = camera_path.apply(scene)[0]
     size = blockout.export_size(scene.get("aspect"))
@@ -127,7 +180,7 @@ def prepare(scene, draft=False, shots_=None):
                      "parts": _posed_parts(o, ts, scene["objs"]) if pose.animated(o) else _parts(o), "track": track})
     cam = []
     for t in ts:
-        if shots_:
+        if shots_:      # D5：主攝影機＝剪好的那一條（每一格用當下那一鏡的機位），另外每鏡一支攝影機綁標記
             c = shot_cam(shots_[cut_index(shots_, t)], t)
         else:
             c = camera_path.sample_cam(scene["cam"], t)
@@ -140,25 +193,32 @@ def prepare(scene, draft=False, shots_=None):
     out = {"w": size["w"], "h": size["h"], "fps": FPS, "frames": frames, "objs": objs, "cam": cam,
            "depth": {"near": 0.1, "far": round(far * 1.5, 3)}}
     if scene.get("lights"):
+        # 燈光（A9）：有 lights 的場景主畫面改用 Eevee＋太陽燈（Workbench 沒有方向光）；沒有的場景這一鍵不存在、bpy 照舊
         L = lights.resolve(lights.normalize(scene["lights"]))
         out["lights"] = {"suns": [dict(l, dir=to_b(l["dir"])) for l in L["lights"]], "ambient": L["ambient"]}
     if (scene["cam"].get("plan") or {}).get("dof") or scene["cam"].get("dof"):
+        # 景深（A10，camera.dof）：每一格對焦在注視點（主體），光圈 2.8；沒開的場景這一鍵不存在、bpy 照舊
         out["dof"] = {"fstop": 2.8, "focus": [round(math.dist(c["loc"], c["look"]), 4) for c in cam]}
     if blend_track_on() and not any(c["roll"] for c in cam):
+        # D7（STUDIO_PREVIS_BLEND_TRACK）：Track To 沒有滾轉，有滾轉的鏡頭照舊逐格寫轉角
         tr = aim_track(scene, [[c["look"][0], c["look"][2], -c["look"][1]] for c in cam], ts)
         out["track"] = tr
     if shots_:
+        # D5：每鏡一支攝影機（鏡頭範圍內每一格都打關鍵影格），標記放在 from 那一格（frame_start＝1，所以是 from×24＋1）
         out["shots"] = []
         for sh in shots_:
             sts = [sh["from"] + i / FPS for i in range(max(1, camera_path._jround((sh["to"] - sh["from"]) * FPS)))]
             item = {"name": "shot-%s" % sh["key"], "start": camera_path._jround(sh["from"] * FPS),
                     "cam": [_cam_rec(shot_cam(sh, t)) for t in sts]}
             if blend_track_on() and not any(c["roll"] for c in item["cam"]):
+                # E7：每鏡的攝影機也用 Track To，aim 掛在那一鏡的主體（時間軸的 aim；沒寫就是第一個角色）；有滾轉的照舊寫死
                 item["track"] = aim_track(scene, [[c["look"][0], c["look"][2], -c["look"][1]] for c in item["cam"]], sts, sh.get("aim"))
             out["shots"].append(item)
     if draft:
+        # 草稿（A11）：只有 draft=True 才有這一鍵；沒有的話 bpy 跟以前一樣（全解析度、每一格都渲染）
         out["draft"] = dict(DRAFT)
     return out
+
 
 BPY = r'''
 import bpy, json, math, os, sys
@@ -174,8 +234,10 @@ sc.render.image_settings.file_format = "PNG"
 sc.render.image_settings.color_mode = "RGB"
 sc.view_settings.view_transform = "Standard"
 
+
 def lin(c):
     return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
 
 def material(hexv):
     m = bpy.data.materials.new("m" + hexv)
@@ -192,12 +254,14 @@ def material(hexv):
                 n.inputs["Roughness"].default_value = 0.85
     return m
 
+
 def keyframe(ob, tr, f):
     ob.location = tr["loc"]
     ob.rotation_euler = tr["rot"]
     ob.scale = tr["scale"]
     for p in ("location", "rotation_euler", "scale"):
         ob.keyframe_insert(p, frame=f)
+
 
 for o in D["objs"]:
     root = bpy.data.objects.new(o["id"], None)
@@ -377,15 +441,24 @@ with open(os.path.join(OUT, "done.json"), "w") as fh:
     json.dump({"blender": bpy.app.version_string, "engine_depth": sc.render.engine}, fh)
 '''
 
+
 def argv(blender, script_path, data_path, outdir):
     return [blender, "-b", "--factory-startup", "--python-exit-code", "1", "--python", script_path, "--", data_path, outdir]
+
 
 def h264_encoder(ffmpeg):
     enc = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=60,
                          stdin=subprocess.DEVNULL).stdout
     return "libx264" if " libx264 " in enc else "h264_videotoolbox" if "h264_videotoolbox" in enc else None
 
+
 def render(scene, outdir, blender=None, ffmpeg="ffmpeg", timeout=900, on_start=None, draft=False):
+    """真的跑 Blender（-b）→ {"files": {kind: 路徑}, "pid", "blender", "log"}。
+
+    outdir 由呼叫端給（tempdir），跑完由呼叫端清掉。on_start(pid) 在程序起來時呼叫（記下 PID 用）。
+    逾時只殺自己這個 PID。
+    draft＝草稿（A11）：Blender 用一半解析度、隔一格渲染，ffmpeg 放大回原尺寸、補回 24fps——
+    四樣檔案的尺寸、格數、長度跟一般模式相同（blockout.check 照樣過），只是比較糊、動作是 12fps。"""
     blender = blender or find()
     if not blender:
         raise BlenderError("找不到 Blender")
@@ -432,7 +505,10 @@ def render(scene, outdir, blender=None, ffmpeg="ffmpeg", timeout=900, on_start=N
         done = json.load(fh)
     return {"files": files, "pid": p.pid, "blender": done.get("blender"), "log": lp}
 
+
 def save_blend(scene, shots_, outdir, blender=None, timeout=300, on_start=None):
+    """D5：多鏡頭存成一份 .blend（不渲染）→ {"blend": 路徑, "pid", "blender"}。scene＝整段場景，shots_＝[{key, from, to, cam}]。
+    outdir 由呼叫端給、跑完由呼叫端清；逾時只殺自己這個 PID。"""
     blender = blender or find()
     if not blender:
         raise BlenderError("找不到 Blender")
@@ -461,12 +537,14 @@ def save_blend(scene, shots_, outdir, blender=None, timeout=300, on_start=None):
         done = json.load(fh)
     return {"blend": path, "pid": p.pid, "blender": done.get("blender")}
 
+
 def _draft_finish(data, fr, files, ffmpeg, enc, timeout):
+    """草稿的後半：渲染出來的格（f_0001、f_0003…＋最後一格）放大回原尺寸，影片補回 24fps、格數與長度跟一般模式一樣。"""
     w, h, n, step = data["w"], data["h"], data["frames"], data["draft"]["step"]
     seq = os.path.join(fr, "seq")
     os.makedirs(seq, exist_ok=True)
     done = list(range(1, n + 1, step))
-    for k, f in enumerate(done):
+    for k, f in enumerate(done):                        # 連號（ffmpeg 的 %04d 要連續）
         os.link(os.path.join(fr, "f_%04d.png" % f), os.path.join(seq, "s_%04d.png" % (k + 1)))
     up = "scale=%d:%d:flags=bicubic" % (w, h)
 
@@ -481,5 +559,6 @@ def _draft_finish(data, fr, files, ffmpeg, enc, timeout):
     os.replace(files["depth"], tmp)
     ff(["-i", tmp, "-vf", up, files["depth"]], "深度圖放大")
     os.remove(tmp)
+    # 每一格停 step 格長（setpts），fps=24 補成 n 格；-frames:v 卡住格數，長度＝n/24
     ff(["-framerate", "%g" % (FPS / step), "-i", os.path.join(seq, "s_%04d.png"),
         "-vf", up + ",fps=%d" % FPS, "-frames:v", str(n), "-c:v", enc, "-pix_fmt", "yuv420p", files["ref_video"]], "灰模片編碼")

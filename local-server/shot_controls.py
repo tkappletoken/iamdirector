@@ -1,5 +1,20 @@
+"""導演控制（M2 期 2b，plan_ea79c4 dir-controls；filming-agent m2-director-controls）。
+
+一鏡的八欄：Cast／Style／Camera／Lens／Color／Light／Location／Sound。Cast 由 cast_refs（角色庫）負責，
+這裡管其餘七欄怎麼寫進提示詞，加上「運鏡積木」：24 種運鏡詞彙（ai-video-camera-moves 那一份，說明是我們自己寫的）。
+
+寫法照那份詞彙的規則：
+    1. 運鏡寫在第一句：「Camera: <速度> <運鏡> <方向>.」；不動就寫 static shot（不寫否定句）
+    2. 一鏡只放一種運鏡（controls.camera_move 只收一個 id）
+    3. 有運鏡就在結尾加「Single continuous shot from start to end.」（allow_cuts=true 的不加）
+其餘欄位照固定順序接在畫面描述後面：Lens → Color → Light → Location → Sound → Style。
+
+只在 body 帶 controls 時才有事（cast_refs.prepare 呼叫；開關同 STUDIO_CAST_REFS）；沒帶＝提示詞一字不差。
+純函式、只用標準庫（正式站與桌面本機共用）。
+"""
 import re
 
+# id → (英文寫法, 中文名)。id 是穩定的鍵：前端、MCP、CLI 都用它
 MOVES = {
     "static": ("static shot", "固定鏡頭"),
     "pan_left": ("pan left", "向左橫搖"), "pan_right": ("pan right", "向右橫搖"),
@@ -25,6 +40,7 @@ MOVES = {
     "top_down_drop": ("top-down dive dropping toward the subject", "俯衝"),
     "bolt_cam": ("high-speed robotic arm bolt cam move", "高速機械臂"),
 }
+# 冷門的：不是每個模型都認得（詞彙表第 6 條），回應帶 warnings 提醒先短秒數試一支
 RARE = ("tiny_planet", "bullet_time", "bolt_cam")
 SPEEDS = {"slow": "slow", "medium": "", "fast": "fast"}
 TEXT_FIELDS = ("lens", "color", "light", "location", "sound", "style")
@@ -33,16 +49,20 @@ KEYS = ("camera_move", "speed", "direction", "end") + TEXT_FIELDS + ("allow_cuts
 MAX_TEXT = 120
 CONTINUOUS = "Single continuous shot from start to end."
 
+
 class ControlsError(ValueError):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
 
+
 def _txt(v):
     s = re.sub(r"[\x00-\x1f\x7f]", " ", str(v or "")).strip()
     return re.sub(r"\s{2,}", " ", s)[:MAX_TEXT].rstrip(" .。")
 
+
 def check(controls):
+    """controls → 整理過的 dict；不認得的鍵、不認得的運鏡 → ControlsError（呼叫端退回原樣送）。"""
     if not isinstance(controls, dict):
         raise ControlsError("bad_controls")
     if set(controls) - set(KEYS):
@@ -66,6 +86,7 @@ def check(controls):
         out["allow_cuts"] = True
     return out
 
+
 def camera_line(c):
     mv = c.get("camera_move")
     if not mv:
@@ -81,7 +102,9 @@ def camera_line(c):
         line += ", ending on " + c["end"] + " and then holding still"
     return line + "."
 
+
 def apply(prompt, controls):
+    """(新的提示詞, warnings)。運鏡在最前、其餘欄位照固定順序在後、有運鏡就加一鏡到底。"""
     c = check(controls)
     segs = [camera_line(c), str(prompt or "").strip()]
     for k in TEXT_FIELDS:
@@ -94,19 +117,31 @@ def apply(prompt, controls):
         warn.append("rare_move")
     return re.sub(r"\s{2,}", " ", " ".join(s for s in segs if s)).strip(), warn
 
+
 def catalog():
+    """給 Agent／介面讀的運鏡表（id、英文、中文、是不是冷門）。"""
     return [{"id": k, "en": v[0], "zh": v[1], "rare": k in RARE} for k, v in MOVES.items()]
 
+
+
+# ── 導演控制面板的選項表（GET /api/dir-controls）──
+# 只新增、不改上面的任何東西。走位與表演的句型（站位、面向、上限）在 filming/dir_controls.py，網頁映像沒有 filming
+# （M0 守衛），所以 ui2 的 STUDIO-DIRCTL 段另抄一份，由 tests/test_dir_controls_ui.py 逐筆跟 filming 那一份比對。
 def director_catalog():
+    """給導演控制面板讀的選項表：運鏡（catalog）、速度、六欄文字與上限。純資料、不花錢。"""
     return {"moves": catalog(), "speeds": list(SPEEDS), "text_fields": list(TEXT_FIELDS),
             "labels": dict(LABEL), "max_text": MAX_TEXT}
 
+
+# 每一鏡的 dc（畫面 STUDIO-DIRCTL 存的形狀；dirctl-mcp 讓 Agent 寫）。驗證時轉成 dir_controls 的描述檔再驗，規則只有一份
 DC_KEYS = ("move", "speed", "direction", "end", "allow_cuts", "lens", "style", "color", "light", "location", "sound",
            "blocking", "perf", "by")
-DC_BY = ("agent", "human")
+DC_BY = ("agent", "human")                # 誰寫的（安全審查 11-20）：Agent 經 shot-dirctl 寫的一律記 agent，畫面面板存的記 human
 DC_BLOCK_KEYS = ("name", "x", "depth", "facing", "tox", "todepth", "action")
 
+
 def dc_clean(dc):
+    """dc 的形狀：只收 DC_KEYS；blocking 每列只收 DC_BLOCK_KEYS；perf 每列 {name, notes（一行一條的字串）}。空值拿掉。"""
     if not isinstance(dc, dict):
         raise ValueError("dc 要是物件")
     extra = set(dc) - set(DC_KEYS)
@@ -143,6 +178,7 @@ def dc_clean(dc):
         raise ValueError("dc 是空的（要清掉請給 null）")
     return out
 
+
 def dc_controls(dc):
     c = {"camera_move": dc.get("move"), "speed": dc.get("speed"), "direction": dc.get("direction"), "end": dc.get("end")}
     if dc.get("allow_cuts"):
@@ -151,7 +187,9 @@ def dc_controls(dc):
         c[k] = dc.get(k)
     return {k: v for k, v in c.items() if v not in (None, "")}
 
+
 def dc_desc(dc):
+    """dc → dir_controls 描述檔（只為了驗證；送件時畫面那份 dcApply 組，句型由 test_dir_controls_ui 對照）。"""
     cam = {k: dc[k] for k in ("move", "speed", "direction", "end") if dc.get(k)}
     if dc.get("allow_cuts"):
         cam["allow_cuts"] = True
@@ -172,7 +210,11 @@ def dc_desc(dc):
     d.update({k: dc[k] for k in ("lens", "style", "color", "light", "location", "sound") if dc.get(k)})
     return d
 
+
+# ── 導演台的三支純計算（桌面本機與網頁版共用；11-29 功能分歧報告第 2 條）──
+# 回 (HTTP 狀態, 物件)。只算不寫、不打上游、不花錢。filming 只在被呼叫時才載入（tests/test_filming_contract 的 WIRED）。
 def dirctl_preview(body):
+    """導演控制的「預覽送出句」：描述檔 → 送出的那一句（＝送件時 dir_controls.compose 組的）。"""
     from filming import dir_controls
     try:
         out = dir_controls.compose(body if isinstance(body, dict) else {}, apply_controls=apply)
@@ -180,7 +222,9 @@ def dirctl_preview(body):
         return 400, {"error": str(e)}
     return 200, {"prompt": out["prompt"], "warnings": out["warnings"]}
 
+
 def previs_rig(body):
+    """3D 預演的「對準角色」（過肩、反打、雙人）：場景＋機位規格 → previs v1 的 cam。"""
     from filming import camera_rigs
     body = body if isinstance(body, dict) else {}
     scene, spec = body.get("scene"), body.get("spec")
@@ -188,10 +232,12 @@ def previs_rig(body):
         return 400, {"error": "scene 要是 3D 預演的場景"}
     try:
         return 200, camera_rigs.rig(scene, spec)
-    except (ValueError, KeyError, TypeError, IndexError) as e:
+    except (ValueError, KeyError, TypeError, IndexError) as e:   # RigError 是 ValueError；場景缺欄位也回 400
         return 400, {"error": str(e) or type(e).__name__}
 
+
 def previs_from_dc(body):
+    """一鏡的 dc → 3D 預演的初始場景（dir_controls.to_scene）。只算不寫；要不要用、存不存由畫面決定。"""
     from filming import dir_controls as D
     body = body if isinstance(body, dict) else {}
     dur, aspect = body.get("dur", 5), body.get("aspect") or "16:9"
@@ -204,6 +250,6 @@ def previs_from_dc(body):
         if not dc.get("blocking"):
             return 400, {"error": "這一鏡的導演控制沒有站位（blocking）"}
         scene = D.to_scene(dc_desc(dc), dur=dur, aspect=aspect)
-    except (ValueError, KeyError, TypeError) as e:
+    except (ValueError, KeyError, TypeError) as e:            # DirControlsError 是 ValueError
         return 400, {"error": str(e) or type(e).__name__}
     return 200, {"scene": scene}

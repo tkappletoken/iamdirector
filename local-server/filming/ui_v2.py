@@ -1,3 +1,14 @@
+"""介面描述檔 v2 的三個選填區塊：layout（版面）、theme（主題）、flow（主線流程）。規格見 docs/ui-v2.md。
+
+    validate_section(name, value, panel_ids)   一個區塊 → 整理過的那一份；不合法丟 V2Error（.code 是 "theme:contrast" 這種代碼）
+    palette(theme)                             主題 → 實際要用的顏色（含推算出來的深一階、亮一階、次要文字、按鈕字色）
+    contrast_report(theme)                     每一組顏色配對的對比值與門檻
+    json_schema()                              整份描述檔（v1＋v2）的 JSON Schema（docs/ui-desc.schema.json 由它產生）
+
+寫入時嚴格（filming.ui_schema.validate 呼叫這裡，任何一塊不合法整份不存）；畫面端（ui2.html 的 uiV2Section）是同一套規則，
+讀的時候某一塊不合法只忽略那一塊。兩份由 tests/test_ui_v2.py 逐筆對照（含對比值）。
+所有值都是列舉或受限的格式：不收 CSS、網址、程式碼、任意像素值。純函式，只用標準庫。
+"""
 import math
 import re
 
@@ -5,6 +16,7 @@ from . import ui_actions
 
 SECTIONS = ("layout", "theme", "flow")
 
+# ── layout ──
 DOCKS = ("float", "left", "right", "bottom")
 SIZES = ("s", "m", "l")
 SPLITS = {"single": 1, "two": 2, "three": 3}
@@ -12,26 +24,31 @@ LAYOUT_KEYS = {"panels", "main"}
 PANEL_LAYOUT_KEYS = {"dock", "size", "collapsible", "collapsed"}
 MAIN_KEYS = {"split", "slots"}
 SLOT_KEYS = {"component", "size"}
-MAIN_FIRST = "stage"
+MAIN_FIRST = "stage"                                   # 主區第一欄一定是主線目前那一步
 
+# ── theme ──
 COLOR_KEYS = ("surface", "text", "accent", "good", "bad")
 THEME_KEYS = {"base", "colors", "font_scale", "spacing"}
 FONT_SCALES = {"s": 0.9, "m": 1.0, "l": 1.15, "xl": 1.3}
 SPACINGS = ("compact", "standard", "comfortable")
 BASES = {
+    # dark＝現在的導演台（ui2.html :root 的 --slate／--paper／--grease／--good／--ng）
     "dark": {"surface": "#14171c", "text": "#e4e7eb", "accent": "#e8a33d", "good": "#79be6b", "bad": "#e0705c"},
     "light": {"surface": "#f6f4ef", "text": "#1b1f26", "accent": "#a15c00", "good": "#2e7d32", "bad": "#b3261e"},
 }
 COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+# 推算：深一階（頁面底）、亮一階（卡片）、次要文字、最淡的說明字（比例＝往後者混多少）
 DERIVE = {"ink": ("surface", "#000000", {"dark": 0.3, "light": 0.05}), "riser": ("surface", "text", 0.06),
           "pencil": ("text", "surface", 0.3), "faint": ("text", "surface", 0.42)}
+# (名稱, 前景, 背景, 最低對比)。on_accent＝按鈕上的字：黑白挑對比高的那個
 CONTRAST = (("text/surface", "text", "surface", 4.5), ("text/ink", "text", "ink", 4.5), ("text/riser", "text", "riser", 4.5),
             ("pencil/surface", "pencil", "surface", 4.5), ("faint/surface", "faint", "surface", 3.0),
             ("accent/surface", "accent", "surface", 3.0), ("on_accent/accent", "on_accent", "accent", 4.5),
             ("good/surface", "good", "surface", 3.0), ("bad/surface", "bad", "surface", 3.0))
 
+# ── flow ──
 STEPS = ("story", "cast", "board", "generate", "sound", "edit", "publish")
-REQUIRED_STEPS = ("board", "generate", "edit")
+REQUIRED_STEPS = ("board", "generate", "edit")         # 少一步就交不出片
 ORDER = (("story", "board"), ("cast", "generate"), ("board", "generate"), ("generate", "sound"), ("generate", "edit"),
          ("sound", "edit"), ("edit", "publish"))
 STEP_KEYS = {"step", "label", "merge_with", "defaults"}
@@ -39,19 +56,23 @@ MAX_STEP_LABEL = 20
 ASPECTS = ("9:16", "16:9", "1:1")
 TEMPLATES = ("meme", "drama", "talk", "product", "unbox", "story", "news")
 RESOLUTIONS = ("480p", "720p", "1080p")
+# 每一步能預設的鍵（刻意沒有任何跟錢有關的：預算、上限、自動核准、付款方）
 DEFAULT_KEYS = {"story": ("aspect",), "board": ("template", "aspect"), "generate": ("model", "resolution"),
                 "edit": ("blocks",)}
 MODEL_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$")
 BLOCK_ID = re.compile(r"^[a-z0-9_]{1,32}$")
 MAX_BLOCKS = 20
 
+
 class V2Error(ValueError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
 
+
 def _fail(code, message):
     raise V2Error(code, message)
+
 
 def _obj(v, keys, section, where):
     if not isinstance(v, dict):
@@ -60,15 +81,20 @@ def _obj(v, keys, section, where):
     if extra:
         _fail(section + ":unknown_key", "%s 不認得的欄位 %s" % (where, "、".join(sorted(extra))))
 
+
 def _enum(v, allowed, code, where):
     if not isinstance(v, str) or v not in allowed:
         _fail(code, "%s 只能是 %s" % (where, "／".join(allowed)))
     return v
 
+
 def _bool(v, code, where):
     if not isinstance(v, bool):
         _fail(code, "%s 要是 true／false" % where)
     return v
+
+
+# ───────────────────────────── layout
 
 def _layout(v, panel_ids):
     _obj(v, LAYOUT_KEYS, "layout", "layout")
@@ -119,21 +145,29 @@ def _layout(v, panel_ids):
         out["main"] = {"split": split, "slots": clean}
     return out
 
+
+# ───────────────────────────── theme
+
 def _hex6(h):
     h = h.lower()
     return "#" + "".join(c * 2 for c in h[1:]) if len(h) == 4 else h
+
 
 def _rgb(h):
     h = _hex6(h)
     return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
 
+
 def _round(x, nd=0):
+    """兩邊（Python／JS）同一種四捨五入：floor(x·10^nd＋0.5)。Python 的 round 是銀行家捨入，跟 JS 的 Math.round 不同。"""
     f = 10 ** nd
     return math.floor(x * f + 0.5) / f
+
 
 def mix(a, b, t):
     ra, rb = _rgb(a), _rgb(b)
     return "#" + "".join("%02x" % int(_round(x * (1 - t) + y * t)) for x, y in zip(ra, rb))
+
 
 def luminance(h):
     def lin(c):
@@ -142,12 +176,16 @@ def luminance(h):
     r, g, b = (lin(c) for c in _rgb(h))
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
+
 def ratio(a, b):
+    """WCAG 2.x 對比值，四捨五入到小數兩位（比門檻時也用這個數，兩邊才一致）。"""
     la, lb = luminance(a), luminance(b)
     hi, lo = max(la, lb), min(la, lb)
     return _round((hi + 0.05) / (lo + 0.05), 2)
 
+
 def palette(theme):
+    """主題 → {surface, text, accent, good, bad, ink, riser, pencil, faint, on_accent}（都是 #rrggbb）。"""
     base = (theme or {}).get("base") or "dark"
     p = dict(BASES[base])
     p.update({k: _hex6(v) for k, v in ((theme or {}).get("colors") or {}).items()})
@@ -156,9 +194,11 @@ def palette(theme):
     p["on_accent"] = "#000000" if ratio("#000000", p["accent"]) >= ratio("#ffffff", p["accent"]) else "#ffffff"
     return p
 
+
 def contrast_report(theme):
     p = palette(theme)
     return [{"pair": n, "ratio": ratio(p[f], p[b]), "min": m, "ok": ratio(p[f], p[b]) >= m} for n, f, b, m in CONTRAST]
+
 
 def _theme(v):
     _obj(v, THEME_KEYS, "theme", "theme")
@@ -184,6 +224,9 @@ def _theme(v):
             "%s %.2f < %.1f" % (r["pair"], r["ratio"], r["min"]) for r in bad))
     return out
 
+
+# ───────────────────────────── flow
+
 def _defaults(step, d, where):
     allowed = DEFAULT_KEYS.get(step, ())
     _obj(d, allowed, "flow", where)
@@ -208,6 +251,7 @@ def _defaults(step, d, where):
                 _fail("flow:bad_default", "%s 要是最多 %d 個、不重複的積木 id" % (w, MAX_BLOCKS))
             out[k] = list(v)
     return out
+
 
 def _flow(v):
     _obj(v, {"steps"}, "flow", "flow")
@@ -245,6 +289,7 @@ def _flow(v):
             _fail("flow:order", "flow 的順序：%s 要在 %s 前面" % (a, b))
     return {"steps": out}
 
+
 def validate_section(name, value, panel_ids=()):
     if name == "layout":
         return _layout(value, set(panel_ids))
@@ -254,9 +299,12 @@ def validate_section(name, value, panel_ids=()):
         return _flow(value)
     raise ValueError("沒有這個區塊：%s" % name)
 
+
+# ───────────────────────────── JSON Schema（給外部開發者的編輯器做自動完成與檢查；對比度與流程順序 Schema 表達不了，以驗證器為準）
+
 def json_schema():
-    from . import ui_schema as S
-    text = lambda n, empty=False: {"type": "string", "minLength": 0 if empty else 1, "maxLength": n}
+    from . import ui_schema as S                     # 只在產生 Schema 時用（避免循環 import）
+    text = lambda n, empty=False: {"type": "string", "minLength": 0 if empty else 1, "maxLength": n}   # noqa: E731
     acts = sorted(ui_actions.ACTIONS)
     item = {"oneOf": [
         {"type": "object", "additionalProperties": False, "required": ["type", "text"],

@@ -1,3 +1,27 @@
+"""MCP 工具表與處理函式。
+
+**這一層是純 Python，不 import 任何 MCP SDK**，所以它測得動。
+SDK 綁定在 `server.py`，那一層薄到不需要測。
+
+計費安全的三道閘全在這裡（第四道——平台側的限額憑證——在 studio 這條路上
+不存在，因為 `/api/*` 不吃金鑰、憑證由 studio 自己挑）：
+
+1. **沒開 --allow-spend 時，會花錢的工具根本不在工具表裡。**
+   不是呼叫時回錯誤，是 agent 看不到它們。看不到的東西不會被順手試一下。
+2. **影片的花錢路徑一定經過人看得到的地方。**
+   `video_quote` 免費，回一張確認單（含金額）；
+   `video_confirm` **只收 quote_id**，不收任何生成參數——
+   所以 agent 沒辦法一步花錢，價格數字一定先出現在對話紀錄裡。
+   圖片與後處理沒有平台層的兩階段，改成**必填 max_points**：
+   agent 得自己說出上限，我們拿它跟報價比。
+3. **本機支出上限與稽核。** 擋得住失控迴圈，擋不住刻意繞過——
+   agent 手上有 shell，可以直接 curl。這一點不能講成安全機制。
+
+還有一條跟計費無關但同樣重要的：
+**cookie 永遠不是工具參數。** server 啟動時從 env／檔案讀進記憶體；
+工具 schema 出現 session／cookie 欄位就是設計錯誤——
+agent 一旦把它當參數傳，明文就進了對話紀錄。
+"""
 
 import base64
 import hashlib
@@ -16,39 +40,107 @@ from ..core import audio_prompt, motion_templates
 from ..core import model_caps
 try:
     from ..cli import ledger
-except ImportError:
+except ImportError:            # 桌面版本機只打包 core＋mcp/tools.py（不含 appletoken/cli）；本機走 remote＝_NoLedger
     ledger = None
 
+# MCP 的 tool 不能阻塞十分鐘。這是 video_wait 的硬上限——
+# 逾時回 still_processing 而不是丟錯誤：丟錯誤會讓 agent 以為壞了然後重送。
 MAX_WAIT_SECONDS = 60
 
+# ── 工作台自己在用的 KV 鍵 ────────────────────────────────
+#
+# `/api/store` 是一個沒有命名空間的 KV：agent 寫進去的東西跟工作台前端寫的
+# 東西**在同一個平面上**，同名就是覆蓋，而覆蓋沒有 undo。這幾個鍵是
+# `ui2.html` 自己在讀寫的（storeGet／storeSet 的呼叫點，2026-09-08 量的）：
+#
+#     presets     ui2.html:2192,2211,2218,2230    使用者存的參數組
+#     jobs        ui2.html:2986,8823              作品清單（最近 60 筆）
+#     characters  ui2.html:3560,3564              角色卡
+#     shots       ui2.html:3824,8826              分鏡草稿
+#     canvas      ui2.html:7839,7843,8213         畫布座標＋剪輯軌
+#     canvas-hidden ui2.html（HIDDEN／saveHidden）  從畫布移除的節點 id
+#
+# ⚠ canvas-hidden 是 2026-09-10 加的，**故意不併進 canvas**：那個鍵的守衛
+#   （test_只有畫布自己擁有的狀態被寫進儲存）釘住它只能有 pos/clips/ink 三樣，
+#   而那個命題很緊，不該為一個檢視偏好放寬。對這裡的意義是「多一個要顧的鍵」，
+#   而下面那條守衛就是為了讓「多一個」不會被忘記。
+#
+# **讀是免費的、寫要閘。** 讀這些鍵對 agent 很有用（看得到人排好的分鏡、
+# 已經有哪些作品）；寫進去則會在使用者的畫面上把東西換掉，而他不會收到任何
+# 通知——下次重整才發現分鏡變了。所以覆蓋這幾個鍵歸在 --allow-delete 底下：
+# 那道閘的語意是「會毀掉既有資料」，覆蓋一個沒有版本的值就是毀掉它。
+#
+# ⚠ **這份清單是抄下來的，抄下來的東西會漂。** 綁著它的是
+#   test_cli_contract.py 的 test_保留鍵清單跟_ui2_實際在用的一致，
+#   那一條直接從 ui2.html 解 storeGet／storeSet 的參數來比。
 UI_OWNED_STORE_KEYS = ("presets", "jobs", "characters", "shots", "canvas",
                        "canvas-hidden",
+                       # 2026-11-03 製作規格層（b7eca9 r2-03／r2-05）：專案固定規則、上傳時量到的參考圖規格
                        "fixed-rules", "asset-meta",
+                       # 2026-11-03 送件輔助層（897779 P2／P3，b7eca9 r2-10／r2-13／r2-16）：專案送件守則、素材來源
                        "r3-project", "asset-rights",
+                       # 2026-11-03 3D 預演（897779 P5）：每一鏡的場景。'previs' 是 all 那份，
+                       # 其他專案是 'previs-none'／'previs-<uuid 前 8 碼>'（同畫布，見下面的前綴）。
+                       # 897779 n4 起每一鏡一個鍵 'previs[-<專案>]-<sid>'，也都落在 'previs-' 前綴裡；
+                       # 舊的單鍵唯讀相容，所以 'previs' 本身仍要列
                        "previs",
+                       # 2026-11-03 多模型試拍（b7eca9 r2-08）：試拍勝出的模型，{專案: {鏡頭目的: {model…}}}
                        "shoot-prefs",
+                       # 2026-11-03 素材卡版本鎖定（b7eca9 r2-12）：{專案: {卡片 id: 版本}}
                        "card-locks",
+                       # 2026-11-03 配音配樂（b7eca9 c7）：還在生成中的配樂工作（重新整理後接著等）
                        "r6-pending",
+                       # 2026-11-05 念法替換表（ai_91630b A）：{專案: [[原文, 念法], …]}，送配音用、字幕不變
                        "tts-say",
+                       # 2026-11-03 匯出 mp4（b7eca9 c5）：這台瀏覽器送出過的匯出（id、標題、狀態）
                        "r7-exports",
+                       # 2026-11-05 系列管理（dudu-nini d7）：{專案: {節目、季、集、標題、片尾台詞、下集預告、上架說明、標籤、畫面填法、統一配樂}}
                        "series",
+                       # 2026-11-13 簡易模式（plan_b13483 第 3／4 階段）：畫面模式偏好、每部作品的簡易進度
                        "ui_mode", "simple_works",
+                       # 2026-11-14 進階模式「一次確認全部」開關（使用者「進階合併 上」）
                        "batch-confirm",
+                       # 2026-11-03 Agent 協作（cli-mcp-agent a10）：「CDP 能不能替人按確認」。
+                       # ⚠ 伺服器端更嚴：權杖不管有沒有 delete 都寫不了它（agent_tokens.TOKEN_NEVER_KEYS）
                        "agent-policy")
+# 畫布的存檔**跟著專案走**（2026-09-13）：'canvas' 是 all 那份，其他專案是
+# 'canvas-none'／'canvas-<uuid 前 8 碼>'，'canvas-hidden' 同形。鍵名在前端是
+# `'canvas' + projSuffix()` 動態拼出來的，上面那份清單只列得出字面的底鍵，
+# 所以閘要多認一個前綴。ui2.html 的 projSuffix() 宣告處留了同一句話。
+# 2026-11-16 七步主線第 2 階段：主線作品的分鏡各自一格 'sb_<專案 id 去連字號前 29 碼>'
+# （ui2.html 的 boardKey()；工作台 saveShots 經 __SHOTS_KEY__ 寫進去），跟 'shots' 同等要閘。
 UI_OWNED_STORE_KEY_PREFIXES = ("canvas-", "previs-", "sb_")
 
+
 def ui_owned_key(key):
+    """這個鍵是不是工作台前端自己在用的（字面清單 ∪ 前綴）。"""
     return key in UI_OWNED_STORE_KEYS or key.startswith(UI_OWNED_STORE_KEY_PREFIXES)
 
+# ── agent 自己擁有的鍵 ────────────────────────────────────
+#
+# **方向跟上面那份剛好相反**：上面是「工作台寫、agent 不准蓋」，
+# 這裡是「agent 寫、工作台只讀」。混在一起的話 agent 會被自己的閘擋住，
+# 而症狀是「功能沒反應」不是報錯——那種東西查起來特別久。
+#
+# 這份表存在的第二個理由是**擋住一種靜默的權限擴張**：
+# 守衛把「ui2.html 只讀不寫的鍵」跟這份表比對，所以哪天有人在前端加一個
+# 只讀的鍵而沒想清楚誰該寫它，測試會紅，而不是預設變成 agent 寫得進去。
 AGENT_OWNED_STORE_KEYS = ("agent-activity",)
 
+# 「這一趟要花幾點」查不到時用的哨兵。**不可以用 0 或 None 代替**——
+# 原本 `_charge` 寫成 `float(points or 0)`，於是 `_charge(None)` 靜默變成
+# 「這趟不用錢」，影片那條路的本機上限**從來沒有生效過**
+# （實測：上限 0.01 點、送 5 次、0 次被擋、5 次真的送出 POST /api/generate）。
 UNKNOWN_COST = object()
 
+# 禁止出現在任何 tool schema 裡的欄位名。由測試釘住。
 FORBIDDEN_PARAMS = ("session", "cookie", "api_key", "apikey", "token",
                     "authorization", "base_url")
 
+
 class SpendBlocked(Exception):
-    pass
+    """本機支出閘擋下來了。**沒有送出任何請求。**"""
+
 
 class Tool:
     def __init__(self, name, description, schema, handler, spends=False):
@@ -58,11 +150,14 @@ class Tool:
         self.handler = handler
         self.spends = spends
 
+
 def _obj(props, required=()):
     return {"type": "object", "properties": props,
             "required": list(required), "additionalProperties": False}
 
+
 class Registry:
+    """依授權狀態決定「哪些工具存在」。"""
 
     def __init__(self, session, allow_spend=False, max_spend_points=None,
                  download_dir=".", client=None, allow_delete=False,
@@ -70,25 +165,74 @@ class Registry:
                  remote=False, feed=None, local=False):
         from ..core import Client
         self.session = session
+        # 遠端模式（2026-11-03，計畫 cli-mcp-agent a2）：這張工具表跑在**伺服器裡**
+        # （studio_mcp.py 的 POST /mcp），不是使用者的電腦上。所以：
+        #   * 會讀寫「這台機器」檔案的工具全部拿掉——在伺服器上那是伺服器的磁碟。
+        #     取片改回下載網址（帶同一把權杖去拿），asset_upload 不收 path。
+        #   * 本機 ledger（~/.appletoken/*.jsonl）關掉：伺服器自己有帳本與稽核列。
+        #   * 動態由伺服器寫進 agent_activity（feed 由呼叫端給），不寫 /api/store。
+        #   * 支出上限由伺服器在鎖報價的交易裡算（權杖的每日上限），這裡不另外算。
         self.remote = remote
+        # 本機模式（桌面版的 /mcp，P1）：跑在使用者自己的電腦上、打本機伺服器。成品給本機路徑而不是下載網址。
         self.local = local
         self.ledger = _NoLedger if remote else ledger
         self.wb = Workbench(client or Client(session))
         self.allow_spend = allow_spend
+        # 第二道獨立的閘。**刪除不是花錢**，所以不共用 --allow-spend：
+        # 共用的話，「我要讓 agent 生影片」就順帶給了它刪東西的權限。
         self.allow_delete = allow_delete
+        # 第三、第四道閘。**四道閘不是為了對稱，是因為它們毀掉的東西不同**，
+        # 而每一種都有人會想單獨授權：
+        #
+        #   --allow-spend    花掉已經有的額度（點數變少）
+        #   --allow-delete   毀掉既有資料（素材、分組、KV 的值）
+        #   --allow-logout   毀掉**這把憑證本身**，而且連人正開著的瀏覽器一起
+        #   --allow-topup    在 Stripe 那邊產生一筆待付款（金流方向跟 spend 相反）
+        #
+        # 合併任何兩道，就是讓「我要它生影片」順帶給出另一件事的權限。
         self.allow_logout = allow_logout
         self.allow_topup = allow_topup
         self.max_spend_points = max_spend_points
         self.spent = 0.0
+        # quote_id -> 這張確認單的點數（來自 sheet["estimate"]["points"]，
+        # 欄位名跟工作台前端逐字一致：ui2.html 的 `(sheet.estimate || {}).points`）。
+        # video_confirm 只收 quote_id，金額只在**出單的那一趟**看得到，
+        # 所以要在那時候記下來，否則扣款時沒有數字可以比。
         self._quoted = {}
+        # 平台沒回確認單、工作被直接建立時設成 True：那一趟花掉的錢
+        # **金額不可知**（平台沒告訴我們；假伺服器的 price_reserved 在
+        # ui2.html 與 studio_admin.py 都找不到，是它自己發明的欄位）。
+        # 一旦發生，這個 session 就再也保證不了上限，所以之後一律拒絕。
         self._spent_unknown = False
         self.download_dir = Path(download_dir)
+        # 使用者看得到的那條動態。**它壞掉不可以讓工具壞掉**——
+        # 見 activity.py 的檔頭：這一層是裝飾品，不是帳本。
+        #
+        # ⚠ **預設關閉**，三個理由，最後一個最重要：
+        #   1. 開著會讓每個工具呼叫多一趟 PUT。
+        #   2. 它會往使用者的伺服器端 KV 寫東西，那是他的資料。
+        #   3. **這個功能本身還沒有使用者裁示過。** 預設開啟等於替他決定了
+        #      「agent 的動作要留在伺服器上」這件事。
+        #   第 1、2 點是成本，第 3 點是分界。
+        #
+        # 副作用也是實的：改成預設開啟時，兩條既有測試會紅
+        #   （test_擋下來的時候一個位元組都沒有送出去、test_讀不到檔案的時候不送出去）
+        #   ——它們斷言的是「這一次呼叫沒有送出任何請求」，而動態列會送。
+        #   那兩條紅燈**不是它們過時**，是它們正確地測到了行為改變。
         self.feed = feed or Feed(self.wb, session, enabled=activity)
         self._tools = self._build()
         if remote:
             self._go_remote()
 
+    # ── 支出閘 ────────────────────────────────────────────
     def _charge(self, points, what):
+        """在送出之前呼叫。超過上限就丟 SpendBlocked——**不送出**。
+
+        ⚠ `points` 是 `None`／`UNKNOWN_COST` 時**一律拒絕**，不可以當成 0。
+        原本寫的是 `float(points or 0)`，而 `_h_confirm` 傳的正是 `None`，
+        於是影片那條（最貴的一條，一支 5 秒 0.11～3.00 點）從來沒被擋過，
+        `spent` 也永遠停在 0.0。當時的測試走的是圖片那條路，所以一直是綠的。
+        """
         if self.max_spend_points is None:
             return
         if self._spent_unknown:
@@ -110,12 +254,14 @@ class Registry:
                 "沒有送出任何請求。" % (what, p, self.spent, self.max_spend_points))
         self.spent += p
 
+    # ── 工具 ──────────────────────────────────────────────
     def list_tools(self):
-        if lean.on():
+        if lean.on():                                   # 精簡模式（F5，STUDIO_MCP_LEAN）：只露幾個入口，底下的表不動
             return lean.entry_tools(self, Tool)
         return list(self._tools.values())
 
     def all_tools(self):
+        """底下完整的工具表（不管精簡模式）：給說明頁與目錄用。"""
         return list(self._tools.values())
 
     def names(self):
@@ -124,22 +270,29 @@ class Registry:
     def call(self, name, arguments=None):
         t = self._tools.get(name)
         if t is None and name in lean.ENTRY and lean.on():
+            # 入口只是分派：act／tx 裡面走 self.call，那一層才記動態（這裡再記就重複一筆）
             e = next((x for x in lean.entry_tools(self, Tool) if x.name == name), None)
             if e is not None:
                 return e.handler(arguments or {})
         if t is None:
+            # ⚠ **早退的這幾條也要記進動態列。** 第一版漏了，而漏掉的正好是
+            #   旁邊的人最需要看到的一種訊號：「它剛才想刪東西／想花錢，
+            #   被閘擋下來了」。那比成功的呼叫更值得出現在畫面上。
+            #   （抓到這件事的是 test_被閘擋下的呼叫也看得到。）
             out = self._refuse(name)
             self.feed.record(name, ok=False, note=out["error"])
             return out
         return self._call_and_tell(t, arguments or {})
 
     def _go_remote(self):
+        """遠端模式的工具表調整（見 __init__ 的說明）。"""
         for name in _LOCAL_FILE_TOOLS:
             self._tools.pop(name, None)
-        if not self.local:
+        if not self.local:                              # 雙保險：網頁版的 MCP 一定沒有介面與主迴圈工具（_build 本來就只在 local 加）
             for name in _LOCAL_UI_TOOLS + _LOCAL_AGENT_TOOLS + _LOCAL_MEDIA_TOOLS + _LOCAL_CHAT_GATED + _LOCAL_PROVIDER_GATED:
                 self._tools.pop(name, None)
         self._tools.pop("session_logout", None)
+        # 給 Agent 的下載網址要是對外的網址；回環的 127.0.0.1 只有伺服器自己連得到。
         base = getattr(self.session, "public_url", None) or self.session.base_url
 
         def url_tool(name, desc, key, path, param):
@@ -167,10 +320,28 @@ class Registry:
                   "name": {"type": "string"}, "type": {"type": "string"},
                   "tags": {"type": "array", "items": {"type": "string"}}}),
             self._h_asset_upload_remote, t.spends)
-        if not self.local:
+        if not self.local:                              # 雙保險：網頁版的 MCP 一定沒有導演控制工具（_build 本來就只在 local 加）
             for name in _LOCAL_DIRCTL_TOOLS + _LOCAL_DIRCTL_GATED:
                 self._tools.pop(name, None)
-            if _web_concat_on():
+            if _web_dirctl_on():                        # 網頁版的導演控制與場面調度（STUDIO_WEB_DIRCTL_MCP，預設關＝工具表一支不差）
+                self._web_dc = _WebDirctl(self.wb)
+
+                def _add_dc(name, desc, schema, handler, spends=False):
+                    self._tools[name] = Tool(name, desc, schema, handler, spends)
+                self._add_dirctl_tools(_add_dc, web=True)
+                if not self.allow_delete:               # 寫一鏡的導演控制要 delete 那一級（同 shot_edit；站位草稿照樣能讀）
+                    self._tools.pop("shot_dirctl_set", None)
+            if _web_ui_mcp_on():                        # 網頁版的介面描述檔（STUDIO_WEB_UI_MCP，預設關＝工具表一支不差）
+                self._web_ui = _WebUiDesc(self.wb)
+
+                def _add_ui(name, desc, schema, handler, spends=False):
+                    self._tools[name] = Tool(name, desc, schema, handler, spends)
+                self._add_ui_tools(_add_ui)
+            if _web_chat_on():                          # 網頁版的對話即介面（STUDIO_WEB_CHAT，預設關＝工具表一支不差）
+                self._add_web_chat_tools()
+            if _web_agent_loop_on():                    # 網頁版的 Filming Agent 主迴圈（STUDIO_WEB_AGENT_LOOP，預設關＝工具表一支不差）
+                self._add_web_agent_tools()
+            if _web_concat_on():                        # 網頁版的合併成一部（STUDIO_WEB_CONCAT，預設關＝工具表一支不差）
                 wb = self.wb
                 self._tools["video_concat"] = Tool(
                     "video_concat",
@@ -180,7 +351,27 @@ class Registry:
                     _obj({"jobs": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 30},
                           "name": {"type": "string"}, "mute_model_audio": {"type": "boolean"}}, ["jobs"]),
                     lambda a: wb.concat(a["jobs"], a.get("name"), a.get("mute_model_audio")))
-        else:
+                self._tools["agent_settings"] = Tool(
+                    "agent_settings",
+                    "讀網頁這幾項 Agent 功能開了沒（拍片主迴圈、介面描述檔、對話、導演控制、合併成一部），以及使用者設的"
+                    "單支／每日花費上限與今天用了多少。只能讀：開關由平台設定，上限只有使用者本人在設定頁改。"
+                    "送件被上限擋下時，把原因和這裡的數字告訴使用者。免費。",
+                    _obj({}), lambda a: wb.web_agent_settings())
+            if _web_long_film_on():                     # 網頁版的長片（STUDIO_WEB_LONG_FILM，預設關＝工具表一支不差）
+                wb = self.wb
+                self._tools["frame_relay"] = Tool(
+                    "frame_relay",
+                    "首幀接力：把上一鏡拍好的片（job id）的最後一格變成素材，回 {ref: asset://…}。下一鏡送件時把 ref 當首幀"
+                    "（video_quote 的 frame_images=[{frame_type: first_frame, image_url: ref}]），兩鏡就接得上。"
+                    "**不花錢**（只上傳素材）；直接執行。只能接自己的片（別人的回 404）。",
+                    _obj({"job": {"type": "string"}}, ["job"]),
+                    lambda a: wb.frame_relay(a["job"]))
+                self._tools["film_settings"] = Tool(
+                    "film_settings",
+                    "讀使用者的接縫設定：合併成一部（video_concat）與匯出時，鏡頭接縫要不要淡接、聲音要不要淡出淡入、淡接幾秒。"
+                    "只能讀；要改請使用者本人到設定頁改。免費。",
+                    _obj({}), lambda a: wb.film_settings())
+        else:                                           # 桌面本機：在本機一定撞 403 的工具不給，免得 Agent 一直撞牆
             for name in _LOCAL_UNREACHABLE:
                 self._tools.pop(name, None)
 
@@ -192,6 +383,8 @@ class Registry:
         if data and not re.match(r"^data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,", data, re.I):
             return {"error": "data_uri 要長得像 data:image/png;base64,…"}
         if url:
+            # 只收 http(s)。Workbench.asset_upload 本身不開檔（只把字串轉給 /api/assets），
+            # 但遠端入口明說只收網址，file://、相對路徑、asset:// 一律在這裡擋（安全審查）。
             from urllib.parse import urlparse
             p = urlparse(str(url))
             if p.scheme not in ("http", "https") or not p.hostname:
@@ -199,8 +392,10 @@ class Registry:
         return self.wb.asset_upload(url or data, name=a.get("name"), type=a.get("type"), tags=a.get("tags"))
 
     def _refuse(self, name):
+        """工具不在表上時的那句話。**「不存在」跟「沒開權限」是兩件事。**"""
         out = self._refuse_local(name)
         if self.remote and name in _SPENDING_NAMES + _DESTRUCTIVE_NAMES + _TOPUP_NAMES + _LOGOUT_NAMES:
+            # 遠端沒有命令列旗標：對應的是權杖的 scope（spend／delete／topup）。
             flag = {"--allow-spend": "spend", "--allow-delete": "delete",
                     "--allow-topup": "topup", "--allow-logout": "logout"}
             for k, v in flag.items():
@@ -230,11 +425,24 @@ class Registry:
         return {"error": "沒有這個工具：%s" % name}
 
     def _call_and_tell(self, t, args):
+        """跑工具，順便把「agent 正在做什麼」寫到使用者看得到的地方。
+
+        ⚠ **三件事的順序是刻意的**：
+
+        1. 動態在**工具跑完之後**才寫。跑之前寫的話，一支花 150 秒的送件會
+           在畫面上顯示成「已完成」而它其實還在跑——那比不顯示更糟。
+           代價是慢的工具在完成前畫面上什麼都沒有；那是誠實的。
+        2. **失敗也要記**，而且要在 re-raise 之前記。被閘擋下、被上游拒絕，
+           正是旁邊的人最需要看到的東西——「它剛才想做 X 但做不到」。
+        3. 記錄本身的例外**一律吞掉**（`Feed.record` 自己保證），
+           所以這裡不需要再包一層 try。包了反而會把工具真正的例外吃掉。
+        """
         try:
             out = t.handler(args)
-        except Exception as e:
+        except Exception as e:                                  # noqa: BLE001
             self.feed.record(t.name, ok=False, note="失敗：%s" % e)
             raise
+        # handler 用 dict 回錯誤的那幾條路（閘、參數二選一）也算失敗。
         ok = not (isinstance(out, dict) and "error" in out)
         note = (out.get("error") if not ok and isinstance(out, dict)
                 else describe(t.name, args, out))
@@ -249,6 +457,7 @@ class Registry:
         def add(name, desc, schema, handler, spends=False):
             tools[name] = Tool(name, _direct_desc(name, desc), schema, handler, spends)
 
+        # ── 唯讀：預設就有 ────────────────────────────────
         add("workbench_health",
             "檢查 studio 服務層是否正常。這一支不需要創作者資格，"
             "所以它是「服務掛了」與「身分有問題」的分離器。",
@@ -327,6 +536,7 @@ class Registry:
                  ["job_id"]),
             self._h_fetch)
 
+        # ── 核准卡（P1）：報價 → 人核准 → submit_approved。不自動重抽。──
         add("create_work",
             "建一部作品：新的專案＋它自己的分鏡（主線打開就看得到）。**免費**。"
             "shots 是 [{prompt, seconds?}]（1–30 鏡）；或給 script（「Shot 1｜0-3s …」那種腳本）讓伺服器拆鏡；或給 story（一段故事，照句子拆）；"
@@ -356,6 +566,8 @@ class Registry:
             self._add_chat_tools(add)
             self._add_provider_tools(add)
 
+        # ── 每鏡候選與定稿、長片接力（M3，plan_ea79c4）：都不花錢、不送件。要重抽照舊走 quote → request_approval →
+        #    submit_approved，送出之後用 take_add 記下新的那支（parent_take＋reason）
         add("take_list",
             "列一鏡（shot_key）或整個專案的候選（take）：狀態、品管報告、是不是定稿；best＝品管最好的那支。免費。",
             _obj({"project_id": {"type": "string"}, "shot_key": {"type": "string"}, "take_id": {"type": "string"}}),
@@ -532,6 +744,7 @@ class Registry:
                  ["model", "prompt"]),
             lambda a: self._h_quote(_shot_payload(a)))
 
+        # 改片（plan manus-12-02_da9c23）：桌面本機看 STUDIO_VIDEO_EDIT、網頁看 STUDIO_VIDEO_EDIT_WEB，預設關＝不在工具表上
         if _video_edit_on(self.local):
             add("video_edit_plan",
                 "**免費**：把一句白話（例如「把手上的火換成可樂，再讓鏡頭繞人物一圈」）拆成幾段改片，"
@@ -559,6 +772,7 @@ class Registry:
                       "max_points": {"type": "number"}, "quote_only": {"type": "boolean"}}),
                 self._h_video_edit, spends=True)
 
+        # 動作參考的內建模板（影片分析 P1；開關 STUDIO_MOTION_REF，預設關＝不在工具表上）：唯讀、不打伺服器
         if motion_templates.enabled():
             add("motion_templates",
                 "列出內建的動作參考模板（灰模動作片：走路、跑步、轉身…，本站渲染、不花錢）。"
@@ -571,6 +785,7 @@ class Registry:
                                               why=motion_templates.video_ref_why(a.get("model")))
                                          if a.get("model") else t for t in motion_templates.listing()]})
 
+        # 對嘴一鏡（對嘴第二階段 b；開關 STUDIO_LIPSYNC_SHOT，預設關）：定裝圖＋配音當參考，秒數照配音長度。只報價、不花錢
         if gate_on("lipsync_shot"):
             add("lipsync_shot",
                 "**免費**替一鏡對嘴影片報價：定裝圖 keyframe（asset:// 或網址）＋配音 audio（voice_line 回的音檔）當參考，"
@@ -584,6 +799,7 @@ class Registry:
                      ["model", "prompt", "audio", "audio_seconds"]),
                 self._h_lipsync_shot)
 
+        # ── 配音與配樂（studio 的 /api/audio/*，2026-11-03 c7）：報價免費，確認在 --allow-spend 後面 ──
         add("audio_speech_quote",
             "**免費**替一句台詞報價（配音）：回 quote_id、要花幾點、付款方。不送件、不扣款。"
             "要真的生成，把 quote_id 交給 audio_confirm（kind=tts）。報價 15 分鐘內有效。",
@@ -614,6 +830,10 @@ class Registry:
             _obj({"pp_id": {"type": "string"}}, ["pp_id"]),
             lambda a: wb.post_process_status(a["pp_id"]))
 
+        # ⚠ 這兩支原本不存在，而 post_process **會扣款**——
+        #   agent 花得掉錢、看得到狀態，卻拿不回成品。
+        #   函式庫裡 `post_process_content()` 一直是實作好的，只是沒開成工具；
+        #   `poll_post_process` 也一直被 import 而從未使用，那是沒寫完的痕跡。
         add("post_process_wait",
             "等一筆音軌後處理，最多 %d 秒。逾時回 still_processing——"
             "那**不是失敗**，用 post_process_status 繼續查即可。" % MAX_WAIT_SECONDS,
@@ -632,6 +852,10 @@ class Registry:
                  ["pp_id"]),
             self._h_pp_fetch)
 
+        # ── 專案分組：不花錢，所以預設就有 ──────────────────
+        #
+        # 分組只是標籤。加入、移出、建立都免費且可逆，唯一不可逆的是
+        # 刪整個專案（分組沒了，作品還在），那一支在下面的閘裡。
         add("list_projects",
             "列出所有專案分組，以及每個分組裡有哪些作品。"
             "回傳的 projects 與 items 在**同一個回應**裡——"
@@ -650,6 +874,11 @@ class Registry:
                   "name": {"type": "string", "minLength": 1}}, ["project_id", "name"]),
             lambda a: wb.project_rename(a["project_id"], a["name"]))
 
+        # **刻意拆成兩個工具而不是一個 action 參數。**
+        # studio 原本寫成「== remove 就移除、否則加入」，於是任何拼錯的值
+        # 都靜默變成加入（送 "detach" 就中招）。那個 bug 修好了（現在回 400），
+        # 但拆成兩個工具之後，agent 連拼錯的地方都沒有——
+        # 這比「靠對方擋」更靠得住。
         add("project_add_item",
             "把一件作品放進專案分組。免費、可逆（用 project_remove_item 移出）。"
             "重複加入不會出錯（那一側是 insertOrIgnore）。",
@@ -664,12 +893,29 @@ class Registry:
                  ["project_id", "item_id"]),
             lambda a: wb.project_items(a["project_id"], a["item_id"], "remove"))
 
+        # ── 這個部署做得到什麼：不花錢，預設就有 ──────────────
+        #
+        # 兩支端點包成一個工具，因為它們分開沒有下一步、合起來才有：
+        # agent 在 estimate／generate 拿到 503 的時候，唯一能自己走的下一步
+        # 就是問「這個部署到底有沒有裝好」。assets_supported 是 false 就代表
+        # 這個帳號的租戶還沒掛上游憑證——那句話 agent 講得出來，
+        # 「它失敗了」講不出來。
+        #
+        # ⚠ ffmpeg_on_server 是**伺服器**有沒有 ffmpeg，不是你這台。而且要
+        #   知道：它回 true 也**合併不了影片**——/api/concat 是 501，合併邏輯
+        #   留在影片站那個 repo（ui2.html:8136）。它現在唯一的意思是
+        #   「這台機器上有那支執行檔」。
         add("workbench_capabilities",
             "問這個部署做得到什麼：租戶有沒有掛上游憑證（assets_supported）、"
             "伺服器上有沒有 ffmpeg。**估價或送件回 503 時先打這一支**——"
             "assets_supported 是 false 就是這個帳號還沒開通，不是服務掛了。",
             _obj({}), self._h_capabilities)
 
+        # ── 素材：檢查 → 上傳 → 列出 → （閘）刪除，一整條 ────
+        #
+        # check_asset／check_refs 原本沒開，理由寫著「上傳沒開，只開檢查沒有
+        # 意義」——那句話是對的，所以這次是把**整條路**一起開，不是把檢查
+        # 單獨開出來湊數。
         add("check_asset",
             "上傳前先驗一個素材網址：拿得到嗎、是什麼型別、多大。"
             "只認 http(s)、data: 與 asset://。"
@@ -704,6 +950,11 @@ class Registry:
                   "direct": {"type": "boolean"}}),
             self._h_asset_upload)
 
+        # ── 分鏡與字幕：兩支都不打上游、不花錢 ────────────────
+        #
+        # parse_shots 原本的排除理由是「輸出接不到任何後續動作」——**那句話
+        # 是錯的**。它回的每一顆 shot 帶著 prompt 與 seconds，那正好就是
+        # video_quote 的必填參數：腳本 → parse_shots → video_quote → 確認單。
         add("storyboard_ai_quote",
             "AI 產生分鏡的**報價**（不花錢）：把故事或一句話構想交給文字模型拆成 N 鏡（1–12），先回確認單"
             "（quote_id、payer、charge_points＝預扣上限）。要真的拆，開 --allow-spend 用 storyboard_ai。"
@@ -747,6 +998,7 @@ class Registry:
                  ["cues"]),
             lambda a: wb.captions(a["cues"], a.get("format", "srt")))
 
+        # ── KV：讀免費，寫工作台自己的鍵要閘 ──────────────────
         add("store_get",
             "讀工作台的 KV。沒存過回 {\"value\": null}，**那不是錯誤**。"
             "工作台自己在用的鍵讀得到而且很有用："
@@ -764,6 +1016,11 @@ class Registry:
             _obj({"key": {"type": "string"}, "value": {}}, ["key", "value"]),
             self._h_store_put)
 
+        # ── 本站錢包：唯讀三支，不花錢 ────────────────────────
+        #
+        # ⚠ 這三支跟 get_balance／list_usage 是**兩本帳**，欄位名卻一模一樣。
+        #   每一支的說明都要自己講清楚是哪一本——只寫在其中一支的話，
+        #   agent 從另一支進來就看不到。
         add("wallet_subscription",
             "月度訂閱的狀態與方案：這個部署有沒有開訂閱（configured）、"
             "每期給多少點（points_per_period）、方案名稱，以及使用者目前的訂閱。"
@@ -811,6 +1068,8 @@ class Registry:
             "所以先打這一支，不是 200 就別再打另外兩支了。",
             _obj({}), lambda a: wb.wallet_options())
 
+        # ── YouTube 一鍵上架（2026-11-13，youtube_0f9bd1）：唯讀與取消預設就有 ──
+        # 連結頻道不開成工具（只收 cookie，要人在瀏覽器對 Google 按同意）。
         add("youtube_status",
             "查 YouTube 連結狀態：有沒有連、頻道名、能不能用播放清單（can_playlists）。"
             "沒連的話請導演在工作台「上架 YouTube」按「連結 YouTube」。",
@@ -830,6 +1089,7 @@ class Registry:
             _obj({"project_id": {"type": "string"}}, ["project_id"]),
             lambda a: wb.youtube_auto(a["project_id"]))
 
+        # ── 投稿包匯出（2026-11-14）：規格、預覽、查詢、下載唯讀；建立掛 --allow-spend ──
         _eps = {"type": "array", "items": {"type": "object", "properties": {
             "kind": {"type": "string", "enum": ["export", "video"]}, "ref": {"type": "string"}},
             "required": ["kind", "ref"]}}
@@ -848,7 +1108,9 @@ class Registry:
         add("pitch_download", "打好的投稿包 zip → 15 分鐘的下載網址（給導演本人）。",
             _obj({"id": {"type": "string"}}, ["id"]), lambda a: wb.pitch_download(a["id"]))
 
+        # ── 會花錢：沒開閘就**不存在** ──────────────────────
         if self.allow_spend:
+            # 一句台詞配音（對嘴第二階段 a；開關 STUDIO_VOICE_LINE，預設關）：報價＋確認一次做完，回音檔與秒數
             if gate_on("voice_line"):
                 add("voice_line",
                     "替一句台詞配音（報價＋送出一次做完），回 {audio, seconds}——seconds 給 lipsync_shot 的 audio_seconds。"
@@ -862,6 +1124,9 @@ class Registry:
                           "max_points": {"type": "number", "exclusiveMinimum": 0}},
                          ["model", "text"]),
                     self._h_voice_line, spends=True)
+            # 先配音再生對嘴（自我優化報告 missing_step:sound；開關 STUDIO_TTS_FIRST，預設關）：
+            # 配音（mp3）→ 上傳成 asset://（本站音檔網址上游抓不到）→ 秒數 → 定裝圖＋配音報價。只到報價，影片由 video_confirm 送
+            # （桌面本機的說明改寫 request_approval → submit_approved；網頁版那句一字不動，tests/test_server_flags.py 守著）
             if gate_on("dub_lipsync_shot"):
                 add("dub_lipsync_shot",
                     "先配音、再替對嘴影片報價，一次做完：text 用 tts_model 配音（要 mp3，**會花錢**，同 voice_line 的規則與"
@@ -884,6 +1149,8 @@ class Registry:
                           "resolution": {"type": "string"}, "aspect_ratio": {"type": "string"}},
                          ["model", "prompt"]),
                     self._h_dub_lipsync_shot, spends=True)
+            # 投稿包（2026-11-14）：不花錢，但聲明是導演署名的法律陳述——**先問過導演**每一項怎麼勾、
+            # 聲明人寫誰；伺服器端 agent_tokens 也把它歸 spend，確認模式下會停在待確認等人核准。
             add("pitch_create",
                 "建立投稿包（背景打包成 zip：分集 mp4、字幕、封面、作品資料、AI 使用說明、授權聲明、規格檢查表）。"
                 "聲明要導演本人確認：likeness=none（沒有可辨識的真人肖像）或 consented（已取得書面同意，"
@@ -901,6 +1168,8 @@ class Registry:
                                           a["materials_ok"], a["ai_disclosure_ok"], a.get("synopsis") or "",
                                           a.get("genres"), a.get("cover_asset"), a.get("project_id"),
                                           a.get("likeness_note") or "", a.get("materials_note") or ""))
+            # YouTube 上架寫入面（youtube_0f9bd1）：不花錢，但**對外發布收不回來**，跟花錢同一道閘
+            # （伺服器端 agent_tokens 也把這四支歸 spend，確認模式下會停在待確認等人核准）。
             add("youtube_upload",
                 "把成片（kind=video，ref=上游 job id）或匯出成品（kind=export，ref=exp_…）上傳到導演自己的 YouTube。"
                 "**對外發布**：privacy 預設 private；public／scheduled（要給 publish_at，ISO 8601 含時區、15 分鐘以後）"
@@ -938,6 +1207,10 @@ class Registry:
                     a.get("confirm_public", False), a.get("playlist_id"), a.get("synthetic", True),
                     a.get("made_for_kids", False), a.get("title_template"), a.get("description_template"),
                     a.get("tags")))
+            # 評分不花錢，但會**改寫上游**那一件的評分（同一件重評會覆蓋），所以跟寫入類放在同一道閘
+            # 後面（伺服器端 agent_tokens 也把 POST /api/qc/rate 歸成 spend，2026-11-05 安全審查）。
+            # 驗片（d4，2026-11-05 起權杖可用）：打視覺模型，付款方照那一支影片；點數件依上限預扣、照實收結算，
+            # 計入權杖每日上限。畫面要自己先取（例如 ffmpeg 取 15%／50%／90% 三格，最長邊 512）。
             add("video_qc",
                 "驗一支影片：給 1–4 格畫面（data:image/jpeg;base64,…，同一支影片依時間取）與預期角色，"
                 "回 verdict（subjects_ok、colors_ok、defects、overall 1–10）與建議評分。**會花錢**："
@@ -999,6 +1272,8 @@ class Registry:
                      ["source", "aspect", "max_points"]),
                 self._h_outpaint, spends=True)
 
+            # AI 產生分鏡（2026-11-14 體檢 t23 M2）：報價→確認，文字模型拆鏡；本站點數件依上限預扣、照實收結算，
+            # 計入權杖每日上限。max_points 是你願意付的上限：預扣上限超過它就取消報價、不送。
             add("storyboard_ai",
                 "用 AI 把故事拆成 N 鏡（1–12），回 shots[{prompt, seconds, shot_size, camera}]。**會花錢**："
                 "本站點數件先依上限預扣、完成照實際用量結算（6 鏡約 0.3 點），失敗或輸出不合法全額退回；"
@@ -1059,6 +1334,7 @@ class Registry:
                      ["job_id", "audio_style", "max_points"]),
                 self._h_post_process, spends=True)
 
+        # ── 會刪東西：沒開閘就**不存在** ────────────────────
         if self.allow_delete:
             add("project_delete",
                 "刪掉一個專案分組。**分組沒了，但裡面的作品都還在**——"
@@ -1085,6 +1361,18 @@ class Registry:
                 _obj({"key": {"type": "string"}}, ["key"]),
                 lambda a: wb.store_delete(a["key"]))
 
+        # ── 會登出：**自己一道閘** ──────────────────────────
+        #
+        # 為什麼不併進 --allow-delete：爆炸半徑不一樣。
+        # 2026-11-03 切割之後這顆 cookie 是本站的 `studio_session`，登出只結束
+        # **這一個** session（不再連主站一起殺）。但後果仍然往外：
+        #
+        #   1. 這個 MCP server 自己接下來每一支工具都 401——**包含還沒取件的
+        #      影片**。花了錢、工作在跑、然後拿不回來。
+        #   2. 如果這顆 session 是從使用者的瀏覽器複製來的，那個分頁也一起失效，
+        #      而他沒有按任何東西。
+        #
+        # 它仍然有一個真的用途，所以不是「永遠不給」：借用來的帳號用完要還。
         if self.allow_logout:
             add("session_logout",
                 "結束登入。**這會結束這顆 session 本身，不只是這個工具的連線。**"
@@ -1095,6 +1383,7 @@ class Registry:
                 "而且要放在所有取件動作**之後**。",
                 _obj({}), lambda a: wb.logout())
 
+        # ── 會產生付款：**自己一道閘** ──────────────────────
         if self.allow_topup:
             add("wallet_topup_intent",
                 "建立一張 Stripe 付款頁，回 checkout_url。"
@@ -1117,6 +1406,12 @@ class Registry:
                 "已經在訂閱中時服務端回 409，不會建出第二張單。",
                 _obj({}), lambda a: wb.wallet_subscribe())
 
+        # ── Agent 協作（2026-11-03，計畫 cli-mcp-agent a4／a5／a10）──────────
+        #
+        # 這幾支不打上游、不花錢：都是「請工作台那一側做一件事」或「問人核准了沒」。
+        # 放進剪輯軌、裁切、匯出**由開著的工作台執行**（它收到動態就照做），
+        # 所以人看得到、也隨時可以在畫面上改回來——Agent 不直接改畫布的存檔
+        # （那幾個鍵是工作台自己的，見 UI_OWNED_STORE_KEYS）。
         add("agent_pending_status",
             "查一張待確認（確認模式下花錢的請求）的狀態：pending／approved／rejected／expired／failed，"
             "approved 時 result 裡就是送件的結果（job id 等）。人在工作台按核准之前一直是 pending。",
@@ -1137,6 +1432,24 @@ class Registry:
             lambda a: wb.agent_activity("timeline_trim", ref=a["job_id"], action="trim",
                                         args={k: a[k] for k in ("job_id", "in_seconds", "out_seconds") if k in a},
                                         note="裁切 %s" % a["job_id"]))
+        if gate_on("timeline_apply"):
+            # 剪輯指令（plan ai_6883c4 第 2 項，STUDIO_TIMELINE_OPS）：一次送一整串，工作台照順序套、人看得到也改得回來。
+            # 驗證在伺服器（auto_edit.check_ops，網頁與桌面同一支）；這裡只擋形狀
+            add("timeline_apply",
+                "請開著的工作台照一串剪輯指令排時間軸（不花錢）。時間一律是整條時間軸的秒數。指令：\n"
+                "add_shot {uid, in?, out?}：照順序排上 V1（uid 是作品 id；已在 V1 的整格搬過來，不在的補一格）\n"
+                "add_text {start, end, text}：一句字幕（掛在那個時間點的那一段底下）\n"
+                "add_sfx {id, at, lane?}：一支音效（音效庫要開著；lane 是 A1／A2）\n"
+                "trim {index, in, out}：裁切 V1 第 index 段（0 起，in／out 是原片秒數）\n"
+                "move {from, to}：把 V1 第 from 段搬到第 to 段\n"
+                "工作台沒開時會等到下次打開才套。回這一筆動態的 id。",
+                _obj({"ops": {"type": "array", "minItems": 1, "maxItems": 2000,
+                              "items": {"type": "object", "required": ["op"],
+                                        "properties": {"op": {"type": "string", "enum": list(TIMELINE_OPS)}}}}},
+                     ["ops"]),
+                lambda a: wb.agent_activity("timeline_apply", args={"ops": a["ops"]},
+                                            note="剪輯指令：%d 條" % len(a["ops"])))
+        # ── 匯出狀態與下載、精準改分鏡（遠端 MCP 補缺口，11-21）──
         add("export_status",
             "查一次匯出的狀態（export_id＝exp_…）：state 是 staging／processing／done／failed，done 時有長度與大小。免費。",
             _obj({"export_id": {"type": "string"}}, ["export_id"]),
@@ -1195,6 +1508,12 @@ class Registry:
             lambda a: wb.agent_activity("export_request", action="export",
                                         args={"title": a.get("title") or ""},
                                         note="請導演匯出：%s" % (a.get("title") or "剪輯軌")))
+        # ── 導演工作流（2026-11-03，cli-mcp-agent a7）────────────────────
+        #
+        # 對應 AI 導演的流程：分鏡 → 角色多角度 → 預演 → 逐鏡生成 → 剪輯 → 匯出。
+        # **高階工具只是把低階工具串起來**：每一鏡仍然各自 video_quote（鎖付款方）、
+        # 各自 video_confirm（伺服器端的 scope、確認模式、每日上限、payload 歸屬照走），
+        # 沒有任何一支繞過單件的那條路。花錢的兩支掛在 --allow-spend／spend scope 底下。
         add("director_plan",
             "**先呼叫這一支**：回導演工作流的步驟、每一步用哪支工具，以及工作台現在的狀態"
             "（分鏡草稿、角色卡、剪輯軌有幾段）。唯讀、免費。",
@@ -1222,19 +1541,28 @@ class Registry:
             self._add_dirctl_tools(add)
         return tools
 
+    # ── handlers ──────────────────────────────────────────
     def _h_capabilities(self, a):
+        """兩支端點合成一個答案。
+
+        **不要用 try/except 把錯誤吞掉。** 這是一支診斷工具——它自己失敗的時候
+        講不出話，就等於把「我問不到」偽裝成「這個功能沒有」。所以失敗的那一欄
+        回一句錯誤字串，另一欄照樣回答。
+        """
         out = {}
         try:
             out["assets_supported"] = bool(self.wb.assets_support().get("supported"))
-        except Exception as e:
+        except Exception as e:                                  # noqa: BLE001
             out["assets_supported"] = None
             out["assets_error"] = str(e)
         try:
             out["ffmpeg_on_server"] = bool(self.wb.ffmpeg().get("available"))
-        except Exception as e:
+        except Exception as e:                                  # noqa: BLE001
             out["ffmpeg_on_server"] = None
             out["ffmpeg_error"] = str(e)
         if out.get("assets_supported") is False:
+            # supported 只看部署設定（studio_admin 的 /api/assets/support：
+            # GATEWAY_BASE 有設且啟用每租戶憑證），跟帳號的上游金鑰無關。
             out["hint"] = ("assets_supported 是 false：這個部署沒有接上 gateway"
                            "（或沒啟用每租戶憑證），是平台端的設定，不是你的描述或帳號設定造成的。"
                            "估價與送件走同一個 gateway，多半也不能用——請聯絡我們。")
@@ -1247,6 +1575,7 @@ class Registry:
         return out
 
     def _h_asset_upload(self, a):
+        """path 與 url 二選一。**兩個都給或都不給都是錯誤，不要自己挑一個。**"""
         path, url = a.get("path"), a.get("url")
         if bool(path) == bool(url):
             return {"error": "asset_upload 要給 path 或 url **其中一個**："
@@ -1264,10 +1593,17 @@ class Registry:
         if a.get("direct"):
             return self.wb.asset_upload_direct(blob, mime, name=a.get("name") or f.name, tags=a.get("tags"))
         source = "data:%s;base64,%s" % (mime, base64.b64encode(blob).decode())
+        # 大小由 api.py 的 _check_body 擋（BODY_LIMIT_ASSETS）——**不要在這裡
+        # 再抄一份數字**，那會變成兩個會漂的上限。
         return self.wb.asset_upload(source, name=a.get("name") or f.name,
                                     type=a.get("type"), tags=a.get("tags"))
 
     def _h_store_put(self, a):
+        """工作台自己在用的鍵要 --allow-delete 才寫得進去。
+
+        ⚠ 擋在**送出之前**。擋下來時「沒有寫進去任何東西」必須是真的，
+        跟 `_charge` 同一個形狀。
+        """
         key = a["key"]
         if ui_owned_key(key) and not self.allow_delete:
             return {"error": "`%s` 是工作台前端自己在用的鍵，覆蓋它會直接改掉"
@@ -1293,6 +1629,8 @@ class Registry:
 
     def _h_pp_wait(self, a):
         t = min(int(a.get("timeout_seconds") or MAX_WAIT_SECONDS), MAX_WAIT_SECONDS)
+        # poll_post_process 的上限是**次數**不是時間（跟工作台前端一致），
+        # 所以這裡把秒數換算成次數，再夾在它自己的上限之內。
         tries = max(1, min(PP_POLL_MAX_TRIES, int(t / PP_POLL_SLOW) + 1))
         r = poll_post_process(self.wb, a["pp_id"], max_tries=tries)
         if r.timed_out:
@@ -1301,6 +1639,8 @@ class Registry:
         return r.data
 
     def _dl_path(self, name):
+        """下載的寫入位置：檔名只取最後一段，而且一定要在下載目錄裡（不收 ../ 與絕對路徑）。
+        在打網路之前就驗：壞的檔名不該先花一趟下載。"""
         if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
             raise ValueError("filename 只能是檔名，不能帶路徑：%r" % (name,))
         path = (self.download_dir / name).resolve()
@@ -1333,9 +1673,11 @@ class Registry:
                 "sha256": hashlib.sha256(blob).hexdigest()}
 
     def _price_of(self, quote_id):
+        """這張確認單要花幾點。不知道就回 UNKNOWN_COST，**不要回 0**。"""
         return self._quoted.get(quote_id, UNKNOWN_COST)
 
     def _pipeline_dry(self, a):
+        """後製積木的預覽：有 snapshot 就照它（加上 pipeline），否則照作品（project_id＋job_id）。"""
         wb = self.wb
         if isinstance(a.get("snapshot"), dict):
             snap = dict(a["snapshot"])
@@ -1394,6 +1736,8 @@ class Registry:
         return {"state": "done", "url": "%s/api/download?id=%s" % (base, jid),
                 "auth": "GET 這個網址時帶同一把權杖：Authorization: Bearer <你的權杖>"}
 
+    # ── 對話即介面（桌面本機才有、STUDIO_UI_V2_CHAT 開了才有；docs/ui-v2.md 第 11 節 B）──
+    #    打本機 /api/local/chat。都不花錢；卡片只是在對話裡打開一個既有元件，核准卡照舊要人按核准
     def _add_chat_tools(self, add):
         wb = self.wb
         if gate_on("chat_post"):
@@ -1414,6 +1758,8 @@ class Registry:
                 _obj({"after": {"type": "integer"}, "all": {"type": "boolean"}, "limit": {"type": "integer"}}),
                 lambda a: wb.chat_get(a.get("after") or 0, None if a.get("all") else "human", a.get("limit")))
 
+    # ── 用對話建立供應商模組（桌面本機才有、STUDIO_PROVIDER_MODULES 開了才有；plan api_fe38d0 P3）──
+    #    打本機 /api/local/providers。直接執行、不做核准卡；會花錢的只有 provider_probe 的試打，只靠單件上限擋
     def _add_provider_tools(self, add):
         wb = self.wb
 
@@ -1462,7 +1808,7 @@ class Registry:
             "同 id 已經有模組而且綁了金鑰會回 409、不覆蓋：要改 id（模型 ref 的前綴一起改）再匯入，或照實告訴使用者。免費。",
             _obj({"module": {"type": "object"}}, ["module"]),
             lambda a: call({"op": "import", "module": a["module"]}))
-        if not gate_on("provider_comfyui"):
+        if not gate_on("provider_comfyui"):              # 本機工具還要「允許連本機生成工具」（STUDIO_PROVIDER_LOCAL）
             return
         add("provider_comfyui",
             "ComfyUI 現成範例：把使用者自己的 ComfyUI 工作流接成一家供應商（只連這台電腦 127.0.0.1，不用金鑰、不花錢）。"
@@ -1477,9 +1823,11 @@ class Registry:
                   "modality": {"type": "string", "enum": ["image", "video"]}, "id": {"type": "string"}}, []),
             lambda a: call(dict({k: a[k] for k in ("workflow", "map", "port", "modality", "id") if k in a}, op="comfyui")))
 
+    # ── 介面 MCP 工具組（桌面本機才有；filming-agent m2-adaptive-ui，使用者 11-20 15:50「用MCP做控制撰寫介面」）──
+    #    打本機 /api/local/ui-desc（ui_profiles 開關關著回 501）。Agent 的工作稿叫 draft；都不花錢。
     def _add_ui_tools(self, add):
-        wb = self.wb
-        s = lambda v: {"type": "string"} if v is None else v
+        wb = self._ui_wb()
+        s = lambda v: {"type": "string"} if v is None else v          # noqa: E731
         add("ui_actions_list",
             "列出介面上可以擺的積木：動作（action、按鈕文字、會不會花錢）、項目種類（text／step／button）、上限、"
             "prefs 能設的鍵，以及 ui_edit 能用的 op。先看這個再組介面。免費。",
@@ -1529,6 +1877,7 @@ class Registry:
             "問他想怎麼拍、常用哪些步驟，用 ui_compose／ui_edit／ui_apply 建好。他也可以在畫面上按「先用預設框架」跳過。免費。",
             _obj({}), lambda a: wb.ui_desc_get(onboarding=True))
 
+    # ── Filming Agent 主迴圈（桌面本機才有；docs/agent-executor.md 第 3 節，照核心架構：不走 HMAC、錢照直送與上限）──
     def _add_agent_tools(self, add):
         wb = self.wb
         S = {"type": "string"}
@@ -1593,13 +1942,14 @@ class Registry:
     def _h_agent_answer(self, a):
         if (a.get("decision") is None) == (a.get("controls") is None):
             return {"error": "decision 與 controls 要給其中一個"}
-        if a.get("decision") is not None:
+        if a.get("decision") is not None:                # approve／raise 由伺服器拒收（cards gate：放行與改上限只有人在 App 裡）
             return self.wb.agent_step({"run": a["run"], "decision": a["decision"]})
         c = a["controls"] if isinstance(a["controls"], dict) else {}
         return self.wb.agent_step({"run": a["run"], "event": dict({"type": "controls"},
                                    **{k: c[k] for k in ("storyboard", "cast") if k in c})})
 
     def _h_agent_pick(self, a):
+        """只准挑這一次拍片、這一鏡的版本：別的 take id（別的作品、別次拍的、別鏡的）一律不送。"""
         cur = self.wb.agent_film(a["run"])
         shot = next((s for s in cur.get("shots") or [] if s.get("key") == a["shot_key"]), None)
         if shot is None:
@@ -1613,6 +1963,115 @@ class Registry:
         return dict(self.wb.agent_film(a["run"]), picked={"shot_key": a["shot_key"], "take": a["take"], "by": "agent"},
                     undo="挑錯了：人在 App 的「Agent 拍片進度」面板上按「用這一版當定稿」就改回來")
 
+    # ── 網頁版的 Filming Agent 主迴圈（功能對齊 ④A，plan agent_b38981；只在 remote 分支、開關開著才加）──
+    #    打 /api/agent/run/*；名字跟桌面本機那 6 支一樣，說明換成網頁的（沒有核准卡、沒有本機檔案）。
+    #    錢：伺服器用這把權杖回環送件，權杖範圍、每日點數上限、使用者的單支／每日硬上限都照舊判；超過就停下來，Agent 改不了上限。
+    def _add_web_chat_tools(self):
+        wb = self.wb
+
+        def add(name, desc, schema, handler):
+            self._tools[name] = Tool(name, desc, schema, handler, False)
+        add("chat_post",
+            "在工作台的對話區對使用者說話：text 是要說的話，card 可以夾一張能操作的卡（{component, args?}）。"
+            "component 只收網頁有的卡（目前是 stage：主線目前這一步）；args 是平的小物件（短字串、數字、布林）。"
+            "不收 CSS、網址、程式碼。text 與 card 至少給一個。免費。",
+            _obj({"text": {"type": "string"},
+                  "card": {"type": "object", "properties": {"component": {"type": "string"}, "args": {"type": "object"}},
+                           "required": ["component"], "additionalProperties": False}}),
+            lambda a: wb.web_chat_post({k: a[k] for k in ("text", "card") if k in a}))
+        add("chat_inbox",
+            "讀使用者在工作台對話區說的話（舊到新）。after＝上次讀到的最後一則 id（回應的 last_id），只回比它新的；"
+            "不給就回最近的。all=true 連自己（Agent）說過的也一起回。免費。",
+            _obj({"after": {"type": "integer"}, "all": {"type": "boolean"}, "limit": {"type": "integer"}}),
+            lambda a: wb.web_chat_get(a.get("after") or 0, None if a.get("all") else "human", a.get("limit")))
+
+    def _add_web_agent_tools(self):
+        wb = self.wb
+        S = {"type": "string"}
+
+        def add(name, desc, schema, handler, spends=False):
+            self._tools[name] = Tool(name, desc, schema, handler, spends)
+
+        plan_props = {"request": S, "input": {"type": "object"}, "storyboard": {"type": "array", "items": {"type": "object"}},
+                      "cast": {"type": "array"}, "budget": {"type": "object"}, "model": S, "caps": {"type": "object"},
+                      "has_cast_refs": {"type": "boolean"}, "max_retakes": {"type": "integer", "minimum": 0, "maximum": 5},
+                      "target_seconds": {"type": "number"}}
+        add("agent_plan",
+            "Filming Agent 只規劃、不花錢：一句需求（request）＋分鏡（storyboard，可省；或 input＝腳本／鏡頭表）→ 每一鏡的計畫、"
+            "接縫、總秒數、預算（totals）、要先問人的缺口（must_ask／controls_gaps）。要開拍再用 agent_run。",
+            _obj(plan_props, ["request"]), lambda a: wb.web_agent_plan(dict(a)))
+        add("agent_film_preview",
+            "交片預覽（不花錢）：這一次拍片每一鏡有哪些版本（versions：第幾版、品管、狀態、下載網址）、哪一版是定稿、誰挑的"
+            "（picked_by：agent／human）。有一鏡還沒定稿時 missing 列出鏡號。要接成一部用 video_concat（開著才有）。",
+            _obj({"run": S}, ["run"]), lambda a: wb.web_agent_film(a["run"]))
+        add("agent_pick",
+            "替人挑一鏡的定稿（不花錢）：take 要是 agent_film_preview 列出的這一次拍片、這一鏡的版本。直接生效，記成 Agent 挑的；"
+            "原本的定稿自動取消。挑錯了人可以在工作台再挑回來。回挑完之後的交片預覽。",
+            _obj({"run": S, "shot_key": S, "take": S}, ["run", "shot_key", "take"]), self._h_web_agent_pick)
+        if not self.allow_spend:
+            return
+        add("agent_run",
+            "Filming Agent 主迴圈。action=start：開拍（request＋model，可帶 storyboard／input／budget／project_id；沒帶 project_id "
+            "會自動建一部作品）→ run id；action=step：往下跑一步（自己看片的話帶 event={type:'checked', reports:[品管報告]}）；"
+            "action=get：讀整份狀態；action=list：最近的 run（新的在前，最多 20 筆）。"
+            "錢：直接送出，只有使用者設的單支／每日上限、權杖的每日點數上限與點數餘額會擋；擋下時停下來（ask），detail 是原因——"
+            "照原話告訴使用者，他調好之後用 agent_answer 續跑。你改不了上限。",
+            _obj(dict(plan_props, action={"type": "string", "enum": ["start", "step", "get", "list"]}, run=S,
+                      event={"type": "object"}, project_id=S, resolution=S, aspect_ratio=S), ["action"]),
+            self._h_web_agent_run, spends=True)
+        add("agent_answer",
+            "回覆主迴圈的提問（動作是 ask 時）：decision＝resume（使用者處理好了，例如調高上限或加了點數）／stop（停）／"
+            "accept_best（重做用完了，挑最好的那支）；或 controls＝{storyboard, cast} 補好分鏡的缺口（controls_gap）。",
+            _obj({"run": S, "decision": {"type": "string", "enum": ["resume", "stop", "accept_best"]},
+                  "controls": {"type": "object"}}, ["run"]), self._h_web_agent_answer, spends=True)
+        add("work_run",
+            "一條龍：從一部作品一路拍到交片（報價 → 送件 → 等片 → 品管 → 定稿），就是 Filming Agent 主迴圈的便利入口。"
+            "開拍給 project_id（範本作品的模型、解析度、送件設定照範本；一般作品要給 model）；續跑給 run（自己看片的話帶 "
+            "event={type:'checked', reports}；回覆提問帶 decision＝resume／stop／accept_best）。每次呼叫往下跑幾步就回："
+            "phase（done／running／needs_check／waiting_human／failed）、reason、next（下一步怎麼做）、detail（被擋下的原因）；"
+            "done 時附交片預覽。錢：直接送出，只有使用者設的上限、權杖每日上限與點數餘額會擋（超過就停下來說明），你改不了上限。",
+            _obj({"project_id": S, "model": S, "run": S, "event": {"type": "object"},
+                  "decision": {"type": "string", "enum": ["resume", "stop", "accept_best"]}}),
+            lambda a: wb.web_agent_work(dict(a)), spends=True)
+
+    def _h_web_agent_run(self, a):
+        act = a.get("action")
+        if act == "list":
+            return self.wb.web_agent_runs()
+        if act in ("get", "step") and not a.get("run"):
+            return {"error": "%s 要帶 run" % act}
+        if act == "get":
+            return self.wb.web_agent_get(a["run"])
+        if act == "step":
+            return self.wb.web_agent_step({"run": a["run"], **({"event": a["event"]} if a.get("event") is not None else {})})
+        if act == "start":
+            return self.wb.web_agent_start({k: v for k, v in a.items() if k not in ("action", "run", "event")})
+        return {"error": "action 只能是 start／step／get／list"}
+
+    def _h_web_agent_answer(self, a):
+        if (a.get("decision") is None) == (a.get("controls") is None):
+            return {"error": "decision 與 controls 要給其中一個"}
+        if a.get("decision") is not None:
+            return self.wb.web_agent_step({"run": a["run"], "decision": a["decision"]})
+        c = a["controls"] if isinstance(a["controls"], dict) else {}
+        return self.wb.web_agent_step({"run": a["run"], "event": dict({"type": "controls"},
+                                       **{k: c[k] for k in ("storyboard", "cast") if k in c})})
+
+    def _h_web_agent_pick(self, a):
+        """只准挑這一次拍片、這一鏡、已經生成好的版本（同桌面 _h_agent_pick 的檢查）。"""
+        cur = self.wb.web_agent_film(a["run"])
+        shot = next((s for s in cur.get("shots") or [] if s.get("key") == a["shot_key"]), None)
+        if shot is None:
+            return {"error": "這一次拍片沒有 %s 這一鏡" % a["shot_key"]}
+        v = next((x for x in shot.get("versions") or [] if x.get("take") == a["take"]), None)
+        if v is None:
+            return {"error": "%s 不是這一次拍片 %s 的版本（先用 agent_film_preview 看清單）" % (a["take"], a["shot_key"])}
+        if not v.get("src"):
+            return {"error": "這一版沒有生成好的片（%s），不能當定稿" % v.get("status")}
+        self.wb.take_pick(a["take"])
+        return dict(self.wb.web_agent_film(a["run"]), picked={"shot_key": a["shot_key"], "take": a["take"], "by": "agent"})
+
+    # ── 桌面本機才有、不花錢的兩支（docs/human-only-actions.md b1、b6）──
     def _add_local_media_tools(self, add):
         wb = self.wb
         add("video_concat",
@@ -1631,20 +2090,24 @@ class Registry:
         for name in self.wb.LOCAL_SWITCHES:
             try:
                 out[name] = self.wb.local_switch(name)
-            except Exception as e:
+            except Exception as e:                       # noqa: BLE001 —— 舊版後端沒有某一支：那一項記原因，其他照列
                 out[name] = {"error": str(e)[:200]}
         return {"switches": out, "how_to_change": "只有使用者本人能切：請他打開 App 的設定頁，在「Agent」區塊或「匯出引擎」那一格改。"}
 
+    def _ui_wb(self):
+        """介面描述檔打哪一支：本機 /api/local/ui-desc（self.wb）；網頁版開了 STUDIO_WEB_UI_MCP 時是 /api/agent/ui-desc。"""
+        return getattr(self, "_web_ui", None) or self.wb
+
     def _ui_catalog(self):
-        return self.wb.ui_desc_get(catalog=True)
+        return self._ui_wb().ui_desc_get(catalog=True)      # 伺服器那份（filming.ui_edit.actions_catalog＋訪談題目）是權威，不抄
 
     def _h_ui_get(self, a):
         if a.get("name"):
-            return self.wb.ui_desc_get(name=a["name"])
-        lst = self.wb.ui_desc_get()
+            return self._ui_wb().ui_desc_get(name=a["name"])
+        lst = self._ui_wb().ui_desc_get()
         out = {"profiles": lst.get("items"), "active": lst.get("active"), "can_undo": lst.get("can_undo")}
         if lst.get("active"):
-            rec = self.wb.ui_desc_get(name=lst["active"])
+            rec = self._ui_wb().ui_desc_get(name=lst["active"])
             out.update(desc=rec.get("desc"), prefs=rec.get("prefs"), preview=rec.get("preview"))
         else:
             out["preview"] = "（預設框架：沒有自訂面板）"
@@ -1652,7 +2115,7 @@ class Registry:
 
     def _h_ui_edit(self, a):
         try:
-            return self.wb.ui_desc_post({"op": "edit", "name": a.get("name") or "draft", "ops": a["ops"]})
+            return self._ui_wb().ui_desc_post({"op": "edit", "name": a.get("name") or "draft", "ops": a["ops"]})
         except ApiError as e:
             p = e.payload if isinstance(e.payload, dict) else {}
             if "op_index" in p:
@@ -1660,18 +2123,22 @@ class Registry:
             raise
 
     def _ui_preview(self, name):
-        rec = self.wb.ui_desc_get(name=name)
+        rec = self._ui_wb().ui_desc_get(name=name)
         return {"name": name, "text": rec.get("preview"), "screenshot": None,
                 "note": "截圖要起瀏覽器，等 e2e 的 A／B 決定後才開放；文字預覽就是面板由上往下的樣子"}
 
     def _h_quote(self, a):
         sheet = self.wb.request_confirmation(dict(a))
         if not is_confirmation(sheet):
+            # 帳戶沒開確認模式：工作已經被建立、錢已經花了。**要講出來。**
             jid = sheet.get("id") if isinstance(sheet, dict) else None
             if jid:
                 self.ledger.record_job(jid, "video", self.session,
                                   {"via": "no-confirmation"})
                 self.ledger.record_spend("video", self.session, ref=jid)
+            # **錢已經花了，而且金額我們看不到。** 不標記的話，接下來每一次
+            # 扣款都會以為自己還在上限之內——那比沒有上限更糟，
+            # 因為畫面上還顯示著一個數字。
             self._spent_unknown = True
             return {"warning": "平台沒有回確認單——工作已經被直接建立，"
                                "這一趟就扣款了。要讓它先出確認單，"
@@ -1680,10 +2147,13 @@ class Registry:
         qid = sheet.get("quote_id")
         if qid is not None:
             pts = (sheet.get("estimate") or {}).get("points")
+            # 拿不到就存 None——存 0 等於把「不知道」講成「免費」。
             self._quoted[qid] = pts if isinstance(pts, (int, float)) else None
         return sheet
 
     def _h_video_edit(self, a):
+        """先 quote_only 拿價格與上限，過 session 的支出閘（照上限算，最壞情況），再帶 quoted_points 送出——
+        伺服器那一次重新報價若超過這個上限就不送。"""
         a = dict(a)
         if a.get("quote_only"):
             return self.wb.video_edit(a)
@@ -1698,6 +2168,9 @@ class Registry:
         return r
 
     def _h_confirm(self, a):
+        # 支出閘要在送出之前——擋下來時「沒有送出任何請求」必須是真的。
+        # 金額來自出單那一趟記下來的數字；沒有的話 _price_of 回 UNKNOWN_COST，
+        # 而 _charge 對它是拒絕不是放行。
         self._charge(self._price_of(a["quote_id"]), "video_confirm")
         data = self.wb.confirm(a["quote_id"])
         jid = data.get("id") if isinstance(data, dict) else None
@@ -1719,7 +2192,7 @@ class Registry:
             state = {"shots": len(shots) if isinstance(shots, list) else 0,
                      "characters": len(chars) if isinstance(chars, list) else 0,
                      "timeline_clips": len((canvas or {}).get("clips") or []) if isinstance(canvas, dict) else 0}
-        except Exception as e:
+        except Exception as e:                                  # noqa: BLE001
             state = {"error": "讀不到工作台狀態：%s" % e}
         steps = [
             ("1 分鏡", "把劇本拆成鏡頭：parse_shots（或自己寫好 shots），想讓人在工作台看到就 store_put shots"),
@@ -1735,8 +2208,10 @@ class Registry:
                           "付款方在報價那一刻鎖定，確認時不能改",
                           "pending_confirmation 不是失敗，不要重送"]}
 
-    def _add_dirctl_tools(self, add):
-        wb = self.wb
+    # ── 導演控制與 3D 機位（dirctl-mcp，桌面本機才有；使用者 16:08 核心架構：Agent 經 MCP 直接寫、不走允許，
+    #    安全網是回預設與還原）。都不花錢；算法都在伺服器（filming/dir_controls、camera_rigs），這裡不抄 ──
+    def _add_dirctl_tools(self, add, web=False):
+        wb = self._dc_wb()
         add("dirctl_catalog",
             "導演控制的選項表：運鏡 id（30 種，含中文與冷門標記）、速度、六欄（lens／style／color／light／location／sound）、"
             "景別、角度、走位（x：left／center／right，depth：front／mid／back，facing）、對準角色的機位與景別、各欄上限，"
@@ -1761,7 +2236,7 @@ class Registry:
             _obj({"project_id": {"type": "string"}, "shot": {"type": ["integer", "string"]},
                   "dc": {"type": ["object", "null"]}, "undo": {"type": "boolean"}}, ["project_id", "shot"]),
             self._h_shot_dirctl)
-        if gate_on("previs_blocking_sync"):
+        if web or gate_on("previs_blocking_sync"):        # 網頁版（④D）跟著 STUDIO_WEB_DIRCTL_MCP 一起開
             add("previs_blocking_sync",
                 "場面調度：把某一鏡的 3D 預演裡人偶擺在哪（左中右、前中後、面向、走到哪）換算成這一鏡導演控制的 blocking。"
                 "換算規則跟畫面上「放進動作來源」同一份。預設只回草稿（blocking、notes、合併後的 dc、原本的 prev）；"
@@ -1771,27 +2246,31 @@ class Registry:
                       "t": {"type": "number"}, "apply": {"type": "boolean"}}, ["project_id", "shot"]),
                 self._h_previs_blocking_sync)
 
+    def _dc_wb(self):
+        """導演控制打哪一支：桌面本機的 /api/dir-controls*、/api/works/shot-*（self.wb）；網頁版開了 STUDIO_WEB_DIRCTL_MCP 時是 /api/agent/dirctl/*。"""
+        return getattr(self, "_web_dc", None) or self.wb
+
     def _h_previs_rig(self, a):
         scene = a.get("scene")
         if scene is None:
             key = a.get("scene_key") or ""
             if not key.startswith("previs"):
                 raise ValidationError("要給 scene，或 scene_key（previs- 開頭的 store 鍵）")
-            scene = self.wb.store_get(key).get("value")
+            scene = self._dc_wb().store_get(key).get("value")
             if not isinstance(scene, dict):
                 raise ValidationError("store 裡沒有這個預演場景：%s" % key)
-        return self.wb.previs_rig(scene, a["spec"])
+        return self._dc_wb().previs_rig(scene, a["spec"])
 
     def _h_previs_blocking_sync(self, a):
         body = {"project_id": a["project_id"], "shot": a["shot"]}
         if a.get("t") is not None:
             body["t"] = a["t"]
-        r = self.wb.work_shot_blocking(body)
+        r = self._dc_wb().work_shot_blocking(body)
         if a.get("apply") is not True:
             return dict(r, applied=False)
         if r.get("error") or not r.get("dc"):
             return dict(r, applied=False)
-        w = self.wb.work_shot_dirctl({"project_id": a["project_id"], "shot": a["shot"], "dc": r["dc"]})
+        w = self._dc_wb().work_shot_dirctl({"project_id": a["project_id"], "shot": a["shot"], "dc": r["dc"]})
         return dict(r, applied=True, written=w)
 
     def _h_shot_dirctl(self, a):
@@ -1802,7 +2281,7 @@ class Registry:
             body["dc"] = a["dc"]
         else:
             raise ValidationError("要給 dc（物件，或 null＝清掉），或 undo: true")
-        return self.wb.work_shot_dirctl(body)
+        return self._dc_wb().work_shot_dirctl(body)
 
     def _h_storyboard_quote(self, a):
         out, total, unknown = [], 0.0, False
@@ -1812,13 +2291,13 @@ class Registry:
             for k in ("resolution", "aspect_ratio"):
                 if a.get(k) and k not in body:
                     body[k] = a[k]
-            model_caps.with_res_default(body)
+            model_caps.with_res_default(body)                 # 這一鏡跟整體都沒給 resolution、照解析度計價：補 720p
             try:
                 sheet = self._h_quote(body)
-            except Exception as e:
+            except Exception as e:                              # noqa: BLE001
                 out.append({"shot": i + 1, "error": str(e)})
                 continue
-            if "warning" in sheet:
+            if "warning" in sheet:          # 平台沒回確認單、直接建了工作：停下來，不要再往下報
                 out.append({"shot": i + 1, **sheet})
                 return {"shots": out, "stopped": "平台沒有回確認單，已直接建立工作；後面幾鏡沒有送"}
             pts = sheet.get("charge_points") or (sheet.get("estimate") or {}).get("points")
@@ -1839,8 +2318,8 @@ class Registry:
                 res.append({"quote_id": qid, **(self._h_confirm({"quote_id": qid}) or {})})
             except SpendBlocked as e:
                 res.append({"quote_id": qid, "error": str(e)})
-                break
-            except Exception as e:
+                break                       # 本機上限擋下：後面的一定也超過
+            except Exception as e:                              # noqa: BLE001
                 res.append({"quote_id": qid, "error": str(e)})
         return {"results": res,
                 "pending": [w.get("pending_id") or w.get("quote_id") for w in map(needs_human, res) if w],
@@ -1860,11 +2339,11 @@ class Registry:
             except SpendBlocked as e:
                 out.append({"angle": ang, "error": str(e)})
                 break
-            except Exception as e:
+            except Exception as e:                              # noqa: BLE001
                 out.append({"angle": ang, "error": str(e)})
                 continue
             wait = needs_human(r)
-            if wait:
+            if wait:                                    # 要人確認：原樣交回（不是失敗，也不能長得像「成功、沒有圖」）
                 out.append(dict(wait, angle=ang))
                 continue
             urls = [d.get("url") for d in (r or {}).get("data") or [] if isinstance(d, dict)]
@@ -1874,22 +2353,25 @@ class Registry:
                 "next": "要當參考圖：asset_upload(url=…) 拿 asset://，再放進 video_quote 的 input_references"}
 
     def _cast_cards(self):
+        """角色庫（store 的 characters，跟 cast_refs.STORE_KEY 同一個鍵）→ 卡片清單；讀不到回 []。"""
         try:
             got = self.wb.store_get("characters")
-        except Exception:
+        except Exception:                                       # noqa: BLE001
             return []
         v = got.get("value") if isinstance(got, dict) and "value" in got else got
         return [c for c in v if isinstance(c, dict) and isinstance(c.get("name"), str)] if isinstance(v, list) else []
 
     def _tts_alternatives(self):
+        """目錄裡可以拿來配音的模型（補完前綴之後不在封鎖清單）：名字帶 speech／tts 的排前面。讀不到目錄回 []。"""
         try:
             ids = (self.wb.model_groups() or {}).get("audio") or []
-        except Exception:
+        except Exception:                                       # noqa: BLE001
             return []
         ok = [m for m in ids if isinstance(m, str) and m and not model_caps.tts_blocked(m)]
         return sorted(ok, key=lambda m: not any(k in m.lower() for k in ("speech", "tts")))
 
     def _h_voice_line(self, a, fmt=None):
+        # fmt：只有 dub_lipsync_shot 會給（要 mp3）；voice_line 本身不帶，body 跟以前一字不差
         model = str(a.get("model") or "").strip()
         if not model or model_caps.tts_blocked(model):
             alt = self._tts_alternatives()
@@ -1915,14 +2397,14 @@ class Registry:
             if mode == "blocks" and voice:
                 body["voice"] = voice.strip()
             cast_note = {"mode": mode, "applied": mode == "blocks" and bool(voice)}
-            if mode == "shadow":
+            if mode == "shadow":                        # 照舊送原樣（不帶 voice），只記角色卡的 voice 跟這一次一不一樣
                 cast_note["reason"] = "voice_diff" if voice else "voice_same"
         sheet = self._h_audio_quote(body, "tts")
         wait = needs_human(sheet)
         qid = (sheet or {}).get("quote_id") if isinstance(sheet, dict) else None
         if not qid:
             return sheet
-        if wait:
+        if wait:                                        # 桌面本機的核准卡：Agent 不能自己確認，交回去等人核准
             return dict(wait, next=("請使用者核准這張配音卡，再用 submit_approved(approval_id=approval.id) 送出" if cards_mode() else
                                     "approval.status 是 approved 就直接用 submit_approved(approval_id=approval.id) 送出"),
                         cast_voice=cast_note)
@@ -1963,7 +2445,9 @@ class Registry:
                 body[k] = a[k]
         return self._h_quote(_shot_payload(body))
 
+    # ── 先配音再生對嘴（STUDIO_TTS_FIRST）：舊的 voice_line／lipsync_shot 不動，這支只是照順序呼叫它們 ──
     def _dub_keyframe(self, keyframe, cast, speaker):
+        """配音之前先確定有臉可對（沒有就還沒花錢就擋）。跟 lipsync_shot 同一條規則：blocks 才從角色卡拿，換裝那張優先。"""
         if keyframe or not (cast and speaker and cast_mode() == "blocks"):
             return keyframe
         for c in [c for c in self._cast_cards() if c["name"] == speaker]:
@@ -1974,6 +2458,7 @@ class Registry:
         return None
 
     def _dub_upload(self, audio):
+        """配音 → (上游抓得到的參考, 音檔位元組或 None)。asset:// 與 http(s) 原樣用；本站音檔網址與 data: 先上傳成 asset://。"""
         url = audio.get("url") if isinstance(audio, dict) else audio
         url = str(url or "").strip()
         if url.startswith("asset://") or re.match(r"^https?://", url):
@@ -2036,6 +2521,7 @@ class Registry:
             if a.get(k):
                 args[k] = a[k]
         sheet = self._h_lipsync_shot(args)
+        # 桌面本機寫 request_approval → submit_approved；網頁版那句一字不動（tests/test_server_flags.py 守著）
         nxt = ("要生成就用 request_approval(quote_id=quote.quote_id) 取得核准卡，人核准或預先授權之後用 "
                "submit_approved(approval_id=approval.id) 送出" if self.local and cards_mode() else
                "要生成就用 request_approval(quote_id=quote.quote_id) 取得卡片，approved 就直接用 "
@@ -2045,12 +2531,18 @@ class Registry:
     def _h_image(self, a):
         payload = {k: v for k, v in a.items() if k != "max_points"}
         if self.local:
+            # 桌面本機（M2）：本機沒有點數、估價不回 points；伺服器收到 Agent 的生圖只建核准卡、不送上游，
+            # 錢由核准卡（人核准或預先授權上限）把關，送出用 submit_approved
             return self.wb.image_generate(payload)
         quote = None
         try:
             quote = self.wb.estimate(payload)
-        except Exception:
+        except Exception:                                       # noqa: BLE001
             quote = None
+        # ⚠ 點數在 `points`（studio 的 _with_retail_points 加的，字串）。`price`／`est_cost`
+        #   是上游的**美元**——原本這裡讀 price，單位不對，而且真的 studio 圖片報價多半只回
+        #   est_cost，於是 price 是 None、max_points 閘整個沒作用（2026-11-03 遠端 MCP 實測：
+        #   max_points 0.01 照樣扣了 39 點）。看不到點數就不送：不知道多少錢就保證不了上限。
         pts = (quote or {}).get("points")
         try:
             price = float(pts) if pts is not None else None
@@ -2071,12 +2563,13 @@ class Registry:
         return data
 
     def _h_outpaint(self, a):
+        # 只轉白名單欄位：quote／payer 不轉（報價由這裡自己加，付款方由 studio 決定）
         payload = {k: a[k] for k in ("source", "aspect", "prompt") if k in a}
         try:
             quote = self.wb.image_outpaint(dict(payload, quote=True))
-        except Exception:
+        except Exception:                                       # noqa: BLE001
             quote = None
-        pts = (quote or {}).get("points")
+        pts = (quote or {}).get("points")                       # 本站點數（字串）；est_cost 是美元
         try:
             price = float(pts) if pts is not None else None
         except (TypeError, ValueError):
@@ -2125,10 +2618,13 @@ class Registry:
                          "music": ("model", "lyrics", "prompt", "response_format")}
 
     def _h_audio_quote(self, a, kind):
+        # 只轉白名單欄位：帶 quote_id／confirm 的話同一支端點會變成「確認並扣款」，
+        # 那等於在沒開 --allow-spend 的工具表裡繞過支出閘。payer 也不轉（付款方由 studio 決定）。
         body = {k: a[k] for k in self._AUDIO_QUOTE_KEYS[kind] if k in a}
         sheet = (self.wb.speech_quote if kind == "tts" else self.wb.music_quote)(body)
         qid = sheet.get("quote_id") if isinstance(sheet, dict) else None
         if qid is None and kind == "music":
+            # 平台沒回確認單、直接建了工作（同 _h_quote）：錢已經花了而且金額看不到
             jid = sheet.get("id") if isinstance(sheet, dict) else None
             if jid:
                 self.ledger.record_job(jid, "music", self.session, {"via": "no-confirmation"})
@@ -2143,7 +2639,7 @@ class Registry:
             try:
                 self._quoted[qid] = float(pts) if pts is not None else None
             except (TypeError, ValueError):
-                self._quoted[qid] = None
+                self._quoted[qid] = None          # 不知道就是不知道，不當成 0
         return sheet
 
     def _h_audio_confirm(self, a):
@@ -2165,6 +2661,7 @@ class Registry:
         url = ((got or {}).get("audio") or {}).get("url") or ""
         m = re.match(r"^/api/audio/content\?sha=([0-9a-f]{64})$", url)
         if not m:
+            # 沒開 S3 的部署回 data URI：照樣解出來寫檔，不要把一大串 base64 塞回對話
             if url.startswith("data:"):
                 blob = base64.b64decode(url.split(",", 1)[1])
             else:
@@ -2188,7 +2685,10 @@ class Registry:
         self.ledger.record_spend("post-process", self.session, ref=pid)
         return data
 
+
 def _shot_conflict(call):
+    """shot_edit／shot_move 撞到 409 conflict（讀過之後被改了）時把 current 原樣交回：那一鏡現在的樣子、或現在的鏡序。
+    不然 Agent 只拿到一行「HTTP 409 …被改過了」，還要再打一次 work_get 才看得到（0.2.21 VM 驗收）。其他錯誤照舊拋。"""
     try:
         return call()
     except ApiError as e:
@@ -2198,7 +2698,10 @@ def _shot_conflict(call):
             return {"error": err.get("message") or "被改過了，沒有寫入", "code": "conflict", "current": p["current"], "written": False}
         raise
 
+
 def _submit_approved(wb, a):
+    """submit_approved。重新報價漲價被擋（409 repriced）時把卡片原樣交回：新金額、note（為什麼要重新核准）、approve_url，
+    Agent 才拿得到要給使用者的連結——不然只剩一行「HTTP 409」。"""
     try:
         return wb.approval_submit(a["approval_id"], a.get("expect_amount"))
     except ApiError as e:
@@ -2206,10 +2709,12 @@ def _submit_approved(wb, a):
             return dict(e.payload)
         raise
 
+
+# 一鏡的生成輸入（M2 期 2；長片接力 fb2-long）：video_quote 與 quote 共用。
 _SHOT_INPUTS = {
-    "first_frame": {"type": "string"},
-    "image_url": {"type": "string"},
-    "last_frame": {"type": "string"},
+    "first_frame": {"type": "string"},           # 首幀（依模型能力表換成那一家吃的欄位）
+    "image_url": {"type": "string"},             # 首幀（舊名，同 first_frame）
+    "last_frame": {"type": "string"},            # 尾幀
     "input_references": {"type": "array", "items": {"type": "object"}},
     "cast": {"anyOf": [{"type": "boolean"}, {"type": "array", "items": {}}]},
     "cast_shot": {"type": "integer", "minimum": 1},
@@ -2226,21 +2731,26 @@ _SHOT_INPUTS_DOC = (
     "角色卡的 notes（表演筆記）在 cast 時自動帶進提示詞。"
     "回應的 cast_refs 會寫有沒有套上（applied）與原因代碼；伺服器的 STUDIO_CAST_REFS 沒開時 applied=false。")
 
+
 def _work_create(wb, a):
     if a.get("dry_run") and not a.get("template"):
         raise ValidationError("dry_run 只給範本作品用（template）：一般分鏡沒有預覽，會真的建作品")
     return wb.work_create(a["name"], a.get("shots"), a.get("script"), a.get("model"),
                           a.get("template"), a.get("fields"), dry_run=a.get("dry_run") is True, story=a.get("story"))
 
+
 def _parse_shots(wb, a):
     if bool(a.get("text")) == bool(a.get("story")):
         raise ValidationError("text（腳本）與 story（故事）給一個")
     return wb.parse_shots(a.get("text"), a.get("model"), story=a.get("story"))
 
+
 def _audio_props():
+    """有聲提示詞三欄（影片分析 P2）：開關 STUDIO_AUDIO_PROMPT_FIELDS 開著才出現在 quote／video_quote 的參數裡；關著（預設）工具表一字不差。"""
     if not audio_prompt.enabled():
         return {}
     return {"dialogue": {"type": "string"}, "sfx": {"type": "string"}, "music": {"type": "string"}}
+
 
 def _motion_doc():
     if not motion_templates.enabled():
@@ -2248,13 +2758,16 @@ def _motion_doc():
     return ("動作參考：input_references 可以放內建模板 {type: \"video\", url: \"motion-template://walk\", role: \"reference_video\"}"
             "（motion_templates 列出全部），只有收參考影片的模型能用。")
 
+
 def _audio_doc():
     if not audio_prompt.enabled():
         return ""
     return ("有聲提示詞：generate_audio=true 時可以另外給 dialogue（對白）、sfx（音效）、music（配樂），"
             "會一欄一行接在 prompt 後面（Dialogue:／Sound effects:／Music:）；三個都空就跟沒給一樣。沒開 generate_audio 卻給了會回錯。")
 
+
 def _shot_payload(a):
+    """工具參數 → /api/generate 的 body：首尾幀轉 frame_images。"""
     body = dict(a)
     if audio_prompt.enabled():
         f = {k: body.pop(k, None) for k, _ in audio_prompt.FIELDS}
@@ -2272,24 +2785,34 @@ def _shot_payload(a):
     except model_caps.CapsError as e:
         raise ValidationError(str(e))
     body.update(extra)
+    # Agent 沒給 resolution、模型又照解析度計價（Seedance 這類）：補 720p，不然報價直接 400。有給的原樣照送；報價／確認／上限照舊
     return model_caps.with_res_default(body)
 
-_GATED_TOOLS = {"voice_line": "STUDIO_VOICE_LINE", "lipsync_shot": "STUDIO_LIPSYNC_SHOT",
+
+# 開關後面的工具（預設關）：沒開就不在工具表上。gate_on() 是唯一的判斷；守衛測試照這張表略過沒開的
+# 剪輯指令的種類：跟 auto_edit.OPS 同一份（這個套件不 import 根目錄的模組，test_timeline_ops 守兩邊一致）
+TIMELINE_OPS = ("add_shot", "add_text", "add_sfx", "trim", "move")
+
+_GATED_TOOLS = {"timeline_apply": "STUDIO_TIMELINE_OPS",                             # 剪輯指令：網頁與桌面都有
+                "voice_line": "STUDIO_VOICE_LINE", "lipsync_shot": "STUDIO_LIPSYNC_SHOT",
                 "dub_lipsync_shot": "STUDIO_TTS_FIRST",
-                "previs_blocking_sync": "STUDIO_LOCAL_BLOCKING_SYNC",
-                "chat_post": "STUDIO_UI_V2_CHAT", "chat_inbox": "STUDIO_UI_V2_CHAT",
+                "previs_blocking_sync": "STUDIO_LOCAL_BLOCKING_SYNC",     # 只在桌面本機（_add_dirctl_tools）
+                "chat_post": "STUDIO_UI_V2_CHAT", "chat_inbox": "STUDIO_UI_V2_CHAT",   # 只在桌面本機（_add_chat_tools）
+                # 改片：這裡記桌面那一個；網頁（遠端）看 STUDIO_VIDEO_EDIT_WEB，實際判斷在 _video_edit_on
                 "video_edit": "STUDIO_VIDEO_EDIT", "video_edit_plan": "STUDIO_VIDEO_EDIT",
-                "project_tx": "STUDIO_AGENT_TX",
-                "scene_spec": "STUDIO_SCENE_SPEC",
-                "previs_build": "STUDIO_PREVIS_BUILD",
+                "project_tx": "STUDIO_AGENT_TX",                                    # 交易式還原（F1）：網頁與桌面都有
+                "scene_spec": "STUDIO_SCENE_SPEC",                                   # 規格自述（F2）：網頁與桌面都有
+                "previs_build": "STUDIO_PREVIS_BUILD",                               # 建預演場景（A6）：網頁與桌面都有
+                # 只在桌面本機（_add_provider_tools）：用對話建立供應商模組（plan api_fe38d0 P3）
                 "provider_draft": "STUDIO_PROVIDER_MODULES", "provider_probe": "STUDIO_PROVIDER_MODULES",
                 "provider_save": "STUDIO_PROVIDER_MODULES", "provider_export": "STUDIO_PROVIDER_MODULES",
                 "provider_import": "STUDIO_PROVIDER_MODULES",
-                "provider_comfyui": "STUDIO_PROVIDER_LOCAL"}
+                "provider_comfyui": "STUDIO_PROVIDER_LOCAL"}        # 還在 provider_draft（STUDIO_PROVIDER_MODULES）那道閘後面
 
 _MP3_BITRATE = {1: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
                 2: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
 _MP3_RATE = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+
 
 def _audio_mime(raw, hint=None):
     if raw[:4] == b"RIFF":
@@ -2298,14 +2821,16 @@ def _audio_mime(raw, hint=None):
         return "audio/mpeg"
     return hint or "audio/mpeg"
 
+
 def _audio_seconds(raw):
+    """音檔幾秒（wav 或 mp3 Layer III；只用標準庫，網頁版的配音確認不回 seconds 時用）。量不到回 None，不猜。"""
     raw = bytes(raw or b"")
     if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
         i, rate, size = 12, None, None
         while i + 8 <= len(raw):
             cid, n = raw[i:i + 4], int.from_bytes(raw[i + 4:i + 8], "little")
             if cid == b"fmt " and n >= 12:
-                rate = int.from_bytes(raw[i + 16:i + 20], "little")
+                rate = int.from_bytes(raw[i + 16:i + 20], "little")        # byte rate
             elif cid == b"data":
                 size = min(n, len(raw) - i - 8)
                 break
@@ -2321,7 +2846,7 @@ def _audio_seconds(raw):
         ver, layer = (h >> 19) & 3, (h >> 17) & 3
         br_i, sr_i, pad = (h >> 12) & 15, (h >> 10) & 3, (h >> 9) & 1
         if (h >> 21) != 0x7FF or ver == 1 or layer != 1 or br_i in (0, 15) or sr_i == 3:
-            break
+            break                                        # 不是 Layer III 的格頭（或到了結尾的 ID3v1）：量到這裡
         br = _MP3_BITRATE[1 if ver == 3 else 2][br_i] * 1000
         rate = _MP3_RATE[ver][sr_i]
         samples = 1152 if ver == 3 else 576
@@ -2329,17 +2854,89 @@ def _audio_seconds(raw):
         i += samples // 8 * br // rate + pad
     return round(total, 3) if total else None
 
+
 def _video_edit_on(local):
+    """改片的開關：桌面本機 STUDIO_VIDEO_EDIT、網頁（遠端 MCP 跑在伺服器裡）STUDIO_VIDEO_EDIT_WEB；同 video_edit.local_on／web_on。"""
     name = "STUDIO_VIDEO_EDIT" if local else "STUDIO_VIDEO_EDIT_WEB"
-    on = lambda n: os.environ.get(n, "off").strip().lower() == "on"
-    return on(name) or on("STUDIO_SEGMENT_FIX")
+    on = lambda n: os.environ.get(n, "off").strip().lower() == "on"   # noqa: E731
+    return on(name) or on("STUDIO_SEGMENT_FIX")                         # 壞段替換（kind=segment）走同一支工具
+
+
+def _web_ui_mcp_on():
+    """網頁版的介面描述檔（studio_admin.web_ui_mcp_on 同一個開關）。"""
+    return os.environ.get("STUDIO_WEB_UI_MCP", "").strip().lower() in ("1", "on", "true")
+
+
+class _WebUiDesc:
+    """_add_ui_tools 用的 wb：ui_desc_get／ui_desc_post 改打網頁版那一支（參數與回應同一份）。"""
+
+    def __init__(self, wb):
+        self.wb = wb
+
+    def ui_desc_get(self, **kw):
+        return self.wb.web_ui_desc_get(**kw)
+
+    def ui_desc_post(self, body):
+        return self.wb.web_ui_desc_post(body)
+
+
+def _web_dirctl_on():
+    """網頁版的導演控制與場面調度（studio_admin.web_dirctl_on 同一個開關）。"""
+    return os.environ.get("STUDIO_WEB_DIRCTL_MCP", "").strip().lower() in ("1", "on", "true")
+
+
+class _WebDirctl:
+    """_add_dirctl_tools 用的 wb：導演控制那幾支改打網頁版 /api/agent/dirctl/*（參數與回應同一份）；store_get 照舊。"""
+
+    def __init__(self, wb):
+        self.wb = wb
+
+    def dir_controls_get(self, full=False):
+        return self.wb.web_dirctl_catalog()
+
+    def dir_controls_preview(self, desc):
+        return self.wb.web_dirctl_post("preview", desc)
+
+    def previs_rig(self, scene, spec):
+        return self.wb.web_dirctl_post("rig", {"scene": scene, "spec": spec})
+
+    def work_shot_dirctl(self, body):
+        return self.wb.web_dirctl_post("shot", body)
+
+    def work_shot_blocking(self, body):
+        return self.wb.web_dirctl_post("blocking", body)
+
+    def store_get(self, key):
+        return self.wb.store_get(key)
+
+
+def _web_chat_on():
+    """網頁版的對話即介面（studio_admin.web_chat_on 同一個開關）。"""
+    return os.environ.get("STUDIO_WEB_CHAT", "").strip().lower() in ("1", "on", "true")
+
+
+def _web_agent_loop_on():
+    """網頁版的 Filming Agent 主迴圈（studio_admin.web_agent_loop_on 同一個開關）。"""
+    return os.environ.get("STUDIO_WEB_AGENT_LOOP", "").strip().lower() in ("1", "on", "true")
+
+
+def _web_long_film_on():
+    """網頁版的長片（studio_admin.web_long_film 同一個開關）：遠端 MCP 跑在伺服器裡，讀得到伺服器的環境變數。"""
+    return os.environ.get("STUDIO_WEB_LONG_FILM", "").strip().lower() in ("1", "on", "true")
+
 
 def _web_concat_on():
+    """網頁版的合併成一部（studio_admin.web_concat 同一個開關）：遠端 MCP 跑在伺服器裡，讀得到伺服器的環境變數。"""
     return os.environ.get("STUDIO_WEB_CONCAT", "").strip().lower() in ("1", "on", "true")
 
+
 def cards_mode():
+    """伺服器開著舊的核准卡模式（STUDIO_APPROVAL_CARDS=on，同 approvals.cards_on；這支在 cli 套件裡，不 import 根目錄的 approvals）。"""
     return os.environ.get("STUDIO_APPROVAL_CARDS", "").strip().lower() in ("1", "on", "true")
 
+
+# 使用者 11-28「不要用核准卡」之後的工具說明（0.2.29 VM 驗收）：預設模式把「等人核准」那幾句換掉，
+# 舊模式（cards_mode()）一字不改。每一句舊字串都要真的在某一份說明裡（tests/test_agent_direct_wording.py 守著：說明改了這裡會跟著紅）。
 _DIRECT_FULL = {
     "request_approval":
         "取得一張報價的卡片：卡片 id、付款方、金額、模型、秒數、狀態。預設報價當下就決定，不用等任何人："
@@ -2383,6 +2980,7 @@ _DIRECT_TEXT = (
      "voice_pending（桌面本機配音建了卡片：submit_approved 會回 audio，"),
 )
 
+
 def _direct_desc(name, desc):
     if cards_mode():
         return desc
@@ -2394,21 +2992,32 @@ def _direct_desc(name, desc):
         desc = desc.replace(old, new)
     return desc
 
+
 def gate_on(name):
     return os.environ.get(_GATED_TOOLS[name], "").strip().lower() in ("1", "on", "true")
 
+
 def cast_mode():
+    """跟 cast_refs.mode() 同一個開關（STUDIO_CAST_REFS）與同一組值；這個套件不 import 根目錄的模組，照讀環境變數。"""
     v = os.environ.get("STUDIO_CAST_REFS", "").strip().lower()
     return v if v in ("legacy", "blocks", "shadow") else "legacy"
 
+
 def _duration_rule(model):
+    """一鏡秒數的上下限：跟 studio_tools.duration_rule 同一份（伺服器與桌面本機都有那支）；
+    單獨裝的 CLI 沒有根目錄的模組，退回 studio_tools 的預設 4–15 秒。"""
     try:
         import studio_tools
     except ImportError:
         return {"min": 4, "max": 15}
     return studio_tools.duration_rule(model)
 
+
 def needs_human(r):
+    """送出的回應是不是「要人確認」→ 交回給 Agent 的那幾個欄位，不是就 None。character_angles 與 shots_confirm 共用。
+    兩種形狀：網頁 202 {pending_confirmation, pending_id}（照舊只回 pending_id）；
+    桌面本機 {status: needs_confirmation, quote_id, approval}（核准卡：quote_id 與 approval 原樣交回，送出用 submit_approved(approval.id)）。
+    只有 needs_confirmation 沒有 approval 的（網頁的報價單）不算：那是一般的兩段式報價，照舊由呼叫端確認。"""
     if not isinstance(r, dict):
         return None
     if r.get("pending_confirmation"):
@@ -2420,31 +3029,53 @@ def needs_human(r):
         return out
     return None
 
+
 _SPENDING_NAMES = ("video_confirm", "submit_approved", "image_generate", "audio_confirm", "post_process",
-                   "video_edit",
+                   "video_edit",                                       # 開關 STUDIO_VIDEO_EDIT／_WEB（_video_edit_on）
                    "shots_confirm", "character_angles", "storyboard_ai",
-                   "voice_line",
-                   "dub_lipsync_shot",
+                   "voice_line",                                       # 開關 STUDIO_VOICE_LINE（_GATED_TOOLS）
+                   "dub_lipsync_shot",                                 # 開關 STUDIO_TTS_FIRST（_GATED_TOOLS）
+                   # 對外發布（youtube_0f9bd1）：不花錢但收不回來，同一道閘
                    "youtube_upload", "youtube_retry", "youtube_playlist_create", "youtube_auto_set",
+                   # 投稿包（2026-11-14）：導演署名的授權聲明，同一道閘
                    "pitch_create")
 _DESTRUCTIVE_NAMES = ("project_delete", "asset_delete", "store_delete")
+# 導演控制與 3D 機位（dirctl-mcp）：只在桌面本機的 /mcp（Registry(local=True)）；網頁版與 CLI 一律沒有
 _LOCAL_DIRCTL_TOOLS = ("dirctl_catalog", "dirctl_compose", "previs_rig", "shot_dirctl_set")
+# 同一組、但在開關後面（_GATED_TOOLS，預設關）：場面調度的站位換算
 _LOCAL_DIRCTL_GATED = ("previs_blocking_sync",)
+# 桌面本機的 /mcp 拿掉的工具（docs/human-only-actions.md b7～b9）：
+#   timeline_place／timeline_trim 有本機版了（/api/agent/activity），照常給；
+#   export_request 本機的 Agent 等使用者決定（agent_surface.LOCAL_PENDING_USER）；agent_pending_status 打的是網頁版才有的 /api/agent/pending
+#   （本機一律 403；花錢確認的本機等價是核准卡 request_approval／status）；
+#   *_download_url 回的網址 Agent 自己打不到（本機 MCP 權杖只對 /mcp 有效），本機用 result 拿檔案路徑。
+# 網頁版的 MCP 照舊有這幾支。
+#   export_download 本機回的是本機相對網址（/api/export/file），而且本機的 AGENT_ALLOWED 不收它；本機用 result 拿檔案路徑。
 _LOCAL_UNREACHABLE = ("export_request", "agent_pending_status", "export_download",
+                      # c4：畫面外擴、後處理的 Agent 版等使用者決定（agent_surface.LOCAL_PENDING_USER；端點對 Agent 回 403）
                       "image_outpaint", "post_process", "post_process_status", "post_process_fetch",
                       "video_download_url", "post_process_download_url", "asset_download_url", "audio_music_download_url")
 _LOGOUT_NAMES = ("session_logout",)
 _TOPUP_NAMES = ("wallet_topup_intent",)
+# 遠端模式拿掉的工具：它們讀寫「這台機器」的檔案，在伺服器上那是伺服器的磁碟。
 _LOCAL_FILE_TOOLS = ("video_fetch", "post_process_fetch", "audio_music_fetch", "asset_fetch")
+# 介面 MCP 工具組：只在桌面本機的 /mcp（Registry(local=True)）；網頁版（remote=True、local=False）與 CLI 一律沒有
 _LOCAL_UI_TOOLS = ("ui_actions_list", "ui_get", "ui_compose", "ui_edit", "ui_preview", "ui_save", "ui_apply", "ui_reset",
                    "ui_undo", "ui_onboarding_status")
+# Filming Agent 主迴圈：只在桌面本機的 /mcp（打本機 /api/local/agent/*；狀態存在 agent_runs/，用 run id 定位、不走 HMAC）
 _LOCAL_AGENT_TOOLS = ("agent_plan", "agent_run", "agent_answer", "agent_film_preview", "agent_pick", "work_run")
+# 桌面本機才有、不花錢：合併成一部（本機 ffmpeg）、讀各開關的狀態（網頁版與 CLI 一律沒有）
 _LOCAL_MEDIA_TOOLS = ("video_concat", "agent_settings")
+# 對話即介面（docs/ui-v2.md 第 11 節 B）：只在桌面本機，而且在開關後面（_GATED_TOOLS 的 STUDIO_UI_V2_CHAT，預設關）
 _LOCAL_CHAT_GATED = ("chat_post", "chat_inbox")
+# 用對話建立供應商模組（plan api_fe38d0 P3）：只在桌面本機，而且在開關後面（STUDIO_PROVIDER_MODULES，預設關）
 _LOCAL_PROVIDER_GATED = ("provider_draft", "provider_probe", "provider_save", "provider_export", "provider_import",
                          "provider_comfyui")
 
+
+
 class _NoLedger:
+    """遠端模式的 ledger：伺服器有自己的帳本與稽核，不在容器的家目錄寫 jsonl。"""
 
     @staticmethod
     def record_job(*a, **k):

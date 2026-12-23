@@ -1,4 +1,6 @@
+"""補黑：聲音或字幕比 V1 長時，本體尾端補黑到那麼長。原 render.plan() 的同一段。"""
 from .base import Block
+
 
 class PadBlack(Block):
     id = "pad_black"

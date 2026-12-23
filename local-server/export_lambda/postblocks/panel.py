@@ -1,3 +1,17 @@
+"""畫面用的積木描述（plan_ea79c4 m5-ui-post P1）：只給 catalog() 帶出去，**編譯與渲染完全不讀這支**。
+
+三份資料：
+
+    LABELS          每一塊積木每個參數的名稱，enum 再給每個值的 {label, note}——畫面照這份畫，不在 ui2 寫死
+                    （tests/test_post_panel.py 守：每塊積木每個參數都有、enum 的值跟參數表一一對上）
+    PANEL           匯出面板（R7）的段落：每一欄是匯出規格的哪個欄位（field）、用什麼控制項、有哪些值
+                    field 用匯出規格的路徑（format.fit、subtitles、disclosure.on…）或 client.<積木>／series.<欄位>，
+                    ui2 照 field 寫回它自己的狀態，送出的 body 還是同一個 snapshot 組的
+    CLIENT_BLOCKS   只在瀏覽器套用的積木（送出前改匯出規格，伺服器沒有對應的編譯掛勾，所以不放進 REGISTRY／blocks）：
+                    配樂鋪滿（bedify）、接縫（seamShift）、片頭片尾範本（seriesTitles）
+
+這支只准是資料（不 import 任何東西），Lambda、桌面版、伺服器三邊同一份。
+"""
 
 LABELS = {
     "twist_detect": {"twist": {"name": "反轉點"}, "hint_weight": {"name": "提示詞秒數的權重"},
@@ -17,6 +31,7 @@ LABELS = {
                        {"value": "smoothleft", "label": "往左滑"}, {"value": "smoothright", "label": "往右滑"}]}},
     "concat": {},
     "pad_black": {},
+    # items 是一串物件：fields 是每一欄的名稱（enum 再給 values），max 是最多幾段（畫面上的字跟 ui2 原本寫死的一字不差）
     "white_flash": {"items": {"name": "白色閃光", "fields": {"start": {"name": "開始"}, "end": {"name": "結束"}}}},
     "meme_captions": {"items": {"name": "迷因字卡", "max": 20, "fields": {
         "text": {"name": "字卡文字", "max": 40, "placeholder": "字卡文字（40 字以內）"},
@@ -69,6 +84,7 @@ LABELS = {
                                                  {"value": 720, "label": "720"}, {"value": 1080, "label": "1080"}]},
               "format": {"name": "圖檔格式", "values": [{"value": "jpg", "label": "JPG"}, {"value": "png", "label": "PNG"}]},
               "dark": {"name": "太暗的門檻"}, "flat": {"name": "整片同色的門檻"}},
+    # P7（開關 STUDIO_POST_FX）：沒開時這三塊不在 REGISTRY，catalog 不會帶出這幾行
     "dizzy": {"shots": {"name": "第幾鏡（逗號分開）"}, "seconds": {"name": "持續幾秒"},
               "shake": {"name": "晃動", "values": [{"value": "light", "label": "輕"}, {"value": "medium", "label": "中"},
                                                  {"value": "strong", "label": "重"}]},
@@ -77,6 +93,7 @@ LABELS = {
     "ripple": {"seams": {"name": "第幾個接縫（逗號分開）"}, "seconds": {"name": "波動幾秒"}},
 }
 
+# 只在瀏覽器套用的積木：送出前改匯出規格（伺服器照常收到改好的 audio／video／titles）
 CLIENT_BLOCKS = [
     {"id": "seam_trim", "label": "接縫處理", "stage": "source", "default": True, "locked": True,
      "doc": "串接的下一鏡去掉開頭跟上一鏡重複的那一格，原聲段頭尾淡入淡出（0.15 秒）",
@@ -92,6 +109,9 @@ CLIENT_BLOCKS = [
      "labels": {"open_seconds": {"name": "片頭字卡秒數"}, "end_seconds": {"name": "片尾字卡秒數"}}},
 ]
 
+# 匯出面板（R7）的段落。control：seg（單選鈕）、cards（大卡片單選）、switch、text、number、area、custom（交給 ui2 原本那一段）
+# texts：custom 欄位畫面上的固定字（{n}、{where}、{start}、{end} 由 ui2 代入）；不是新的 control，catValidate 照舊認得
+# field：匯出規格的路徑；series.* 是「這一集」的資料（片頭片尾範本的輸入），client.<id> 是瀏覽器積木的開關
 PANEL = [
     {"no": "01", "title": "規格", "fields": [
         {"field": "format.aspect", "block": "format", "control": "seg", "label": "比例",
@@ -101,6 +121,7 @@ PANEL = [
         {"field": "format.fps", "block": "fps", "param": "fps", "control": "seg", "label": "影格率"},
         {"field": "format.fit", "block": "fit", "param": "mode", "control": "seg", "label": "畫面"},
         {"field": "client.music_bed", "block": "music_bed", "param": "on", "control": "switch", "label": "配樂"},
+        # 輸出格式：R7 不畫（網頁固定 mp4，桌面版照編碼器能力），但它是匯出面板管的——PB3 的積木清單不該再給一個改的地方
         {"field": "encode.container", "block": "encode", "param": "container", "control": "custom", "label": "輸出格式"}]},
     {"no": "02", "title": "字幕", "fields": [
         {"field": "subtitles", "block": "subtitles", "param": "mode", "control": "cards", "label": "字幕"}]},

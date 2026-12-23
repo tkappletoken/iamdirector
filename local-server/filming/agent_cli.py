@@ -1,3 +1,19 @@
+"""Filming Agent 主迴圈的 dry-run CLI 與 Agent 工具描述（介面形狀見 docs/agent-loop.md）。
+
+    python3 -m filming.agent_cli start 輸入.json|- [--request 一句需求] [--caps 能力表.json] [--price 2] [--retakes 1]
+                                       [--cast-refs] [--target 60] [--auto --per-job 30 --per-run 150]
+                                       [--simulate 模擬結果.json] [--save 狀態.json]
+    python3 -m filming.agent_cli start --request 一句需求 --target 30 …   （沒有輸入檔：用草稿腳本）
+    python3 -m filming.agent_cli resume 狀態.json --decision approve|raise|accept_best|stop|resume
+                                       [--auto --per-job N --per-run N]（raise 用）[--simulate …] [--save …]
+    python3 -m filming.agent_cli --schema
+
+**只模擬、不送件、不花錢、不打網路**：生成與品管的結果由 --simulate 那份檔案決定
+（{鏡號: ["pass" | "fail:<qc_report 的缺點代碼>" | "gen_failed" | "gen_failed_held", …]}，第 n 個元素＝第 n 次嘗試；
+沒寫的一律 pass）。跑到要問人就停下來，印出問題與狀態；--save 存下狀態，用 resume 帶決定續跑。
+
+exit code：0 交片（done）、3 停下來等人、4 人決定停止（stopped）、2 參數或輸入不對、1 讀不到檔案。
+"""
 import argparse
 import json
 import sys
@@ -34,6 +50,7 @@ TOOL = {
 _KEYS = set(TOOL["input_schema"]["properties"])
 _START = {"request", "input", "caps", "has_cast_refs", "price_per_second", "max_retakes", "target_seconds"}
 
+
 def _clean_sim(sim):
     sim = sim or {}
     if not isinstance(sim, dict):
@@ -47,11 +64,14 @@ def _clean_sim(sim):
                 raise agent_loop.LoopError("simulate.%s 的 %r 不認得（pass、fail:<缺點代碼>、gen_failed、gen_failed_held）" % (k, o))
     return sim
 
+
 def _outcome(sim, key, attempt):
     seq = sim.get(key) or []
     return seq[attempt - 1] if attempt <= len(seq) else "pass"
 
+
 def drive(st, sim, event=None):
+    """模擬執行端：把動作換成模擬結果餵回去，直到要問人或結束。→ (狀態, 最後一個動作)。"""
     st, act = agent_loop.step(st, event)
     for _ in range(MAX_STEPS):
         d = act["do"]
@@ -71,7 +91,7 @@ def drive(st, sim, event=None):
         elif d == "check":
             o = _outcome(sim, act["shot_key"], len(_take_list(st, act["shot_key"])))
             bad = None
-            if o.startswith("fail:"):
+            if o.startswith("fail:"):                   # 接縫跳動記在 seam_check 那一份，其他記在 qc
                 bad = "seam_check" if o == "fail:seam_jump" and "seam_check" in act["checks"] else "qc"
             ev = {"type": "checked", "reports": [
                 qc_report.report(c, act["take"], ok=c != bad, defects=[o[5:]] if c == bad else [], source="simulate")
@@ -84,10 +104,13 @@ def drive(st, sim, event=None):
         st, act = agent_loop.step(st, ev)
     raise agent_loop.LoopError("跑了 %d 步還沒結束" % MAX_STEPS)
 
+
 def _take_list(st, key):
     return next(s["takes"] for s in st["shots"] if s["key"] == key)
 
+
 def run(args):
+    """Agent 工具的處理函式：→ {"dry_run": True, "action", "summary", "state"} 或 {"error", "detail"}。"""
     if not isinstance(args, dict):
         return {"error": "bad_args", "detail": "參數要是物件"}
     extra = set(args) - _KEYS
@@ -117,11 +140,13 @@ def run(args):
         return {"error": "bad_input", "detail": str(e)}
     return {"dry_run": True, "action": act, "summary": agent_loop.summary(st), "state": st}
 
+
 def _read(path, stdin):
     if path == "-":
         return json.loads((stdin or sys.stdin).read())
     with open(path, encoding="utf-8") as fh:
         return json.load(fh)
+
 
 def main(argv=None, stdin=None, stdout=None):
     out = stdout or sys.stdout
@@ -192,6 +217,7 @@ def main(argv=None, stdin=None, stdout=None):
                                 "log_tail": res["state"]["log"][-8:], "saved": a.save}
     phase = res["state"]["phase"]
     return emit(shown, 0 if phase == "done" else 4 if phase == "stopped" else 3)
+
 
 if __name__ == "__main__":
     sys.exit(main())

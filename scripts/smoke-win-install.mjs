@@ -71,7 +71,11 @@ try {
   };
   await rpc(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ci-smoke', version: '1' } });
   const tools = ((await rpc(2, 'tools/list', {})).result || {}).tools || [];
-  if (tools.length < 20) die(`tools/list returned only ${tools.length} tools`);
+  // Lean MCP (on by default on desktop) lists only the entry tools; the full list has 20+
+  const LEAN = ['act', 'inspect', 'plan', 'tx'];
+  const names = tools.map((t) => t.name).sort();
+  const lean = names.length === LEAN.length && LEAN.every((n, i) => names[i] === n);
+  if (!lean && tools.length < 20) die(`tools/list returned only ${tools.length} tools: ${names.join(', ')}`);
   console.log(`local server OK: ${cfg.url.replace(/\/mcp$/, '')} answered tools/list with ${tools.length} tools`);
   ok = true;
 } catch (e) {

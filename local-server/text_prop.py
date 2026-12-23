@@ -1,3 +1,22 @@
+"""打字就生道具（plan 3d-forma-blender_03503c；開關 STUDIO_TEXT_PROP_AI，預設 off）。**純邏輯，不打網路、不碰資料庫**。
+
+創作者在預演編輯器打一句話（「紅色電話亭」），伺服器用那一張報價鎖定的付款方的金鑰打文字模型
+（/v2/chat/completions），模型照 prop_shapes.SPEC 寫一份形狀 JSON，這裡驗過（prop_shapes.normalize）
+交回編輯器當一件形狀道具。網頁（studio_admin）與桌面本機（local/studio_local）呼叫同一份。
+
+兩段式照 AI 分鏡（storyboard.py）：
+  /api/text-prop/quote   驗字、鎖付款方、算預扣上限（price_cap），存在 030 的 storyboard_charges（quote_ref 前綴 sp_）
+  /api/text-prop         {quote_id, confirm}：只讀報價那一列存的字；輸出不合法重試一次，兩次都不合法全額放回
+
+兩個開關都要開才生效：STUDIO_TEXT_PROP_AI（這一支）＋STUDIO_TEXT_PROPS（形狀道具本身，prop_shapes.enabled）。
+
+## 防 prompt injection
+
+創作者打的字**當資料，不當指令**：放在 <item> 標籤裡，標籤字樣先拿掉；伺服器不信任模型輸出，
+只挑白名單欄位重新組，再交給 prop_shapes.normalize 驗（形狀只收清單、尺寸有範圍、零件最多 24 個）。
+
+只用標準庫；filming 在函式裡才 import（tests/test_filming_contract.py 的 WIRED 守著）。
+"""
 import json
 import os
 import re
@@ -5,11 +24,11 @@ import secrets
 
 FLAG = "STUDIO_TEXT_PROP_AI"
 DAILY_ENV = "STUDIO_TEXT_PROP_DAILY_POINTS"
-DAILY_DEFAULT = "20"
+DAILY_DEFAULT = "20"                       # 每人每天最多扣這麼多點（一件上限約 0.6 點）
 MODEL = os.environ.get("STUDIO_TEXT_PROP_MODEL", "siraya/gpt-4.1-mini")
-MAX_TEXT = 60
-MAX_TOKENS = 1600
-PROMPT_TOKEN_CAP = 1200
+MAX_TEXT = 60                              # 字
+MAX_TOKENS = 1600                          # 24 個零件 × 約 50 token ＋ 名字與餘裕
+PROMPT_TOKEN_CAP = 1200                    # 系統提示＋包裝的 token 上限
 TYPICAL_PROMPT_TOKENS = 700
 TYPICAL_OUTPUT_TOKENS = 500
 QUOTE_ID = re.compile(r"^sp_[0-9a-f]{24}$")
@@ -17,20 +36,25 @@ _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f​-‏‪-‮﻿]")
 _TAG = re.compile(r"</?\s*item\s*>", re.I)
 PART_KEYS = ("shape", "size", "at", "rot", "color")
 
+
 class TPError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
         self.message = message
 
+
 def on(env=None):
+    """兩個開關都開才算開：這一支（STUDIO_TEXT_PROP_AI）＋形狀道具（STUDIO_TEXT_PROPS）。每次現讀。"""
     env = os.environ if env is None else env
     if str(env.get(FLAG, "off")).strip().lower() != "on":
         return False
     from filming import prop_shapes
     return prop_shapes.enabled(env)
 
+
 def daily_points():
+    """每人每日上限（點）。設壞了照預設，不放寬。"""
     import decimal
     raw = os.environ.get(DAILY_ENV, DAILY_DEFAULT)
     try:
@@ -39,10 +63,13 @@ def daily_points():
         v = decimal.Decimal(DAILY_DEFAULT)
     return v if v.is_finite() and v >= 0 else decimal.Decimal(DAILY_DEFAULT)
 
+
 def new_ref():
     return "sp_" + secrets.token_hex(12)
 
+
 def check_quote(body):
+    """POST /api/text-prop/quote 的 body → {"type": "prop", "text": …}。不合法拋 TPError(400)。"""
     if not isinstance(body, dict):
         raise TPError(400, "要是 JSON 物件")
     bad = sorted(k for k in body if k not in ("text", "payer"))
@@ -55,6 +82,7 @@ def check_quote(body):
     if len(text) > MAX_TEXT:
         raise TPError(400, "最多 %d 字（現在 %d 字）" % (MAX_TEXT, len(text)))
     return {"type": "prop", "text": text}
+
 
 def messages(q):
     from filming import prop_shapes
@@ -71,9 +99,11 @@ def messages(q):
     return [{"role": "system", "content": sys_},
             {"role": "user", "content": "<item>%s</item>" % item}]
 
+
 def chat_payload(q, model=None):
     return {"model": model or MODEL, "messages": messages(q), "max_tokens": MAX_TOKENS,
             "temperature": 0.3, "response_format": {"type": "json_object"}}
+
 
 def _text_of(resp):
     try:
@@ -84,7 +114,11 @@ def _text_of(resp):
         return "".join(x.get("text", "") for x in c if isinstance(x, dict) and isinstance(x.get("text"), str))
     return c if isinstance(c, str) else ""
 
+
 def parse_prop(resp, q):
+    """chat 回應 → prop_shapes.normalize 的輸出 {name, parts, size}。不合法回 None（呼叫端重試一次）。
+
+    **只挑白名單欄位重新組**：模型多吐的欄位一律丟掉，再交給 normalize 驗。"""
     from filming import prop_shapes
     m = re.search(r"\{.*\}", _text_of(resp), re.S)
     try:
@@ -103,15 +137,23 @@ def parse_prop(resp, q):
     except prop_shapes.PropError:
         return None
 
+
+# ── 計費（同 storyboard：上限預扣、照 price_charged／usage 結算）──
+# prices＝qc.unit_prices(目錄那一列)：(input, output) 每百萬 token 的 USD；讀不出來是 None（不能當成 0）
+
 def input_token_cap(q):
     return PROMPT_TOKEN_CAP + len(q["text"])
 
+
 def price_cap(prices, q):
+    """預扣上限（USD）。單價讀不出來回 None。"""
     if prices is None:
         return None
     return round((input_token_cap(q) * prices[0] + MAX_TOKENS * prices[1]) / 1e6, 6)
 
+
 def typical_cost(prices, q):
+    """「約幾點」用的一般花費（USD）。只給畫面顯示，扣點不看它。"""
     if prices is None:
         return None
     return round(((TYPICAL_PROMPT_TOKENS + len(q["text"])) * prices[0] + TYPICAL_OUTPUT_TOKENS * prices[1]) / 1e6, 6)

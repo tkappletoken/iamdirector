@@ -2,7 +2,11 @@
 const crypto = require('node:crypto');
 const path = require('node:path');
 
-const READY_TIMEOUT_MS = 15000;
+// A fresh Windows can take well over 15 s on the first launch (Defender scans the bundled Python,
+// .pyc files get compiled). At READY_SLOW_MS the shell is told (onSlow, it shows a "getting ready"
+// window) and keeps waiting; only READY_TIMEOUT_MS, or the process exiting, counts as a failure.
+const READY_SLOW_MS = 15000;
+const READY_TIMEOUT_MS = 120000;
 
 function resolveRuntime({ isPackaged, resourcesPath, env, platform, appRoot, arch, exists }) {
   if (isPackaged) {
@@ -39,10 +43,16 @@ function devFfmpegDir({ appRoot, arch, platform, exists }) {
 // Provider modules (plan api_fe38d0 P3, default off): STUDIO_PROVIDER_MODULES lets the external Agent build provider
 // modules by chat (its trial call spends one cheapest job on the user's own key, capped); STUDIO_PROVIDER_LOCAL is
 // "allow local generation tools" (ComfyUI-style modules, loopback only).
+// YouTube publishing and pitch packages (on by default, like the web site): STUDIO_LOCAL_YOUTUBE uploads to the user's
+// channel with their own Google OAuth client (kept in the keystore as source "youtube"); STUDIO_LOCAL_PITCH zips local
+// exports. The server turns these two on by itself (studio_local.desktop_defaults), so turning one off sends "off".
 const SERVER_FLAGS = Object.freeze(['STUDIO_TTS_FIRST', 'STUDIO_VOICE_LINE', 'STUDIO_LIPSYNC_SHOT',
   'STUDIO_LOCAL_BLOCKING_SYNC', 'STUDIO_WORK_FRAMES', 'STUDIO_MUTE_MODEL_AUDIO', 'STUDIO_UI_V2_CHAT',
-  'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE', 'STUDIO_PROVIDER_MODULES', 'STUDIO_PROVIDER_LOCAL']);
-const DEFAULT_ON = Object.freeze(['SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE']);
+  'SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE', 'STUDIO_PROVIDER_MODULES', 'STUDIO_PROVIDER_LOCAL',
+  'STUDIO_LOCAL_YOUTUBE', 'STUDIO_LOCAL_PITCH']);
+const DEFAULT_ON = Object.freeze(['SPINE_AUTO_QUOTE', 'KEY_AUTOSAVE', 'STUDIO_LOCAL_YOUTUBE', 'STUDIO_LOCAL_PITCH']);
+// Names the server itself defaults on for the desktop: leaving one out would not turn it off, so off is sent as "off".
+const SERVER_DEFAULT_ON = Object.freeze(['STUDIO_LOCAL_YOUTUBE', 'STUDIO_LOCAL_PITCH']);
 
 // settings.json value -> { NAME: boolean } for exactly the whitelisted names
 // (missing/invalid = the default: true for DEFAULT_ON, false for the rest).
@@ -66,11 +76,15 @@ function serverEnv(parent, flags, { platform = process.platform, caFile = null }
     IMAGE_RECOVER: parent.IMAGE_RECOVER || 'shadow' };
   if (platform === 'win32' && caFile) env.SSL_CERT_FILE = caFile;
   const on = pickFlags(flags);
-  for (const k of SERVER_FLAGS) if (on[k]) env[k] = 'on';
+  for (const k of SERVER_FLAGS) {
+    if (on[k]) env[k] = 'on';
+    else if (SERVER_DEFAULT_ON.includes(k)) env[k] = 'off';
+  }
   return env;
 }
 
-function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh264Dir, flags }) {
+function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh264Dir, flags,
+  onSlow, log, slowMs = READY_SLOW_MS, timeoutMs = READY_TIMEOUT_MS }) {
   const token = crypto.randomBytes(32).toString('hex');
   let initialKey = null;
   try { initialKey = keystore.load() || null; } catch (_) { initialKey = null; }
@@ -84,6 +98,8 @@ function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh26
       (otherKeys = otherKeys || {})[src] = k;
     }
   } catch (_) { otherKeys = null; }
+  const secrets = [token, initialKey, ...Object.values(otherKeys || {})];
+  const logLine = (text) => { if (log) log.line(text, secrets); };
   const args = ['-I', '-B', runtime.server, '--data-dir', dataDir];
   if (gatewayBase) args.push('--gateway-base', gatewayBase);
   if (runtime.ffmpegDir) args.push('--ffmpeg-dir', runtime.ffmpegDir);
@@ -96,7 +112,13 @@ function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh26
   let readyResolve; let readyReject;
   const ready = new Promise((ok, bad) => { readyResolve = ok; readyReject = bad; });
   ready.catch(() => {});
-  const timer = setTimeout(() => readyReject(new Error('本機伺服器沒有在時限內啟動')), READY_TIMEOUT_MS);
+  let isReady = false;
+  const slowTimer = setTimeout(() => { if (onSlow) { try { onSlow(); } catch (_) {} } }, slowMs);
+  const hardTimer = setTimeout(() => readyReject(new Error('本機伺服器沒有在時限內啟動')), timeoutMs);
+  // unref: a pending deadline alone must not keep the process alive (Electron keeps its own loop).
+  if (slowTimer.unref) { slowTimer.unref(); hardTimer.unref(); }
+  const timer = { clear() { clearTimeout(slowTimer); clearTimeout(hardTimer); } };
+  ready.then(() => { isReady = true; }, () => {});
   let errLines = 0;
   const waiting = new Map();
   let seq = 0;
@@ -107,10 +129,11 @@ function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh26
   };
 
   function onMessage(msg) {
-    if (msg.ready && Number.isInteger(msg.port)) { clearTimeout(timer); readyResolve(msg.port); return; }
+    if (msg.ready && Number.isInteger(msg.port)) { timer.clear(); readyResolve(msg.port); return; }
     // `source` is optional: without it this is exactly the 0.2.31 call and reply (the AppleToken key).
     const hasSource = msg.source !== undefined && msg.source !== null;
     if (msg.op === 'store_key' && typeof msg.key === 'string') {
+      secrets.push(msg.key);
       let r;
       try { r = hasSource ? keystore.save(msg.key, msg.source) : keystore.save(msg.key); } catch (_) {
         r = { persisted: false, reason: 'invalid' };
@@ -137,14 +160,28 @@ function start({ spawn, runtime, dataDir, keystore, gatewayBase, onExit, openh26
       if (msg && typeof msg === 'object') onMessage(msg);
     }
   });
-  child.stderr.on('data', () => { errLines += 1; });
-  child.on('error', (err) => { clearTimeout(timer); readyReject(err); });
+  let errBuf = '';
+  if (typeof child.stderr.setEncoding === 'function') child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    errBuf += String(chunk);
+    let i;
+    while ((i = errBuf.indexOf('\n')) >= 0) {
+      const line = errBuf.slice(0, i).replace(/\r$/, ''); errBuf = errBuf.slice(i + 1);
+      errLines += 1;
+      logLine(line);
+    }
+    if (errBuf.length > 64 * 1024) { errLines += 1; logLine(errBuf); errBuf = ''; }
+  });
+  child.on('error', (err) => { timer.clear(); readyReject(err); });
   child.on('exit', (code) => {
-    clearTimeout(timer);
+    timer.clear();
+    if (errBuf) { errLines += 1; logLine(errBuf); errBuf = ''; }
+    logLine('--- ' + new Date().toISOString() + ' 結束（' + code + '）' + (isReady ? '' : '，啟動前'));
     readyReject(new Error('本機伺服器結束了（' + code + '）'));
     if (onExit) onExit(code);
   });
 
+  logLine('--- ' + new Date().toISOString() + ' 啟動 pid ' + child.pid);
   const init = { op: 'init', token, key: initialKey, openh264_dir: openh264Dir || null };
   send(otherKeys ? { ...init, keys: otherKeys } : init);
 
@@ -176,4 +213,4 @@ function gatewayOverride(value, isPackaged) {
   return /^http:\/\/127\.0\.0\.1:\d{1,5}\/[A-Za-z0-9/_-]*$/.test(value) ? value : null;
 }
 
-module.exports = { resolveRuntime, serverEnv, pickFlags, SERVER_FLAGS, DEFAULT_ON, start, needsToken, gatewayOverride, TOKEN_HEADER: 'X-Local-Token' };
+module.exports = { READY_SLOW_MS, READY_TIMEOUT_MS, resolveRuntime, serverEnv, pickFlags, SERVER_FLAGS, DEFAULT_ON, SERVER_DEFAULT_ON, start, needsToken, gatewayOverride, TOKEN_HEADER: 'X-Local-Token' };

@@ -26,6 +26,16 @@ function createPkce(randomBytes = crypto.randomBytes) {
   return { verifier, challenge };
 }
 
+// Desktop local mode, YouTube publishing with the user's own Google OAuth client: the consent page redirects back
+// to this machine's local server (http://127.0.0.1:<port>/youtube/callback). That is not a cloud sign-in, so it is
+// not intercepted; the caller then hands it to the system browser like any other external page.
+function isLoopbackYoutubeAuth(u) {
+  if (u.hostname !== 'accounts.google.com' || u.pathname !== '/o/oauth2/v2/auth') return false;
+  const r = parse(u.searchParams.get('redirect_uri') || '');
+  return !!r && r.protocol === 'http:' && r.hostname === '127.0.0.1' && /^\d{1,5}$/.test(r.port)
+    && r.pathname === '/youtube/callback' && !r.username && !r.password && !r.search && !r.hash;
+}
+
 function loginProvider(url, isAppUrl) {
   const u = parse(url);
   if (!u) return null;
@@ -37,6 +47,7 @@ function loginProvider(url, isAppUrl) {
   if (u.protocol !== 'https:') return null;
   const p = PROVIDER_HOSTS[u.hostname];
   if (!p) return null;
+  if (p === 'google' && isLoopbackYoutubeAuth(u)) return null;
   if (p === 'github' && !u.pathname.startsWith('/login')) return null;
   return p;
 }
@@ -94,5 +105,5 @@ function createPending(now = Date.now) {
 
 module.exports = {
   PROTOCOL, PROVIDERS, PENDING_TTL_MS,
-  createPkce, loginProvider, externalStartUrl, parseCallback, findProtocolArg, createPending,
+  createPkce, loginProvider, isLoopbackYoutubeAuth, externalStartUrl, parseCallback, findProtocolArg, createPending,
 };

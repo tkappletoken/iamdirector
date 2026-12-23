@@ -1,3 +1,21 @@
+"""生成時可以選供應商（plan api_fe38d0 P4；STUDIO_PROVIDER_MODULES 預設關，只在桌面本機）。
+
+存好的宣告式模組（provider_flow.save）在登錄表裡是一個 Routed：它照 AppleToken 的路徑與回應形狀接 State.call，
+所以 ui2、MCP 工具、核准卡流水帳（Agent 直送）都不用知道多了一家。
+    /quote、/videos/generations      報價在本機算（標價上緣，美元）：quote_id＝pq_<id>_<16 碼>
+    /videos/generations {quote_id}   確認 → 真的送到那一家：job id＝pj_<id>_<16 碼>（存在 providers/jobs/，重開 App 查得到）
+    /videos/<job id>[/content]       查狀態、取回成品（下載成品不帶金鑰：provider_decl.fetch）
+    /images/generations              送件→輪詢→取回一次做完，回 b64_json
+其他路徑一律 400，講清楚這一步要用 AppleToken。
+
+錢只靠硬上限（使用者 11-28：不做核准卡）：每一次送出前都再算一次，報不出美元價、或超過單件上限
+（providers/limits.json，沒設＝provider_flow.DEFAULT_CAP_USD）都不送；本機工具（loopback、不用金鑰）不花錢。
+標價是「一件」的上緣，所以送件範本引用到的秒數、張數、解析度要落在模組宣告的 constraints 裡（張數乘進報價），
+其他會影響價格、又沒宣告範圍的欄位一律不送（安全審查 11-30）。
+金鑰只用這一家自己的（key_for(id)），而且要對得上使用者輸入時看到的那一版模組卡（Flow.key_ok）；
+對不上就不送——**絕不改用 AppleToken 的金鑰**，也不改送 AppleToken。
+只用標準庫。
+"""
 import base64
 import io
 import os
@@ -9,16 +27,19 @@ import time
 import provider_flow
 from upstream import ConsoleError
 
-QUOTE_TTL = 900
+QUOTE_TTL = 900                       # 本機報價 15 分鐘（核准卡過期會照卡上的 payload 重新報價）
 _PID = r"([a-z0-9][a-z0-9-]{1,31})"
 QUOTE_ID = re.compile(r"^pq_%s_[0-9a-f]{16}$" % _PID)
 JOB_ID = re.compile(r"^pj_%s_[0-9a-f]{16}$" % _PID)
 JOB_PATH = re.compile(r"^/(?:videos|images)/(pj_[a-z0-9][a-z0-9-]{1,31}_[0-9a-f]{16})(/content(?:/\d+)?)?$")
 SUBMIT_PATHS = {"/videos/generations": "video", "/images/generations": "image"}
+# 送件範本引用這些 payload 欄位不會讓一件變貴；其他欄位（秒數、張數、解析度…）要落在模組宣告的 constraints 裡（安全審查 11-30）
 PRICE_SAFE = {"model", "prompt", "negative_prompt", "image", "image_url", "first_frame_image", "last_frame_image",
               "aspect_ratio", "seed"}
 
+
 def _fields(tpl, model, out):
+    """送件範本引用了哪些 payload 欄位（頂層名稱）；$model.x 展開那一段再找一次。"""
     if isinstance(tpl, dict):
         for v in tpl.values():
             _fields(v, model, out)
@@ -34,10 +55,13 @@ def _fields(tpl, model, out):
         out.add(re.split(r"[.\[]", tpl.rstrip("?")[2:], 1)[0])
     return out
 
+
 def _no(code, kind, msg, **extra):
     return ConsoleError(code, {"error": dict({"code": kind, "message": msg}, **extra)})
 
+
 def owner(path, payload):
+    """路徑或 payload 上帶的本機 id（pq_／pj_）是哪一家的；都不是回 None。"""
     m = JOB_PATH.match((path or "").split("?")[0])
     if m:
         return JOB_ID.match(m.group(1)).group(1)
@@ -45,10 +69,13 @@ def owner(path, payload):
     m = QUOTE_ID.match(qid) if isinstance(qid, str) else None
     return m.group(1) if m else None
 
+
 class _Stream(io.BytesIO):
+    """stream=True 的回應（_relay、_cache_job 讀 .headers 與 .read()）。"""
     def __init__(self, raw, ctype):
         super().__init__(raw)
         self.headers = {"Content-Length": str(len(raw)), "Content-Type": ctype}
+
 
 class Routed:
     def __init__(self, decl, flow):
@@ -57,10 +84,12 @@ class Routed:
         self.quotes = {}
         self.lock = threading.Lock()
 
-    def __getattr__(self, name):
+    def __getattr__(self, name):            # verify_key、list_models、preview… 照舊是 DeclProvider 的
         return getattr(self.decl, name)
 
+    # ── 能不能用 ──
     def owns(self, ref):
+        """這一家的模型 ref（要以自己的 id 開頭，不准冒用別家的名字）。"""
         return isinstance(ref, str) and ref.startswith(self.id + "/") and ref in self.decl._models
 
     def ready(self):
@@ -82,7 +111,9 @@ class Routed:
     def catalog_rows(self):
         return [r for r in self.decl.list_models()["data"] if self.owns(r["ref"])]
 
+    # ── 錢 ──
     def _units(self, m, pl):
+        """這一件的份數（張數）；會讓費用變大的欄位不在模組宣告的範圍裡就 400。標價是「一件」的上緣。"""
         spec = self.decl.mod["ops"][m["modality"]]["submit"]
         cons = m.get("constraints") or {}
         n = 1
@@ -122,7 +153,7 @@ class Routed:
         m = self.decl._models[ref]
         q = provider_flow._quote(m)
         if q is None and self.decl.mod.get("local") is True and self.decl.mod["auth"]["type"] == "none":
-            return 0.0
+            return 0.0                       # 本機工具（只准 loopback、不用金鑰）：不花錢
         if q is not None:
             q *= self._units(m, pl)
         if q is None:
@@ -135,6 +166,7 @@ class Routed:
                       provider=self.id, usd="%.2f" % q, cap_usd="%.2f" % cap)
         return q
 
+    # ── 任務紀錄（重開 App 查得到；不含金鑰）──
     def _job_path(self, jid):
         return os.path.join(self.flow.dir, "jobs", jid + ".json")
 
@@ -147,6 +179,7 @@ class Routed:
             raise _no(404, "not_found", "找不到這個任務（%s）" % jid, provider=self.id)
         return rec
 
+    # ── AppleToken 形狀的入口（State.call）──
     def call(self, path, key=None, payload=None, method=None, timeout=15.0, raw=False, meta=None, stream=False,
              user_agent=None):
         p = (path or "").split("?")[0]
@@ -212,7 +245,7 @@ class Routed:
             raise _no(400, "quote_expired", "確認單已過期（有效期 15 分鐘），請重新報價", provider=self.id)
         if not confirm:
             return {"quote_id": qid, "status": "cancelled", "_source": self.id}
-        usd = self._usd(q["payload"])
+        usd = self._usd(q["payload"])                   # 送出前再算一次：報價之後才調低的上限照樣擋
         return self._submit(q["kind"], q["payload"], usd, k)
 
     def _submit(self, kind, pl, usd, k):

@@ -1,3 +1,11 @@
+"""浮水印／logo（M6，optional＝預設關）：在本體上疊一行文字或一張 logo 圖（png／jpeg）。
+
+    kind=text   文字寫成一份 wm.ass，用 libass 燒（字型照迷因字卡：Noto Sans TC，缺字會先擋下）
+    kind=image  logo 是作品素材（originals/<同一個人>/<sha256>）；render.run 在 blocks 模式下才另外抓它
+                （extra_inputs），檔頭是 png／jpeg 才收（不讓 ffmpeg 猜格式，同 render.demuxer_of 的理由）
+
+時間：start–end（秒，end 空著＝本體結束）；AI 揭露片尾接在後面，不會被蓋到。
+編譯失敗（沒有 libass、logo 沒抓到、格式不對）→ 這塊被拿掉、其他照常（postblocks.compile_custom）。"""
 import os
 import re
 
@@ -9,7 +17,9 @@ POS = ("tl", "tr", "bl", "br", "center")
 ALIGN = {"tl": 7, "tr": 9, "bl": 1, "br": 3, "center": 5}
 IMAGE_DEMUXER = {"png": "png_pipe", "jpeg": "jpeg_pipe"}
 
+
 def image_kind(path):
+    """logo 檔頭 → png／jpeg；其他回 None。"""
     try:
         with open(path, "rb") as f:
             h = f.read(8)
@@ -20,6 +30,7 @@ def image_kind(path):
     if h.startswith(b"\xff\xd8\xff"):
         return "jpeg"
     return None
+
 
 class Watermark(Block):
     id = "watermark"
@@ -93,7 +104,9 @@ class Watermark(Block):
         c.idx += 1
         c.last = "vwm"
 
+
 def wm_ass(p, W, H, start, end, font=None):
+    """一行字、白字淡黑描邊；透明度寫進顏色的 alpha（00＝不透明）。"""
     if font is None:
         import render
         font = render.MEME_FONT

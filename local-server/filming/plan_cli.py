@@ -1,3 +1,13 @@
+"""長片接續規劃的 CLI 子命令與 Agent 工具描述（dry-run；介面形狀見 docs/long-plan-cli.md）。
+
+    python3 -m filming.plan_cli 輸入.json --caps 能力表那一列.json [--model 標籤] [--cast-refs] [--price 2] [--retakes 1] [--target 60]
+    python3 -m filming.plan_cli --schema
+
+CLI 與 Agent 工具走同一個 run(args)：不報價、不送件、不打網路。
+
+能力表由呼叫端給（`caps`＝model_caps 工具回的那一列，或 `appletoken` 的同一份表）：filming 只准 import 標準庫與自己
+（tests/test_filming_contract.py 守著），這裡不去 import cli/appletoken。沒給 caps＝全部當沒實測，計畫會退回參考圖。
+"""
 import argparse
 import json
 import sys
@@ -30,7 +40,9 @@ TOOL = {
 }
 _KEYS = set(TOOL["input_schema"]["properties"])
 
+
 def run(args):
+    """Agent 工具的處理函式：→ {"dry_run": True, "model", "plan"} 或 {"error", "detail"}。"""
     if not isinstance(args, dict):
         return {"error": "bad_args", "detail": "參數要是物件"}
     extra = set(args) - _KEYS
@@ -56,6 +68,7 @@ def run(args):
     except long_plan.PlanError as e:
         return {"error": "bad_input", "detail": str(e)}
     return {"dry_run": True, "model": model.strip(), "caps": "given" if caps else "none", "plan": p}
+
 
 def main(argv=None, stdin=None, stdout=None):
     out = stdout or sys.stdout
@@ -101,6 +114,7 @@ def main(argv=None, stdin=None, stdout=None):
     res = run({"input": data, "model": a.model, "caps": caps, "has_cast_refs": a.cast_refs,
                "price_per_second": a.price, "max_retakes": a.retakes, "target_seconds": a.target})
     return emit(res, 2 if "error" in res else 0)
+
 
 if __name__ == "__main__":
     sys.exit(main())

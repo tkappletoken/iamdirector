@@ -1,3 +1,26 @@
+"""用基本形狀組道具（plan 3d-forma-blender_03503c A2；開關 STUDIO_TEXT_PROPS，預設 off）。
+
+使用者 12-05 選 C：「用 LLM 輸出基本形狀，自己組成 GLB」。做法參考 forma（Agent 寫建模語言、引擎組成實體），
+只參考做法、程式自己寫（forma 是 GPL-3.0）。LLM 就是操作預演的 Agent 自己：它照 SPEC 寫一份 JSON，
+這裡驗、正規化、組成網格，不打上游、不花錢。
+
+    {"name": "街燈", "height_cm": 320,                    # height_cm 可省：照比例整個縮放到這個高度
+     "parts": [{"shape": "cyl",    "size": [12, 300, 12], "at": [0, 150, 0]},
+               {"shape": "sphere", "size": [40, 40, 40],  "at": [0, 310, 0], "color": "#fde68a"}]}
+
+    shape   box／cyl／cone／sphere／wedge（斜面朝 +z 升高）
+            STUDIO_PREVIS_PRIMS=on 時多 capsule（上下圓頂）、torus（平放的環，高＝管子粗細，要比寬深小）（A3）
+    size    [寬, 高, 深]（公分）：形狀的外框；cyl／cone／sphere 寬深不同就是橢圓
+    at      零件中心 [x, y, z]（公分，y 朝上）
+    rot     [x, y, z] 轉角（度，Euler XYZ，跟預演物件一樣）；可省
+    color   #rrggbb；可省（灰）
+
+normalize(desc) → {"name", "parts"（公尺、整組底部貼地、腳印置中）, "size"（外框，公尺）}
+mesh(part)      → (positions, normals, indices)：跟 three 的 BoxGeometry／CylinderGeometry(24)／ConeGeometry(24)／
+                  SphereGeometry(24, 12) 同一套頂點（外框逐一相同，tests/test_text_props.py 用 Node 載 three 對照）
+to_glb(prop)    → .glb bytes（filming/glb.build）
+只用標準庫。
+"""
 import math
 import os
 
@@ -5,11 +28,11 @@ from . import glb
 
 FLAG = "STUDIO_TEXT_PROPS"
 SHAPES = ("box", "cyl", "cone", "sphere", "wedge")
-PRIMS_FLAG = "STUDIO_PREVIS_PRIMS"
+PRIMS_FLAG = "STUDIO_PREVIS_PRIMS"          # A3：多兩種照實際尺寸生成的原語（預設 off）
 SIZED = ("capsule", "torus")
 MAX_PARTS = 24
 SEG, RINGS = 24, 12
-CAP, TUBE = 6, 12
+CAP, TUBE = 6, 12                           # 膠囊每個半球的圈數、甜甜圈管子的段數（core.js shapeMesh 同一組）
 SPEC = {
     "shape": list(SHAPES), "max_parts": MAX_PARTS,
     "units": "size／at 用公分、y 朝上；at 是零件中心；rot 是度數（Euler XYZ）",
@@ -17,24 +40,31 @@ SPEC = {
                                          {"shape": "sphere", "size": [40, 40, 40], "at": [0, 310, 0], "color": "#fde68a"}]},
 }
 
+
 class PropError(ValueError):
-    pass
+    """形狀描述不合法。訊息帶位置（parts[2].size 這種）。"""
+
 
 def enabled(env=None):
     env = os.environ if env is None else env
     return str(env.get(FLAG, "off")).strip().lower() == "on"
 
+
 def prims_on(env=None):
     env = os.environ if env is None else env
     return str(env.get(PRIMS_FLAG, "off")).strip().lower() == "on"
 
+
 def shapes():
+    """現在收得下的形狀：開關 STUDIO_PREVIS_PRIMS 開著才多 capsule、torus。"""
     return SHAPES + SIZED if prims_on() else SHAPES
+
 
 def _num(v, where, lo, hi):
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
         raise PropError("%s 要是 %s–%s 的數字" % (where, lo, hi))
     return float(v)
+
 
 def _vec(v, where, lo, hi, default=None):
     if v is None and default is not None:
@@ -43,6 +73,7 @@ def _vec(v, where, lo, hi, default=None):
         raise PropError("%s 要是 3 個數字" % where)
     return [_num(x, "%s[%d]" % (where, i), lo, hi) for i, x in enumerate(v)]
 
+
 def _color(v, where):
     if v is None:
         return "#a7acb3"
@@ -50,13 +81,17 @@ def _color(v, where):
         raise PropError("%s 要是 #rrggbb" % where)
     return v.lower()
 
+
 def _rot(r):
+    """three 的 Euler XYZ（度）→ 3×3（R = Rx·Ry·Rz）。"""
     a, b, c = (math.radians(v) for v in r)
     ca, sa, cb, sb, cc, sc = math.cos(a), math.sin(a), math.cos(b), math.sin(b), math.cos(c), math.sin(c)
     return [[cb * cc, -cb * sc, sb],
             [ca * sc + sa * sb * cc, ca * cc - sa * sb * sc, -sa * cb],
             [sa * sc - ca * sb * cc, sa * cc + ca * sb * sc, ca * cb]]
 
+
+# ── 單位形狀（外框 1×1×1、中心在原點），頂點順序照 three ──
 def _box():
     P, N, I = [], [], []
     for axis, sgn in ((0, 1), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1)):
@@ -74,7 +109,9 @@ def _box():
         I += [base, base + 2, base + 1, base + 2, base + 3, base + 1]
     return P, N, _fix_winding(P, N, I)
 
+
 def _fix_winding(P, N, I):
+    """三角形一律逆時針朝外（法向量方向）：算一次外積，反了就換兩個點。"""
     out = []
     for k in range(0, len(I), 3):
         a, b, c = I[k:k + 3]
@@ -85,7 +122,9 @@ def _fix_winding(P, N, I):
         out += [a, b, c] if sum(cr[i] * n[i] for i in range(3)) >= 0 else [a, c, b]
     return out
 
+
 def _cyl(top):
+    """＝three CylinderGeometry(top·0.5, 0.5, 1, 24, 1)：側面＋上下蓋（top=0 是圓錐，沒有上蓋）。"""
     P, N, I = [], [], []
     slope = 0.5 - top * 0.5
     for y in (0.5, -0.5):
@@ -115,7 +154,9 @@ def _cyl(top):
             I += [ctr, ctr + 1 + x, ctr + 2 + x]
     return P, N, _fix_winding(P, N, I)
 
+
 def _sphere():
+    """＝three SphereGeometry(0.5, 24, 12)。"""
     P, N, I = [], [], []
     for iy in range(RINGS + 1):
         v = iy / RINGS
@@ -137,7 +178,9 @@ def _sphere():
                 I += [b, c, d]
     return P, N, _fix_winding(P, N, I)
 
+
 def _wedge():
+    """直角三角柱：剖面在 zy（後低前高：(−½,−½)、(½,−½)、(½,½)），沿 x 擠出。"""
     tri = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5)]
     P, N, I = [], [], []
 
@@ -156,7 +199,10 @@ def _wedge():
     face([(-0.5, -0.5, -0.5), (-0.5, 0.5, 0.5), (0.5, 0.5, 0.5), (0.5, -0.5, -0.5)], (0, s, -s))
     return P, N, _fix_winding(P, N, I)
 
+
 def _capsule(size):
+    """膠囊（＝core.js shapeMesh）：上下兩個半球（橢圓，半徑＝寬／深的一半、高＝兩者較小的一半，不超過總高一半）＋中間圓柱。
+    照實際尺寸生成（縮放會把半球壓扁），所以 mesh() 不再乘 size。"""
     rx, h, rz = size[0] / 2, size[1], size[2] / 2
     ry = min(min(rx, rz), h / 2)
     hl = h / 2 - ry
@@ -181,7 +227,9 @@ def _capsule(size):
                 I += [b, c, d]
     return P, N, I
 
+
 def _torus(size):
+    """甜甜圈（＝core.js shapeMesh）：平放（洞朝上），管子半徑＝高的一半，外框寬深＝size（橢圓環）。"""
     r = size[1] / 2
     ax, az = size[0] / 2 - r, size[2] / 2 - r
     P, N, I = [], [], []
@@ -200,10 +248,13 @@ def _torus(size):
             I += [a, b, d, b, c, d]
     return P, N, I
 
+
 SIZED_GEN = {"capsule": _capsule, "torus": _torus}
 UNIT = {"box": _box, "cyl": lambda: _cyl(1), "cone": lambda: _cyl(0), "sphere": _sphere, "wedge": _wedge}
 
+
 def mesh(part):
+    """一個零件（公尺）→ (positions, normals, indices)，已經套好 size、rot、at。"""
     if part["shape"] in SIZED_GEN:
         P, N, I = SIZED_GEN[part["shape"]](part["size"])
         sx = sy = sz = 1.0
@@ -216,11 +267,12 @@ def mesh(part):
     for p, n in zip(P, N):
         v = (p[0] * sx, p[1] * sy, p[2] * sz)
         pos.append(tuple(sum(R[i][j] * v[j] for j in range(3)) + at[i] for i in range(3)))
-        m = (n[0] / sx, n[1] / sy, n[2] / sz)
+        m = (n[0] / sx, n[1] / sy, n[2] / sz)                 # 非等比縮放：法向量乘逆轉置
         w = [sum(R[i][j] * m[j] for j in range(3)) for i in range(3)]
         ln = math.sqrt(sum(c * c for c in w)) or 1
         nor.append(tuple(c / ln for c in w))
     return pos, nor, list(I)
+
 
 def _bounds(parts):
     lo, hi = [math.inf] * 3, [-math.inf] * 3
@@ -229,6 +281,7 @@ def _bounds(parts):
             lo = [min(a, b) for a, b in zip(lo, v)]
             hi = [max(a, b) for a, b in zip(hi, v)]
     return lo, hi
+
 
 def normalize(desc):
     if not isinstance(desc, dict):
@@ -266,7 +319,7 @@ def normalize(desc):
     if desc.get("height_cm") is not None:
         k = _num(desc["height_cm"], "height_cm", 1, 2000) / 100 / max(1e-6, hi[1] - lo[1])
     cx, cz = (lo[0] + hi[0]) / 2, (lo[2] + hi[2]) / 2
-    for p in parts:
+    for p in parts:                                        # 腳印置中、底部貼地，再整個等比縮放
         p["at"] = [round((p["at"][0] - cx) * k, 4), round((p["at"][1] - lo[1]) * k, 4), round((p["at"][2] - cz) * k, 4)]
         p["size"] = [round(c * k, 4) for c in p["size"]]
         p["rot"] = [round(c, 3) for c in p["rot"]]
@@ -275,6 +328,7 @@ def normalize(desc):
     if max(size) > 60:
         raise PropError("整個道具超過 60 公尺")
     return {"name": name, "parts": parts, "size": size}
+
 
 def to_glb(prop):
     out = []
